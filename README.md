@@ -17,11 +17,40 @@ MIT licensed.
 You need [`sbx`](https://docs.docker.com/sandboxes-cli/install/) (signed in
 with `sbx login`), git, and a Claude account for Claude Code in the sandboxes.
 
+Install Crowmark. No Rust, Docker or admin rights needed:
+
 ```bash
-cargo build --release            # or download a release, or Docker (see below)
-crowmark serve                 # http://127.0.0.1:7878
-crowmark token show            # paste into the sign-in page
+# macOS (Apple silicon), Linux (x64, arm64)
+curl -fsSL https://raw.githubusercontent.com/snehangsude/crowmark/main/install.sh | sh
 ```
+
+```powershell
+# Windows (x64), in PowerShell
+irm https://raw.githubusercontent.com/snehangsude/crowmark/main/install.ps1 | iex
+```
+
+It downloads the latest [release](https://github.com/snehangsude/crowmark/releases),
+checks it against the release's `SHA256SUMS`, and puts `crowmark` in
+`~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\crowmark`, added to your
+PATH). `CROWMARK_VERSION=v0.1.0` picks a version. Or download the archive
+for your OS from the releases page yourself.
+
+Then:
+
+```bash
+crowmark doctor                # checks sbx, virtualization, git
+crowmark service install       # runs it now and at every login
+crowmark token show            # open http://127.0.0.1:7878 and paste this
+```
+
+`crowmark service` registers Crowmark for you only: a systemd user unit on
+Linux, a LaunchAgent on macOS, a Task Scheduler task on Windows.
+`crowmark service status` shows whether it runs and where it logs;
+`crowmark service uninstall` removes it. To run it in a terminal instead:
+`crowmark serve`.
+
+**From source** (Rust stable): `cargo build --release`, then use
+`target/release/crowmark` the same way.
 
 Then **Add project** (top right) with a path to a git repo. Crowmark clones it
 into `~/crowmark/<name>/`, writes a `sandbox.toml` and creates the sandbox.
@@ -32,6 +61,7 @@ Run Crowmark next to it, or point at it:
 ```bash
 cd ~/my-slot && crowmark serve
 crowmark serve --sandbox ~/my-slot/sandbox.toml --slot 2
+crowmark service install --sandbox ~/my-slot/sandbox.toml --slot 2   # the same, in the background
 ```
 
 Each project in the sandbox.toml gets a board project of the same name.
@@ -54,6 +84,7 @@ slot while Crowmark is running.
 | Stop a project's sandboxes (its cards wait) | Stop sandbox | `crowmark stop <ws>` |
 | Let its cards run again | Start sandbox | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |
+| Run it in the background from login | — | `crowmark service install`, `status`, `uninstall` |
 
 The CLI talks to the running server (`CROWMARK_URL`, default the `listen`
 address) with your admin token.
@@ -127,6 +158,10 @@ sandbox itself and the push step above.
 
 ## Docker
 
+For **Linux hosts** only. Docker on macOS and Windows runs containers in a
+VM, which can't reach the host's `sbx`; there, install the binary (see
+[Start](#start)).
+
 ```bash
 docker build -t crowmark .
 docker compose up -d
@@ -179,6 +214,7 @@ python3 tests/e2e/e2e.py         # dispatcher, sessions, admission, restarts (fa
 python3 tests/e2e/modes_e2e.py   # modes, checks, reviewer, push/pull/diff, secrets, agents, master, add project, CLI, live stream
 python3 tests/ui/run_ui.py       # the UI in Chromium (PW_DIR = folder with playwright)
 python3 tests/docker/smoke.py    # the Docker image end to end
+python3 tests/install/install_sh.py  # install.sh against a local copy of the releases
 ```
 
 `ONLY=name1,name2` runs a subset of `modes_e2e.py` scenarios. CI runs all of

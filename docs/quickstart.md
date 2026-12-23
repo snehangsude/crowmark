@@ -8,8 +8,21 @@ From nothing to a reviewed branch in your repo, in about ten minutes.
   then `sbx login`. Runs on macOS 14+ (Apple silicon), Windows 11 (x64) and
   Linux with KVM. Docker Desktop isn't needed.
 - **git**.
-- **Crowmark**: download the binary for your OS from the releases page, or
-  build it with `cargo build --release` (Rust stable).
+- **Crowmark**. No Rust, Docker or admin rights needed:
+
+  ```bash
+  # macOS (Apple silicon), Linux (x64, arm64)
+  curl -fsSL https://raw.githubusercontent.com/snehangsude/crowmark/main/install.sh | sh
+  ```
+
+  ```powershell
+  # Windows (x64), in PowerShell
+  irm https://raw.githubusercontent.com/snehangsude/crowmark/main/install.ps1 | iex
+  ```
+
+  It checks the download's SHA-256 and puts `crowmark` on your PATH. Or
+  download it from the [releases page](https://github.com/snehangsude/crowmark/releases),
+  or build it with `cargo build --release` (Rust stable).
 
 Check the machine:
 
@@ -20,11 +33,12 @@ crowmark doctor
 ## 2. Start it and sign in
 
 ```bash
-crowmark serve          # http://127.0.0.1:7878
-crowmark token show     # copy this
+crowmark service install   # runs it now and at every login
+crowmark token show        # copy this
 ```
 
-Open http://127.0.0.1:7878 and paste the token. The browser stays signed in
+(Or `crowmark serve` to run it in a terminal instead.) Open
+http://127.0.0.1:7878 and paste the token. The browser stays signed in
 for 30 days.
 
 ![Sign-in page](images/0-sign-in.png)

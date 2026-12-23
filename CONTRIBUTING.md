@@ -17,6 +17,7 @@ python3 tests/e2e/modes_e2e.py    # modes, checks, review, push/pull, secrets, m
 mkdir -p ../pw && (cd ../pw && npm init -y && npm i playwright@1 && npx playwright install chromium)
 PW_DIR=../pw python3 tests/ui/run_ui.py
 python3 tests/docker/smoke.py     # the Docker image (needs Docker)
+python3 tests/install/install_sh.py  # install.sh (macOS or Linux; shellcheck it too)
 ```
 
 CI runs all of these on Linux, and `cargo test` plus a start-up check on

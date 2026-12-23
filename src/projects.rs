@@ -87,6 +87,11 @@ impl App {
             if req.repo.is_some() {
                 return Err(bad("give a repo or a sandbox.toml, not both"));
             }
+            if req.slot.is_none() {
+                if let Some(w) = workspaces::for_root(&list, sb) {
+                    return Err(conflict(format!("that folder is already workspace {:?} (slot {}): give a slot number to add another", w.id, w.slot)));
+                }
+            }
             let ws = workspaces::from_sandbox(sb, req.slot).map_err(ApiError::Bad)?;
             if let Some(w) = list.iter().find(|w| workspaces::slot_root_of(&w.slot_root).canonicalize().ok().as_deref() == Some(ws.slot_root.as_path()) && w.slot == ws.slot) {
                 return Err(conflict(format!("that slot is already workspace {:?}", w.id)));

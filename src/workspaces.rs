@@ -68,12 +68,20 @@ pub fn memory_for(total: f64) -> Memory {
     Memory { total_gb: total.max(limit), base_gb: base, per_session_gb: per, limit_gb: limit, max_sessions: max }
 }
 
-fn lowest_slot(root: &Path) -> Option<u32> {
+/// The slot Crowmark takes in a folder when none is named: the next number
+/// after the existing ones (slot-1 if there are none). Existing slots are
+/// left to whoever uses them; Crowmark creates its own.
+pub fn next_free_slot(root: &Path) -> u32 {
     let dir = crate::slot::paths::workspace_dir(root);
-    let mut v: Vec<u32> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().to_str()?.strip_prefix("slot-")?.parse().ok()).collect();
-    v.sort();
-    v.first().copied()
+    let top = std::fs::read_dir(dir).ok().into_iter().flatten().filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("slot-")?.parse::<u32>().ok()).max();
+    top.map(|n| n + 1).unwrap_or(1)
+}
+
+/// A workspace already using this slot folder (any slot), if any.
+pub fn for_root<'a>(list: &'a [Workspace], root: &Path) -> Option<&'a Workspace> {
+    let root = slot_root_of(root).canonicalize().ok()?;
+    list.iter().find(|w| slot_root_of(&w.slot_root).canonicalize().ok().as_deref() == Some(root.as_path()))
 }
 
 /// A workspace for a slot project folder (or its sandbox.toml).
@@ -81,7 +89,7 @@ pub fn from_sandbox(path: &Path, slot: Option<u32>) -> Result<Workspace, String>
     let root = slot_root_of(path);
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let sc = SlotConfig::load(&root)?;
-    let slot = slot.or_else(|| lowest_slot(&root)).unwrap_or(1);
+    let slot = slot.unwrap_or_else(|| next_free_slot(&root));
     let base = sanitize_prefix(&sc.prefix);
     Ok(Workspace {
         id: if slot == 1 { base } else { format!("{base}-s{slot}") },
@@ -186,8 +194,12 @@ mod tests {
     fn existing_slot_folders_map_by_name() {
         let a = slot_folder("my app", &["web", "api"]);
         std::fs::create_dir_all(a.path().join("workspace/slot-3")).unwrap();
-        let wa = from_sandbox(&a.path().join("sandbox.toml"), None).unwrap();
+        let wa = from_sandbox(&a.path().join("sandbox.toml"), Some(3)).unwrap();
         assert_eq!((wa.id.as_str(), wa.slot, wa.memory.total_gb), ("my-app-s3", 3, 8.0));
+        // No slot named: the next one after the existing ones.
+        assert_eq!(from_sandbox(a.path(), None).unwrap().slot, 4);
+        assert_eq!(next_free_slot(&a.path().join("missing")), 1);
+        assert_eq!(for_root(&[wa.clone()], &a.path().join("sandbox.toml")).map(|w| w.slot), Some(3));
         let b = slot_folder("other", &["web"]);
         let wb = from_sandbox(b.path(), Some(1)).unwrap();
         let store = Store::open_memory().unwrap();

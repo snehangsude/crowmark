@@ -1305,14 +1305,23 @@ def main():
         home = tmp / "home"
         home.mkdir()
         e = {"HOME": str(home), "CROWMARK_LISTEN": f"127.0.0.1:{port}", "CROWMARK_DATA": str(tmp / "fresh-data")}
-        # Inside a slot folder, no crowmark.toml: just run it.
+        # Inside a slot folder, no crowmark.toml: just run it. Crowmark makes
+        # its own slot (the next number) and leaves slot 1 to you.
+        slot1_before = sorted(os.listdir(slot_dir))
         p = start(args=[], cwd=str(slot_dir / "webapp"), extra_env=e, log="slot.log")
         log = (tmp / "slot.log").read_text()
-        assert "as workspace \"e2e\" (slot 1)" in log, log
+        assert "creating it" in log and "as workspace \"e2e-s2\" (slot 2)" in log, log
+        assert (slot_root / "workspace" / "slot-2" / "webapp" / ".git").exists() and sorted(os.listdir(slot_dir)) == slot1_before
         tok = subprocess.run([str(BIN), "token", "show"], env={**env(), **e}, capture_output=True, text=True, check=True).stdout.strip()
         code, st = call("GET", "/api/cm/state", token=tok)
-        assert code == 200 and st["workspaces"][0]["id"] == "e2e" and st["workspaces"][0]["max_sessions"] >= 1, st
-        assert json.loads((tmp / "fresh-data" / "workspaces.json").read_text())[0]["id"] == "e2e", "remembered"
+        assert code == 200 and st["workspaces"][0]["id"] == "e2e-s2" and st["workspaces"][0]["max_sessions"] >= 1, st
+        assert json.loads((tmp / "fresh-data" / "workspaces.json").read_text())[0]["id"] == "e2e-s2", "remembered"
+        stop(p)
+        # A restart pointing at the same folder keeps that slot: no slot-3.
+        p = start(args=["--sandbox", str(slot_root)], cwd=str(home), extra_env=e, log="slot-again.log")
+        assert "is workspace \"e2e-s2\" (slot 2)" in (tmp / "slot-again.log").read_text()
+        assert not (slot_root / "workspace" / "slot-3").exists()
+        assert call("POST", "/api/cm/projects", {"sandbox": str(slot_root)}, token=tok)[0] == 409, "already added: name a slot to add another"
         _, projects = call("GET", "/api/projects", token=tok)
         assert "webapp" in [x["name"] for x in projects]
         stop(p)
@@ -1325,7 +1334,6 @@ def main():
         assert bad.returncode != 0 and "nope" in bad.stderr, bad.stderr
         sy = start()
         # A slot that doesn't exist yet is created, from the UI/API…
-        slot1_before = sorted(os.listdir(slot_dir))
         code, body = call("POST", "/api/cm/projects", {"sandbox": str(slot_root), "slot": 3}, timeout=120)
         assert code == 200 and any("creating slot 3" in l for l in body["log"]), body
         s3 = slot_root / "workspace" / "slot-3"

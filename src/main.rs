@@ -415,6 +415,14 @@ async fn serve(mut cfg: Config, sandboxes: Vec<PathBuf>, slot_n: Option<u32>) {
         }
     }
     for s in &sources {
+        // Already have a slot in this folder and none was named: keep using it
+        // (a restart mustn't make a new slot each time).
+        if slot_n.is_none() {
+            if let Some(w) = workspaces::for_root(&list, s) {
+                eprintln!("crowmark: {} is workspace {:?} (slot {})", workspaces::slot_root_of(s).display(), w.id, w.slot);
+                continue;
+            }
+        }
         let ws = workspaces::from_sandbox(s, slot_n).unwrap_or_else(|e| die(&e));
         let same = list.iter().find(|w| w.slot_root.canonicalize().ok().as_deref() == Some(ws.slot_root.as_path()) && w.slot == ws.slot);
         if let Some(w) = same {

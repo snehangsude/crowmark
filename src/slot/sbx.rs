@@ -1,0 +1,374 @@
+//! Docker Sandboxes (`sbx`) CLI wrapper (formerly slot's `sbx_ops.py`).
+//! `CROWMARK_SBX` overrides the binary (tests use a fake).
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+
+pub fn bin() -> String {
+    std::env::var("CROWMARK_SBX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "sbx".into())
+}
+
+fn cmd() -> Command {
+    let mut c = Command::new(bin());
+    c.stdin(Stdio::null());
+    c
+}
+
+fn output(args: &[&str]) -> Option<std::process::Output> {
+    cmd().args(args).output().ok()
+}
+
+pub fn on_path(prog: &str) -> bool {
+    // Windows finds `sbx` as sbx.exe (or .cmd/.bat).
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    let is_file = |p: &Path| exts.iter().any(|e| { let mut s = p.as_os_str().to_owned(); s.push(e); Path::new(&s).is_file() });
+    if prog.contains('/') || prog.contains('\\') {
+        return is_file(Path::new(prog));
+    }
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| is_file(&d.join(prog)))).unwrap_or(false)
+}
+
+pub fn install_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Install sbx (macOS 14+ on Apple silicon): https://docs.docker.com/sandboxes-cli/install/\n  then: sbx login\n\n(Docker Desktop is not required.)"
+    } else if cfg!(windows) {
+        "Install sbx (Windows 11, x64, with the Windows Hypervisor Platform feature on): https://docs.docker.com/sandboxes-cli/install/\n  then: sbx login\n\n(Docker Desktop is not required.)"
+    } else {
+        "Install on Ubuntu/Debian:\n  curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh\n  sudo apt-get install docker-sbx\n  sbx login\n\n(Docker Desktop is NOT required on Linux — sbx uses KVM directly.)"
+    }
+}
+
+/// What sbx needs from this machine to run microVMs, for `crowmark doctor`.
+pub fn virtualization_label() -> &'static str {
+    if cfg!(target_os = "linux") { "KVM (/dev/kvm) for sandboxes" }
+    else if cfg!(target_os = "macos") { "Apple silicon (Hypervisor.framework) for sandboxes" }
+    else { "virtualization for sandboxes (checked by sbx)" }
+}
+
+pub fn ensure_available() -> Result<(), String> {
+    if !on_path(&bin()) {
+        return Err(format!("`sbx` is not on PATH.\n\n{}", install_hint()));
+    }
+    match output(&["version"]) {
+        Some(o) if o.status.success() => Ok(()),
+        _ => Err("`sbx` is installed but didn't respond. Try `sbx login` first, or check `sbx daemon status`.".into()),
+    }
+}
+
+/// Can this machine run sbx's microVMs? Linux: KVM. macOS: Apple silicon.
+/// Windows: sbx checks the Hypervisor Platform itself.
+/// Set `CROWMARK_SKIP_KVM_CHECK=1` where /dev/kvm isn't visible but sbx
+/// still works: inside the Docker image (KVM is the host's), or with a fake sbx.
+pub fn ensure_kvm() -> Result<(), String> {
+    if std::env::var("CROWMARK_SKIP_KVM_CHECK").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        return if cfg!(target_arch = "aarch64") { Ok(()) } else { Err("sbx needs a Mac with Apple silicon (M1 or later) on macOS 14+.".into()) };
+    }
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let kvm = Path::new("/dev/kvm");
+    if !kvm.exists() {
+        return Err("KVM is not available on this system (no /dev/kvm).\n  · sbx needs KVM to run microVMs.\n  · Verify with: lsmod | grep kvm\n  · If you're inside a VM, enable nested virtualization on the host.".into());
+    }
+    match std::fs::File::open(kvm) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err("KVM exists but you don't have permission to use it.\n  · Add yourself to the kvm group: sudo usermod -aG kvm $USER\n  · Then log out and back in (or run `newgrp kvm`).".into()),
+        _ => Ok(()),
+    }
+}
+
+pub type Sandbox = BTreeMap<String, String>;
+
+const ALIASES: &[(&str, &[&str])] = &[
+    ("sandbox", &["sandbox", "name", "Name", "SANDBOX"]),
+    ("agent", &["agent", "Agent", "AGENT"]),
+    ("status", &["status", "state", "Status", "State", "STATUS"]),
+    ("ports", &["ports", "Ports", "PORTS"]),
+    ("workspace", &["workspace", "Workspace", "WORKSPACE", "path", "Path"]),
+];
+
+/// `sbx ls --format json` → records, or None if the shape isn't recognised
+/// (None means "fall back to the text table", not "no sandboxes").
+pub fn parse_json(raw: &str) -> Option<Vec<Sandbox>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut data: Value = serde_json::from_str(raw).ok()?;
+    if data.is_object() {
+        data = ["sandboxes", "items", "data", "results"].iter().find_map(|k| data.get(*k).filter(|v| v.is_array()).cloned())?;
+    }
+    let mut out = Vec::new();
+    for item in data.as_array()? {
+        let obj = item.as_object()?;
+        let first = |keys: &[&str]| keys.iter().find_map(|k| obj.get(*k).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).unwrap_or_default();
+        let mut rec = Sandbox::new();
+        for (k, keys) in ALIASES {
+            rec.insert(k.to_string(), first(keys));
+        }
+        if rec["sandbox"].is_empty() {
+            return None;
+        }
+        out.push(rec);
+    }
+    Some(out)
+}
+
+/// The column-aligned `sbx ls` table.
+pub fn parse_table(text: &str) -> Vec<Sandbox> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= 1 {
+        return vec![];
+    }
+    let names = ["SANDBOX", "AGENT", "STATUS", "PORTS", "WORKSPACE"];
+    let mut starts: Vec<(&str, usize)> = Vec::new();
+    for n in names {
+        match lines[0].find(n) {
+            Some(i) => starts.push((n, i)),
+            None => {
+                return lines[1..].iter().map(|l| {
+                    let p: Vec<&str> = l.split_whitespace().collect();
+                    let g = |i: usize| p.get(i).map(|s| s.to_string()).unwrap_or_default();
+                    let mut r = Sandbox::new();
+                    r.insert("sandbox".into(), g(0));
+                    r.insert("agent".into(), g(1));
+                    r.insert("status".into(), g(2));
+                    r.insert("ports".into(), String::new());
+                    r.insert("workspace".into(), if p.len() > 3 { p[p.len() - 1].to_string() } else { String::new() });
+                    r
+                }).collect();
+            }
+        }
+    }
+    starts.sort_by_key(|x| x.1);
+    lines[1..].iter().map(|line| {
+        let mut r = Sandbox::new();
+        for (i, (n, s)) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).map(|x| x.1);
+            let chars: Vec<char> = line.chars().collect();
+            let slice: String = match end { Some(e) => chars.iter().skip(*s).take(e.saturating_sub(*s)).collect(), None => chars.iter().skip(*s).collect() };
+            r.insert(n.to_lowercase(), slice.trim().to_string());
+        }
+        r
+    }).collect()
+}
+
+pub fn list() -> Vec<Sandbox> {
+    if let Some(o) = output(&["ls", "--format", "json"]) {
+        if o.status.success() {
+            if let Some(v) = parse_json(&String::from_utf8_lossy(&o.stdout)) {
+                return v;
+            }
+        }
+    }
+    match output(&["ls"]) {
+        Some(o) if o.status.success() => parse_table(&String::from_utf8_lossy(&o.stdout)),
+        _ => vec![],
+    }
+}
+
+pub fn exists(name: &str) -> bool {
+    list().iter().any(|s| s.get("sandbox").map(String::as_str) == Some(name))
+}
+
+pub fn status_running(status: &str) -> bool {
+    let s = status.to_lowercase();
+    s.contains("running") || s.contains("up")
+}
+
+pub fn running(name: &str) -> bool {
+    list().iter().find(|s| s.get("sandbox").map(String::as_str) == Some(name)).map(|s| status_running(s.get("status").map(String::as_str).unwrap_or(""))).unwrap_or(false)
+}
+
+pub fn is_network_collision(stderr: &str) -> bool {
+    let s = stderr.to_lowercase();
+    s.contains("network") && s.contains("already exists")
+}
+
+/// Leftover Docker networks named after the sandbox; None = couldn't check.
+pub fn find_networks(name: &str) -> Option<Vec<String>> {
+    if !on_path("docker") {
+        return None;
+    }
+    let o = Command::new("docker").args(["network", "ls", "--format", "{{.Name}}", "--filter", &format!("name={name}")]).stdin(Stdio::null()).output().ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+pub fn network_collision_message(name: &str, networks: Option<&[String]>) -> String {
+    let (cause, direct) = match networks.filter(|n| !n.is_empty()) {
+        Some(n) => (
+            format!("  Found orphaned Docker network(s): {}\n  A previous sandbox with this name left them behind — `sbx ls` won't show it because the sandbox itself is gone.\n", n.join(", ")),
+            "    · remove the network(s) directly:\n".to_string() + &n.iter().map(|x| format!("      docker network rm {x}")).collect::<Vec<_>>().join("\n"),
+        ),
+        None => (
+            "  A previous sandbox with this name was removed but its network survived, or an earlier create failed partway. `sbx ls` won't show it because the sandbox itself is gone.\n".to_string(),
+            format!("    · docker network ls | grep {name}      # find the orphaned network, then:\n      docker network rm <network-id>       #   remove it directly (last resort)"),
+        ),
+    };
+    format!("a leftover Docker network is blocking it.\n{cause}  Clear the orphan, then add the project again:\n    · sbx rm {name}                        # drop the stale sandbox/network via sbx\n{direct}")
+}
+
+/// `sbx create --name N --memory M [--cpus C] claude WORKSPACE`. Progress goes
+/// to the terminal; stderr is kept to explain a failure.
+pub fn create(name: &str, workspace: &Path, agent: &str, memory: &str, cpus: Option<u32>) -> Result<(), String> {
+    let mut c = Command::new(bin());
+    c.args(["create", "--name", name, "--memory", memory]);
+    if let Some(n) = cpus {
+        c.args(["--cpus", &n.to_string()]);
+    }
+    c.arg(agent).arg(workspace).stdin(Stdio::null()).stderr(Stdio::piped());
+    let o = c.output().map_err(|e| format!("sbx: {e}"))?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if is_network_collision(&err) {
+        return Err(format!("Failed to create sandbox {name:?}: {}", network_collision_message(name, None)));
+    }
+    Err(format!("Failed to create sandbox {name:?}{}", if err.is_empty() { String::new() } else { format!(":\n{err}") }))
+}
+
+pub fn stop(name: &str) {
+    let _ = cmd().args(["stop", name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Ok, or Err(stderr): a failed rm can orphan the sandbox's network, so never swallow it.
+pub fn remove(name: &str) -> Result<(), String> {
+    match output(&["rm", name]) {
+        Some(o) if o.status.success() => Ok(()),
+        Some(o) => Err({
+            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if e.is_empty() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { e }
+        }),
+        None => Err(format!("{} not found", bin())),
+    }
+}
+
+/// `sbx run NAME [-- ARGS]`, attached to this terminal.
+pub fn run_interactive(name: &str, passthrough: &[String]) -> i32 {
+    let mut c = Command::new(bin());
+    c.args(["run", name]);
+    if !passthrough.is_empty() {
+        c.arg("--").args(passthrough);
+    }
+    c.status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
+}
+
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// The inner command for starting claude in a workspace subfolder (a worktree).
+/// `pidfile`: where the shell writes its pid (= claude's, after `exec`) so
+/// Crowmark can stop it inside the sandbox later.
+pub fn subdir_command(subdir: &str, passthrough: &[String], pidfile: Option<&str>) -> String {
+    let mut inner = format!("cd {} && ", shell_quote(subdir));
+    if let Some(pf) = pidfile {
+        inner.push_str(&format!("echo $$ > {} && ", shell_quote(pf)));
+    }
+    inner.push_str("exec claude");
+    for a in passthrough {
+        inner.push(' ');
+        inner.push_str(&shell_quote(a));
+    }
+    inner
+}
+
+/// argv for an interactive claude in `subdir` (manual sessions use this too).
+pub fn subdir_argv(name: &str, subdir: &str, passthrough: &[String], pidfile: Option<&str>) -> Vec<String> {
+    vec![bin(), "exec".into(), "-it".into(), name.into(), "bash".into(), "-lc".into(), subdir_command(subdir, passthrough, pidfile)]
+}
+
+pub fn run_in_subdir(name: &str, subdir: &str, passthrough: &[String]) -> i32 {
+    let a = subdir_argv(name, subdir, passthrough, None);
+    Command::new(&a[0]).args(&a[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
+}
+
+/// `sbx exec NAME bash -c CMD`, captured (small outputs only: see `exec_capped`).
+pub fn exec(name: &str, command: &str) -> Result<std::process::Output, String> {
+    exec_capped(name, command, 1024 * 1024, false).map(|(o, _)| o)
+}
+
+/// `sbx exec NAME bash -c CMD`, keeping at most `cap` bytes of stdout and of
+/// stderr each: the first `cap` (`tail` false) or the last (`tail` true).
+/// The bool says whether anything was dropped. A sandbox can print without
+/// end; Crowmark's memory doesn't follow it.
+pub fn exec_capped(name: &str, command: &str, cap: usize, tail: bool) -> Result<(std::process::Output, bool), String> {
+    use std::io::Read;
+    fn drain(mut r: impl Read, cap: usize, tail: bool) -> (Vec<u8>, bool) {
+        let (mut keep, mut buf, mut cut) = (Vec::new(), [0u8; 65536], false);
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    keep.extend_from_slice(&buf[..n]);
+                    if keep.len() > cap {
+                        cut = true;
+                        if tail { keep.drain(..keep.len() - cap); } else { keep.truncate(cap); }
+                    }
+                }
+            }
+        }
+        (keep, cut)
+    }
+    let mut child = cmd().args(["exec", name, "bash", "-c", command]).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("sbx: {e}"))?;
+    let err = child.stderr.take().unwrap();
+    let errs = std::thread::spawn(move || drain(err, cap, tail));
+    let (stdout, cut1) = drain(child.stdout.take().unwrap(), cap, tail);
+    let (stderr, cut2) = errs.join().unwrap_or_default();
+    let status = child.wait().map_err(|e| format!("sbx: {e}"))?;
+    Ok((std::process::Output { status, stdout, stderr }, cut1 || cut2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_listing_shapes() {
+        let v = parse_json(r#"[{"name": "a-1-1", "State": "running", "Agent": "claude", "path": "/w"}]"#).unwrap();
+        assert_eq!((v[0]["sandbox"].as_str(), v[0]["status"].as_str(), v[0]["workspace"].as_str()), ("a-1-1", "running", "/w"));
+        assert_eq!(parse_json(r#"{"sandboxes": []}"#).unwrap().len(), 0);
+        assert!(parse_json(r#"{"weird": 1}"#).is_none());
+        assert!(parse_json(r#"[{"status": "running"}]"#).is_none(), "no name → don't trust it");
+        assert!(parse_json("not json").is_none());
+        assert!(parse_json("").is_none());
+        assert!(parse_json("[1]").is_none());
+    }
+
+    #[test]
+    fn table_listing() {
+        let t = "SANDBOX    AGENT   STATUS   PORTS  WORKSPACE\nmy-1-1     claude  running         /w/slot-1\nmy-2-1     claude  stopped         /w/slot-2\n";
+        let v = parse_table(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0]["sandbox"].as_str(), v[0]["status"].as_str(), v[0]["workspace"].as_str()), ("my-1-1", "running", "/w/slot-1"));
+        assert!(parse_table("SANDBOX\n").is_empty());
+        let loose = parse_table("NAME STATE\nx-1-1 claude up /w\n");
+        assert_eq!((loose[0]["sandbox"].as_str(), loose[0]["status"].as_str(), loose[0]["workspace"].as_str()), ("x-1-1", "up", "/w"));
+        assert!(status_running("Up 3 minutes") && status_running("running") && !status_running("stopped"));
+    }
+
+    #[test]
+    fn collisions_and_quoting() {
+        assert!(is_network_collision("failed to create network: Error response from daemon: network x already exists"));
+        assert!(!is_network_collision("out of memory"));
+        let m = network_collision_message("p-1-1", Some(&["p-1-1-net".to_string()]));
+        assert!(m.contains("docker network rm p-1-1-net") && m.contains("sbx rm p-1-1"));
+        assert!(network_collision_message("p-1-1", None).contains("docker network ls | grep p-1-1"));
+        assert_eq!(subdir_command("trees/feat x", &["--resume".into(), "it's".into()], None), "cd 'trees/feat x' && exec claude --resume 'it'\"'\"'s'");
+        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/slot-run-s 1.pid")), "cd trees/a && echo $$ > '/tmp/slot-run-s 1.pid' && exec claude");
+    }
+}

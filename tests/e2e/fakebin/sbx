@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Fake `sbx` for end-to-end tests: sandboxes are records in $FAKE_SBX_STATE,
+`exec` runs bash locally in the sandbox's workspace with a fake `claude` first
+on PATH. Every call is logged to calls.jsonl."""
+import json, os, signal, subprocess, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_SBX_STATE"])
+state.mkdir(parents=True, exist_ok=True)
+db = state / "sandboxes.json"
+boxes = json.loads(db.read_text()) if db.exists() else {}
+args = sys.argv[1:]
+with open(state / "calls.jsonl", "a") as f:
+    f.write(json.dumps(args) + "\n")
+
+def save():
+    db.write_text(json.dumps(boxes))
+
+def shell(name, cmd, stdin_ok, tty=False):
+    box = boxes[name]
+    if cmd.startswith("pgrep -xc claude"):
+        # Sessions "inside the sandbox": the test sets this (real processes here aren't the sandbox's).
+        f = state / f"claude_count-{name}"
+        f = f if f.exists() else state / "claude_count"
+        print(f.read_text().strip() if f.exists() else "0"); sys.exit(0)
+    if box["status"] != "running":
+        box["status"] = "running"; save()
+    home = state / f"home-{name}"
+    home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home), FAKE_SBX_NAME=name, PATH=str(Path(__file__).parent) + ":" + os.environ["PATH"])
+    if tty:
+        # Like a real sandbox: what runs "inside" outlives this client being
+        # killed (own session, so no hangup from the terminal), and Ctrl+C
+        # typed into the terminal reaches it.
+        p = subprocess.Popen(["bash", "-c", cmd], cwd=box["workspace"], env=env, start_new_session=True)
+        signal.signal(signal.SIGINT, lambda *_: p.send_signal(signal.SIGINT))
+        sys.exit(p.wait())
+    r = subprocess.run(["bash", "-c", cmd], cwd=box["workspace"], env=env,
+                       stdin=None if stdin_ok else subprocess.DEVNULL)
+    sys.exit(r.returncode)
+
+cmd = args[0] if args else ""
+if cmd == "version":
+    print("sbx fake 0.0"); sys.exit(0)
+if cmd == "ls":
+    rows = [{"sandbox": n, "agent": "claude", "status": b["status"], "workspace": b["workspace"]} for n, b in sorted(boxes.items())]
+    print(json.dumps(rows)); sys.exit(0)
+if cmd == "create":
+    name = args[args.index("--name") + 1]
+    if name in boxes:
+        print(f"sandbox {name} already exists", file=sys.stderr); sys.exit(1)
+    boxes[name] = {"status": "running", "workspace": args[-1], "memory": args[args.index("--memory") + 1]}
+    save(); sys.exit(0)
+if cmd in ("stop", "rm"):
+    name = args[1]
+    if name not in boxes:
+        print(f"no sandbox {name}", file=sys.stderr); sys.exit(1)
+    if cmd == "stop":
+        boxes[name]["status"] = "stopped"
+    else:
+        del boxes[name]
+    save(); sys.exit(0)
+if cmd == "run":
+    name = args[1]
+    extra = args[args.index("--") + 1:] if "--" in args else []
+    shell(name, "claude " + " ".join(extra) + " </dev/null", False)
+if cmd == "exec":
+    rest = args[1:]
+    stdin_ok = tty = False
+    while rest and rest[0].startswith("-"):
+        stdin_ok = stdin_ok or "i" in rest[0]
+        tty = tty or "t" in rest[0]
+        rest = rest[1:]
+    name, prog = rest[0], rest[1:]
+    if name not in boxes:
+        print(f"no sandbox {name}", file=sys.stderr); sys.exit(1)
+    assert prog[0] == "bash" and prog[1] in ("-c", "-lc"), prog
+    shell(name, prog[2], stdin_ok, tty)
+print(f"fake sbx: unsupported {args}", file=sys.stderr); sys.exit(2)

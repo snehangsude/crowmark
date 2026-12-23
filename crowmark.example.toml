@@ -1,0 +1,32 @@
+# Optional. Copy to crowmark.toml and edit; `crowmark check` validates it.
+# Without it, `crowmark serve` uses the defaults below, the projects you add
+# in the UI, and any sandbox.toml it's run next to (or given with --sandbox).
+
+listen = "127.0.0.1:7878"        # loopback only; env CROWMARK_LISTEN
+data_dir = "/home/me/.local/share/crowmark"   # board, journal, token; env CROWMARK_DATA
+poll_ms = 2000                   # fallback tick; board changes wake the dispatcher at once
+
+[defaults]
+projects_dir = "/home/me/crowmark"   # where "Add project" puts new repos; env CROWMARK_PROJECTS
+mode = "assisted"                # offered first on the approval card: manual | assisted | auto
+plan_dollars = 1.0               # cap for the read-only planning run
+plan_minutes = 15
+# budget = { turns = 40, minutes = 25, dollars = 2.0 }   # optional, per card build; default: no limit
+models = { plan = "claude-opus-5-5", build = "claude-sonnet-5-5", sub = "claude-haiku-5-5", auto = "claude-haiku-5-5", review = "claude-opus-5-5" }
+
+[master]
+model = "claude-sonnet-5-5"
+watch_minutes = 10               # 0 = only when you ask
+stuck_minutes = 15               # no output this long → it may stop the run
+dollars = 0.25                   # cap per look
+
+# Workspaces here are fixed (their mode cap can't be changed in the UI).
+# Ones added in the UI live in workspaces.json in the data dir.
+[[workspace]]
+id = "personal"
+slot_root = "/home/me/slots/personal"   # folder with sandbox.toml, or the file itself
+slot = 1
+mode_cap = "auto"                # highest mode allowed; terraform always drops to manual
+# base_ref = "main"              # default: the project's branch in sandbox.toml, else the clone's
+memory = { total_gb = 4.0, base_gb = 0.8, per_session_gb = 0.6, limit_gb = 3.4, max_sessions = 4 }
+# projects = { "<board project id>" = "<sandbox.toml project name>" }   # default: matched by name

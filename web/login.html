@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crowmark · sign in</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f4ef,#141311);--ink:light-dark(#1d1b18,#ece8e1);--mute:light-dark(#6d675e,#9a948a);--line:light-dark(#d9d4ca,#33302b);--acc:#b08a3e}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:16px/1.5 ui-sans-serif,system-ui,sans-serif;padding:16px}
+main{width:min(420px,100%)}
+h1{font-size:28px;margin:0 0 6px;font-weight:600}
+p{color:var(--mute);margin:0 0 18px;font-size:15px}
+label{display:block;font-size:14px;margin-bottom:6px}
+input{width:100%;font:16px ui-monospace,Menlo,monospace;padding:12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink)}
+input:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button{margin-top:12px;width:100%;min-height:44px;font:600 16px ui-sans-serif,system-ui,sans-serif;border:0;border-radius:8px;background:var(--acc);color:#fff;cursor:pointer}
+code{font:13px ui-monospace,Menlo,monospace;background:light-dark(#ebe6dc,#23211e);padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}
+#err{color:#c0392b;font-size:14px;min-height:21px;margin:8px 0 0}
+</style>
+</head>
+<body>
+<main>
+  <h1>Crowmark</h1>
+  <p>Paste the admin token once. This browser stays signed in for 30 days.</p>
+  <form id="f">
+    <label for="token">Admin token</label>
+    <input id="token" name="token" type="password" autocomplete="off" required>
+    <button type="submit">Sign in</button>
+    <div id="err" role="alert"></div>
+  </form>
+  <p style="margin-top:18px;font-size:14px">Print it with <code>crowmark token show admin</code>, or in Docker <code>docker exec crowmark crowmark token show admin</code>.</p>
+</main>
+<script>
+{
+  const f = document.getElementById('f'), err = document.getElementById('err');
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    err.textContent = '';
+    const r = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: document.getElementById('token').value.trim() }) });
+    if (r.ok) { location.href = '/'; return; }
+    err.textContent = (await r.json().catch(() => ({}))).detail || 'Sign-in failed.';
+  });
+}
+</script>
+</body>
+</html>

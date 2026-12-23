@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux · unit, end-to-end, UI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: git identity for the test repos
+        run: |
+          git config --global user.name "crowmark-ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - name: End-to-end (fake sbx and claude)
+        run: python3 tests/e2e/e2e.py
+      - name: Modes end-to-end
+        run: python3 tests/e2e/modes_e2e.py
+      - name: Playwright
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
+          npm init -y >/dev/null
+          npm install playwright@1
+          npx playwright install --with-deps chromium
+      - name: UI in Chromium
+        run: PW_DIR="$RUNNER_TEMP/pw" python3 tests/ui/run_ui.py
+
+  other-os:
+    name: ${{ matrix.os }} · build and unit tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: git identity for the test repos
+        shell: bash
+        run: |
+          git config --global user.name "crowmark-ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: It starts and answers
+        shell: bash
+        run: |
+          export CROWMARK_DATA="$RUNNER_TEMP/data" CROWMARK_PROJECTS="$RUNNER_TEMP/projects" CROWMARK_LISTEN=127.0.0.1:7878
+          ./target/release/crowmark --version
+          ./target/release/crowmark serve & pid=$!
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:7878/api/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:7878/api/health
+          kill $pid || true
+
+  docker:
+    name: Docker image · smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 tests/docker/smoke.py

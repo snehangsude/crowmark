@@ -1,0 +1,17 @@
+# Build output
+target/
+__pycache__/
+node_modules/
+
+# Your local config and secrets (crowmark.example.toml stays tracked)
+crowmark.toml
+.env
+.env.*
+!.env.example
+
+# Logs and OS files
+*.log
+.DS_Store
+
+# Agent worktrees
+.claude/worktrees/

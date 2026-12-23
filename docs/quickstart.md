@@ -1,0 +1,92 @@
+# Quickstart
+
+From nothing to a reviewed branch in your repo, in about ten minutes.
+
+## 1. Install what it needs
+
+- **sbx** (Docker Sandboxes): https://docs.docker.com/sandboxes-cli/install/
+  then `sbx login`. Runs on macOS 14+ (Apple silicon), Windows 11 (x64) and
+  Linux with KVM. Docker Desktop isn't needed.
+- **git**.
+- **Crowmark**: download the binary for your OS from the releases page, or
+  build it with `cargo build --release` (Rust stable).
+
+Check the machine:
+
+```bash
+crowmark doctor
+```
+
+## 2. Start it and sign in
+
+```bash
+crowmark serve          # http://127.0.0.1:7878
+crowmark token show     # copy this
+```
+
+Open http://127.0.0.1:7878 and paste the token. The browser stays signed in
+for 30 days.
+
+![Sign-in page](images/0-sign-in.png)
+
+## 3. Add a project
+
+**Add project** (top right) → give the path to a git repo on your machine.
+Crowmark clones it into `~/crowmark/<name>/`, writes a `sandbox.toml` there
+and creates a sandbox for it. Your repo itself isn't touched.
+
+Already have a slot folder with a `sandbox.toml`? Run `crowmark serve` in
+that folder instead, or choose **Existing slot folder** in Add project.
+
+## 4. Make a card and plan it
+
+**+ Card** in Backlog, write what you want, then drag it to **To do**.
+Crowmark makes a branch and worktree for it (`cm-<id>`, from your repo's
+latest main) and a read-only agent writes a plan: what it will touch, which
+checks prove it works, the steps, and any questions.
+
+![The board](images/1-board.png)
+
+## 5. Approve
+
+Open the card. Read the plan, then choose:
+
+- **Mode**: *manual* (you drive the session), *assisted* (it builds and stops
+  at every question), or *auto* (it also answers small technical questions
+  itself; needs at least one real check).
+- **Models per step**: the **?** next to each explains it.
+- **Budget**: optional. Leave empty for no limit.
+
+![Approving a plan](images/2-approve.png)
+
+Anything that touches terraform always runs in manual.
+
+## 6. Watch it build
+
+Assisted and auto builds run on their own: watch the **Transcript**, and
+answer in the card when it shows **Needs you**. When the build is done,
+the plan's checks run in the sandbox, then a reviewer agent reads the diff.
+
+Manual builds open a live Claude Code session in the card. Type into it at
+the bottom.
+
+![A manual session](images/3-session.png)
+
+## 7. Review and push
+
+When the card says **Ready**, open **Changes** to read the diff.
+
+![Changes](images/4-changes.png)
+
+**Push branch** copies the branch into your repo. It never rewrites a branch
+you already have, and it refuses if the commits look like they contain
+credentials (you can override that if they're not real). Then open a pull
+request from your repo as usual.
+
+Drag the card to **Done** when you're finished: its worktree is removed, and
+the branch stays.
+
+## Next
+
+- [README](../README.md): the full feature list, the CLI, config.
+- [SECURITY.md](../SECURITY.md): what is and isn't protected.

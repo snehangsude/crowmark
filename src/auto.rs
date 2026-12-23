@@ -1,0 +1,563 @@
+//! Assisted and auto builds: headless Claude Code runs in the task's worktree,
+//! one step at a time, with you pulled in only when needed.
+//!
+//!   build run (resumes the planning session)
+//!     → the agent stopped on `QUESTION [...]:`  → assisted: Needs You.
+//!                                                 auto: bounded (technical) questions are answered
+//!                                                 by the auto model and logged; product calls and
+//!                                                 anything it won't answer go to Needs You.
+//!     → it touched terraform                    → Needs You; take over in manual (never automatic)
+//!     → the plan's checks run in the sandbox    → failing: auto retries (twice) with the output,
+//!                                                 assisted asks you
+//!     → a reviewer (its own model, its own read-only worktree) reads the diff
+//!                                               → approve: Ready for your sign-off
+//!                                               → changes: auto fixes (counts as a retry), assisted asks
+//! Every run is bounded by what's left of the approved budget (turns, minutes,
+//! dollars); when it's spent the task stops for you. Your answer, more budget,
+//! "take over" (an interactive session, after the current run and its
+//! sub-agents finish) or cancel are the ways on.
+
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use crate::app::{ApiError, App};
+use crate::config::Workspace;
+use crate::model::{parse_auto_answer, parse_questions, parse_verdict, Binding, Plan};
+use crate::runner::{self, Outcome};
+use crate::slot::headless;
+use crate::state::{Spent, Status, Task};
+
+pub const MAX_FIX_ATTEMPTS: u32 = 2;
+pub const CHECK_TIMEOUT_S: u64 = 900;
+pub const REVIEW_MINUTES: u64 = 15;
+pub const REVIEW_DOLLARS: f64 = 1.0;
+pub const AUTO_ANSWER_DOLLARS: f64 = 0.25;
+
+/// Tools for build runs. Terraform is denied outright (plans that touch it never
+/// get here), and agents can't push: only Crowmark pushes, after a credential scan.
+pub const BUILD_TOOLS: &str = "Bash,Read,Edit,MultiEdit,Write,Grep,Glob,Task,TodoWrite";
+pub const DENIED: &[&str] = &["Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)", "Bash(git push:*)"];
+
+/// What's left of the budget; `None` = that part has no limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Left {
+    pub turns: Option<u64>,
+    pub seconds: Option<u64>,
+    pub dollars: Option<f64>,
+}
+
+/// With no time budget, a single run still ends after this long (a hung
+/// process otherwise holds its sandbox slot forever).
+pub const NO_LIMIT_RUN_SECONDS: u64 = 12 * 3600;
+
+impl Left {
+    pub fn exhausted(&self) -> Option<&'static str> {
+        if self.turns == Some(0) {
+            Some("turns")
+        } else if self.seconds.is_some_and(|s| s < 30) {
+            Some("minutes")
+        } else if self.dollars.is_some_and(|d| d < 0.01) {
+            Some("dollars")
+        } else {
+            None
+        }
+    }
+
+    pub fn run_seconds(&self) -> u64 {
+        self.seconds.unwrap_or(NO_LIMIT_RUN_SECONDS)
+    }
+}
+
+pub fn budget_left(b: &Binding, spent: &Spent, extra: &Spent) -> Left {
+    let turns = b.budget.turns.map(|t| (t as u64 + extra.turns).saturating_sub(spent.turns));
+    let seconds = b.budget.minutes.map(|m| (m as u64 * 60 + extra.seconds).saturating_sub(spent.seconds));
+    let dollars = b.budget.dollars.map(|d| (d + extra.dollars - spent.dollars).max(0.0));
+    Left { turns, seconds, dollars }
+}
+
+pub fn is_terraform_path(p: &str) -> bool {
+    let l = p.to_ascii_lowercase();
+    l.ends_with(".tf") || l.ends_with(".tfvars") || l.ends_with(".tf.json") || l.ends_with(".tfvars.json") || l.ends_with(".tofu")
+        || l.ends_with(".tofu.json") || l.ends_with(".hcl") || l.split('/').any(|seg| seg == "terraform" || seg == ".terraform")
+}
+
+pub fn headless_brief(t: &Task, b: &Binding) -> String {
+    let mut p = String::new();
+    p.push_str("Your plan was approved. Build it now, in this worktree, without waiting for approval of each step.\n\n");
+    p.push_str(&format!("Mode: {}.\n", b.mode));
+    p.push_str(concat!(
+        "If you need a decision you can't make from the plan and the code, stop and end your reply with one line per question:\n",
+        "QUESTION [technical]: <a question about how to implement it, answerable from the code>\n",
+        "QUESTION [product]: <a product, wording, scope, data or business decision>\n",
+        "Never guess a product decision. Don't run terraform (or tofu/terragrunt) and don't edit terraform files.\n",
+        "Don't push: Crowmark pushes the branch when the user signs it off. Never commit credentials or .env files.\n",
+    ));
+    if let Some(plan) = &t.plan {
+        if !plan.checks.is_empty() {
+            p.push_str("\nWhen you're done, these checks must pass (they'll be run for you afterwards):\n");
+            for c in &plan.checks {
+                p.push_str(&format!("- {c}\n"));
+            }
+        }
+    }
+    p.push_str("\nCommit your work on this worktree's branch when it's complete.\n");
+    p
+}
+
+fn auto_answer_prompt(plan: Option<&Plan>, q: &str) -> String {
+    let mut p = String::from("You answer implementation questions for a coding agent, using only the approved plan and the code in this repository (read it with Read, Grep, Glob).\n\n");
+    if let Some(plan) = plan {
+        p.push_str("# Approved plan\n");
+        p.push_str(&plan.text);
+        p.push_str("\n\n");
+    }
+    p.push_str(&format!("# Question\n{q}\n\n"));
+    p.push_str("Reply with exactly one line: `ANSWER: <the answer>` if the plan or the code settles it, or `ESCALATE: <why>` if it needs the user (a product decision, missing information, or anything risky).\n");
+    p
+}
+
+fn review_prompt(t: &Task, diff: &str, checks: Option<&Value>) -> String {
+    let mut p = String::from("You are reviewing a change before the user signs it off. You can read the repository (this worktree is at the change's HEAD) but not edit it.\n\n");
+    if let Some(plan) = &t.plan {
+        p.push_str("# Approved plan\n");
+        p.push_str(&plan.text);
+        p.push_str("\n\n");
+    }
+    if let Some(c) = checks {
+        p.push_str(&format!("# Checks\nAll passed: {}\n\n", c.get("passed").and_then(Value::as_bool).unwrap_or(false)));
+    }
+    p.push_str("# Diff against the base the plan was approved on\n```diff\n");
+    p.push_str(diff);
+    p.push_str("\n```\n\n");
+    p.push_str("Check: does it do what the plan says, nothing more; bugs, missing edge cases or tests; anything risky (secrets, data loss, terraform).\n");
+    p.push_str("Start your reply with `VERDICT: approve` or `VERDICT: changes`, then list concrete notes (what and where).\n");
+    p
+}
+
+impl App {
+    /// Start the next step for approved assisted/auto tasks, as admission allows.
+    pub async fn schedule_headless(self: &Arc<Self>) {
+        let ready: Vec<Task> = {
+            let st = self.state.lock().unwrap();
+            if st.paused {
+                return;
+            }
+            let mut v: Vec<Task> = st.tasks.values()
+                .filter(|t| t.status == Status::Approved && t.approval.as_ref().map(|b| b.mode != "manual").unwrap_or(false))
+                .filter(|t| !st.is_held(t.workspace.as_deref()))
+                .cloned().collect();
+            v.sort_by_key(|t| t.queued_seq);
+            v
+        };
+        for t in ready {
+            if t.take_over {
+                if let Err(e) = self.take_over_now(&t).await {
+                    let _ = self.record(Some(&t.id), "question.asked", "crowmark", json!({"source": "error", "kind": "error", "text": format!("couldn't open the session to take over: {e}")}));
+                }
+                continue;
+            }
+            let Some(ws) = t.workspace.as_deref().and_then(|w| self.workspace(w)) else { continue };
+            let Some(sandbox) = self.sandbox_of(&t) else { continue };
+            if self.room_on(&ws, &sandbox).is_err() {
+                continue;
+            }
+            let b = t.approval.clone().unwrap();
+            let left = budget_left(&b, &t.spent, &t.extra_budget);
+            if let Some(what) = left.exhausted() {
+                let _ = self.record(Some(&t.id), "question.asked", "crowmark", json!({
+                    "source": "budget", "kind": "budget",
+                    "text": format!("The approved budget's {what} are used up ({} turns, {} min, ${:.2} spent). Add budget to continue, take over, or finish.",
+                        t.spent.turns, t.spent.seconds / 60, t.spent.dollars),
+                }));
+                continue;
+            }
+            let run_id = runner::new_run_id("build");
+            let started = match &t.resume {
+                Some(phase) => json!({"phase": phase, "resumed": true, "mode": b.mode}),
+                None => json!({"phase": "build", "run_id": run_id, "mode": b.mode}),
+            };
+            if self.record(Some(&t.id), "step.started", "crowmark", started).is_err() {
+                continue;
+            }
+            let me = self.clone();
+            tokio::spawn(async move {
+                let id = t.id.clone();
+                if let Err(e) = me.step_job(&t, &ws, &sandbox, &run_id, left).await {
+                    if me.active_phase(&id) {
+                        let _ = me.record(Some(&id), "question.asked", "crowmark", json!({"source": "error", "kind": "error", "text": e}));
+                    }
+                }
+                // You asked to take over while the step ran: open the session now that it stopped.
+                if let Some(now) = me.fresh(&id) {
+                    if now.take_over && matches!(now.status, Status::NeedsYou | Status::Ready) {
+                        let _ = me.take_over_now(&now).await;
+                    }
+                }
+                me.wake.notify_one();
+            });
+        }
+    }
+
+    fn active_phase(&self, id: &str) -> bool {
+        self.state.lock().unwrap().tasks.get(id).map(|t| t.status == Status::Building).unwrap_or(false)
+    }
+
+    /// One headless run in the task's worktree (build, auto-answer or review), with budget and cancel.
+    #[allow(clippy::too_many_arguments)]
+    async fn headless_run(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, phase: &str, tree: &str, prompt: &str, args: Vec<String>, timeout_s: u64) -> Result<Outcome, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels.lock().unwrap().insert(run_id.to_string(), cancel.clone());
+        if !self.active_phase(&t.id) {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut prelude = vec![];
+        if let Some(b) = &t.approval {
+            prelude.push(headless::export_env("CLAUDE_CODE_SUBAGENT_MODEL", &b.models.sub));
+        }
+        let started = std::time::Instant::now();
+        let out = runner::run(runner::RunSpec {
+            ws, sandbox, run_id, tree: Some(tree), prompt, timeout_s, claude_args: args, cancel, prelude,
+        }, self.run_ticker(&t.id, run_id)).await;
+        self.cancels.lock().unwrap().remove(run_id);
+        let out = out?;
+        let secs = started.elapsed().as_secs();
+        self.record(Some(&t.id), "run.finished", "crowmark", json!({
+            "run_id": run_id, "phase": phase, "session_id": out.session_id, "exit_code": out.exit_code,
+            "timed_out": out.timed_out, "cancelled": out.cancelled, "turns": out.num_turns.unwrap_or(0),
+            "seconds": secs, "dollars": out.cost_usd.unwrap_or(0.0), "is_error": out.is_error,
+        }))?;
+        Ok(out)
+    }
+
+    fn ask(&self, id: &str, source: &str, kind: &str, text: &str, extra: Value) -> Result<(), String> {
+        let mut d = json!({"source": source, "kind": kind, "text": text});
+        if let (Value::Object(m), Value::Object(x)) = (&mut d, extra) {
+            m.extend(x);
+        }
+        self.record(Some(id), "question.asked", "crowmark", d).map(|_| ())
+    }
+
+    fn fresh(&self, id: &str) -> Option<Task> {
+        self.state.lock().unwrap().tasks.get(id).cloned()
+    }
+
+    /// The build run and the questions it stopped on. Ok(true): go on to the checks.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_run(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, b: &Binding, tree: &str) -> Result<bool, String> {
+        let (b, tree) = (b.clone(), tree.to_string());
+        let auto = b.mode == "auto";
+        let prompt = t.next_prompt.clone().unwrap_or_else(|| "Continue where you left off and finish the approved plan.".into());
+        let mut args = Vec::new();
+        if let Some(sid) = &t.session_id {
+            args.extend(["--resume".to_string(), sid.clone()]);
+        }
+        args.extend(["--model".into(), b.models.build.clone(), "--permission-mode".into(), "acceptEdits".into(),
+                     "--allowedTools".into(), BUILD_TOOLS.into()]);
+        if let Some(n) = left.turns {
+            args.extend(["--max-turns".into(), n.to_string()]);
+        }
+        if let Some(d) = left.dollars {
+            args.extend(["--max-budget-usd".into(), format!("{d:.2}")]);
+        }
+        args.push("--disallowedTools".into());
+        args.extend(DENIED.iter().map(|s| s.to_string()));
+        let out = self.headless_run(t, ws, sandbox, run_id, "build", &tree, &prompt, args, left.run_seconds()).await?;
+        let Some(now) = self.fresh(&t.id) else { return Ok(false) };
+        if now.status != Status::Building {
+            return Ok(false); // cancelled or finished meanwhile
+        }
+        if now.take_over {
+            return self.take_over_now(&now).await.map(|_| false);
+        }
+        if out.timed_out || out.exit_code != 0 || out.is_error {
+            let left = budget_left(&b, &now.spent, &now.extra_budget);
+            let (source, text) = if left.exhausted().is_some() || (out.timed_out && left.seconds.is_some()) {
+                ("budget", format!("The build run stopped at the budget limit ({} turns, {} min, ${:.2} spent so far). Add budget to continue, take over, or finish.",
+                    now.spent.turns, now.spent.seconds / 60, now.spent.dollars))
+            } else if out.timed_out {
+                ("error", format!("The build run was stopped after {} hours (the safety limit for one run with no time budget). Answer to carry on, take over, or finish.", NO_LIMIT_RUN_SECONDS / 3600))
+            } else {
+                let detail = out.result_text.clone().filter(|s| !s.trim().is_empty()).unwrap_or(out.stderr_tail.clone());
+                ("error", format!("The build run exited {}: {}", out.exit_code, detail.chars().take(600).collect::<String>()))
+            };
+            return self.ask(&t.id, source, source, &text, json!({})).map(|_| false);
+        }
+        let reply = out.result_text.clone().unwrap_or_default();
+        let qs = parse_questions(&reply);
+        if !qs.is_empty() {
+            if auto && qs.iter().all(|q| q.bounded) {
+                let mut answers = Vec::new();
+                for q in &qs {
+                    let rid = runner::new_run_id("answer");
+                    self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "auto_answer", "run_id": rid}))?;
+                    let args = vec!["--model".into(), b.models.auto.clone(), "--tools".into(), "Read,Grep,Glob".into(),
+                                    "--max-turns".into(), "8".into(), "--max-budget-usd".into(), format!("{AUTO_ANSWER_DOLLARS:.2}")];
+                    let a = self.headless_run(t, ws, sandbox, &rid, "auto_answer", &tree, &auto_answer_prompt(t.plan.as_ref(), &q.text), args, 300).await?;
+                    if !self.active_phase(&t.id) {
+                        return Ok(false);
+                    }
+                    match a.result_text.as_deref().and_then(parse_auto_answer).filter(|_| a.exit_code == 0) {
+                        Some(ans) => {
+                            self.record(Some(&t.id), "question.auto_answered", "crowmark", json!({"question": q.text, "answer": ans, "model": b.models.auto}))?;
+                            answers.push(format!("Q: {}\nA: {ans}", q.text));
+                        }
+                        None => {
+                            return self.ask(&t.id, "agent", "technical", &q.text, json!({"escalated_by": "auto-answerer", "reply": a.result_text, "questions": qs})).map(|_| false);
+                        }
+                    }
+                }
+                self.record(Some(&t.id), "build.continue", "crowmark", json!({
+                    "prompt": format!("Answers to your questions (from the plan and the code):\n\n{}\n\nCarry on.", answers.join("\n\n")),
+                }))?;
+                return Ok(false);
+            }
+            let kind = if qs.iter().any(|q| q.kind == "product") { "product" } else { "technical" };
+            let text = qs.iter().map(|q| q.text.clone()).collect::<Vec<_>>().join("\n");
+            return self.ask(&t.id, "agent", kind, &text, json!({"questions": qs})).map(|_| false);
+        }
+        Ok(true)
+    }
+
+    /// build → questions → terraform → checks → review, for one approved step.
+    /// A step resumed after a restart (`t.resume`) skips the build run, and
+    /// for "review" the checks too.
+    async fn step_job(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left) -> Result<(), String> {
+        let b = t.approval.clone().ok_or("approved without a binding")?;
+        let tree = t.tree.clone().ok_or("no worktree")?;
+        let auto = b.mode == "auto";
+        if t.resume.is_none() && !self.build_run(t, ws, sandbox, run_id, left, &b, &tree).await? {
+            return Ok(());
+        }
+        // Terraform is always manual, whoever runs it.
+        // From where the branch forks, not where it was at planning: commits
+        // planted on it before then are checked too.
+        let base = t.diff_base.clone().unwrap_or_else(|| b.base_sha.clone());
+        let project = t.slot_project.clone().ok_or("no slot project")?;
+        let changes = runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?;
+        let files = changes.files.clone();
+        let tf: Vec<&String> = files.iter().filter(|f| is_terraform_path(f)).collect();
+        if !tf.is_empty() {
+            return self.ask(&t.id, "terraform", "product", "The build changed terraform files. Terraform is never run or approved automatically: take over in manual to continue, or finish it as failed.",
+                json!({"files": tf}));
+        }
+        // Credentials in what it wrote: stop before anything reads or ships the diff.
+        let found = changes.secrets.clone();
+        if !found.is_empty() {
+            self.record(Some(&t.id), "secrets.found", "crowmark", json!({"where": "diff", "findings": found}))?;
+            let list: Vec<String> = found.iter().map(|f| format!("{} in {}:{}", f.kind, f.file.as_deref().unwrap_or("?"), f.line.unwrap_or(0))).collect();
+            return self.ask(&t.id, "secrets", "technical", &format!("The build added what looks like credentials: {}. Tell it to remove them (and use environment variables), or take over.", list.join("; ")),
+                json!({"findings": found}));
+        }
+        // The plan's checks, inside the sandbox.
+        let resume_review = t.resume.as_deref() == Some("review");
+        let checks: Vec<String> = if resume_review { vec![] } else { t.plan.as_ref().map(|p| p.checks.clone()).unwrap_or_default() };
+        let mut check_summary = if resume_review { t.checks.clone() } else { None };
+        if !checks.is_empty() {
+            self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "checks"}))?;
+            let mut results = Vec::new();
+            for c in &checks {
+                if !self.active_phase(&t.id) {
+                    return Ok(());
+                }
+                results.push(runner::run_check(sandbox, &tree, c, CHECK_TIMEOUT_S).await);
+            }
+            let passed = results.iter().all(|r| r.passed);
+            let summary = json!({"passed": passed, "results": results});
+            self.record(Some(&t.id), "checks.finished", "crowmark", summary.clone())?;
+            if !self.active_phase(&t.id) {
+                return Ok(());
+            }
+            if !passed {
+                let failing: Vec<String> = results.iter().filter(|r| !r.passed)
+                    .map(|r| format!("$ {}\n(exit {})\n{}", r.cmd, r.exit_code, r.output)).collect();
+                let now = self.fresh(&t.id).ok_or("task vanished")?;
+                let left = budget_left(&b, &now.spent, &now.extra_budget);
+                if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
+                    self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true,
+                        "prompt": format!("These checks failed. Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))}))?;
+                    return Ok(());
+                }
+                return self.ask(&t.id, "checks", "technical", &format!("{} of {} checks failed.", failing.len(), results.len()), json!({"failing": failing}));
+            }
+            check_summary = Some(summary);
+        }
+        // Review, in its own worktree, with its own model.
+        let (rtree, head) = runner::review_tree(ws, &project, &tree, sandbox).await?;
+        let diff = runner::cap_text(runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?.diff, 60_000);
+        let rid = runner::new_run_id("review");
+        self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "review", "run_id": rid, "tree": rtree, "head": head}))?;
+        let args = vec!["--model".into(), b.models.review.clone(), "--tools".into(), "Read,Grep,Glob".into(),
+                        "--max-budget-usd".into(), format!("{REVIEW_DOLLARS:.2}")];
+        let r = self.headless_run(t, ws, sandbox, &rid, "review", &rtree, &review_prompt(t, &diff, check_summary.as_ref()), args, REVIEW_MINUTES * 60).await?;
+        if !self.active_phase(&t.id) {
+            return Ok(());
+        }
+        let verdict = r.result_text.as_deref().ok_or_else(|| "the review run ended without a reply".to_string()).and_then(parse_verdict);
+        let (approved, notes) = match verdict {
+            Ok(v) => v,
+            Err(e) => return self.ask(&t.id, "review", "technical", &format!("The review didn't finish properly: {e}"), json!({"reply": r.result_text})),
+        };
+        self.record(Some(&t.id), "review.finished", "crowmark", json!({"approved": approved, "notes": notes, "head": head, "model": b.models.review}))?;
+        if approved {
+            self.record(Some(&t.id), "task.ready", "crowmark", json!({"head": head}))?;
+            return Ok(());
+        }
+        let now = self.fresh(&t.id).ok_or("task vanished")?;
+        let left = budget_left(&b, &now.spent, &now.extra_budget);
+        if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
+            self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true,
+                "prompt": format!("A reviewer asked for changes. Address them and commit:\n\n{notes}")}))?;
+            return Ok(());
+        }
+        self.ask(&t.id, "review", "technical", "The reviewer asked for changes.", json!({"notes": notes}))
+    }
+
+    /// Your answer to a Needs You stop: carries on with the next build run. Optionally adds budget.
+    pub fn answer(&self, id: &str, text: &str, add: Option<AddBudget>) -> Result<(), ApiError> {
+        let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+        if t.status != Status::NeedsYou {
+            return Err(ApiError::Conflict(format!("task is {}, not waiting for you", format!("{:?}", t.status).to_lowercase()), json!({})));
+        }
+        let source = t.question.as_ref().and_then(|q| q.get("source")).and_then(Value::as_str).unwrap_or("").to_string();
+        if source == "terraform" {
+            return Err(ApiError::Conflict("terraform changes can't be continued automatically: take over (manual) or finish".into(), json!({})));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ApiError::Bad("write an answer (or what to do next)".into()));
+        }
+        if text.chars().count() > crate::build::MAX_INPUT {
+            return Err(ApiError::Bad(format!("answer is over {} characters", crate::build::MAX_INPUT)));
+        }
+        let b = t.approval.clone().ok_or_else(|| ApiError::Internal("no binding".into()))?;
+        let mut extra = t.extra_budget.clone();
+        if let Some(a) = &add {
+            a.validate()?;
+            extra.turns += a.turns;
+            extra.seconds += a.minutes * 60;
+            extra.dollars += a.dollars;
+        }
+        if let Some(what) = budget_left(&b, &t.spent, &extra).exhausted() {
+            return Err(ApiError::Conflict(format!("the budget's {what} are used up: add budget with your answer"), json!({"spent": t.spent})));
+        }
+        if let Some(a) = add {
+            self.record(Some(id), "budget.extended", "you", json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})).map_err(ApiError::Internal)?;
+        }
+        self.record(Some(id), "question.answered", "you", json!({"text": text, "question": t.question})).map_err(ApiError::Internal)?;
+        let prompt = match source.as_str() {
+            "agent" => format!("The user answered your questions:\n\n{text}\n\nCarry on."),
+            _ => format!("Note from the user:\n\n{text}\n\nCarry on."),
+        };
+        self.record(Some(id), "build.continue", "you", json!({"prompt": prompt})).map_err(ApiError::Internal)?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Switch a headless build to an interactive session you drive. If a run is
+    /// going, it (and its sub-agents) finish first; then the session opens.
+    pub async fn take_over(self: &Arc<Self>, id: &str) -> Result<Value, ApiError> {
+        let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+        let headless = t.approval.as_ref().map(|b| b.mode != "manual").unwrap_or(false);
+        if !headless {
+            return Err(ApiError::Conflict("only assisted and auto builds can be taken over".into(), json!({})));
+        }
+        match t.status {
+            Status::Building if t.pane.is_none() => {
+                self.record(Some(id), "takeover.requested", "you", json!({"when": "after the current run and its sub-agents finish"})).map_err(ApiError::Internal)?;
+                Ok(json!({"ok": true, "pending": true}))
+            }
+            Status::NeedsYou | Status::Ready | Status::Approved => {
+                self.record(Some(id), "takeover.requested", "you", json!({})).map_err(ApiError::Internal)?;
+                let t = self.fresh(id).ok_or_else(|| ApiError::NotFound(id.into()))?;
+                self.take_over_now(&t).await.map_err(ApiError::Internal)?;
+                Ok(json!({"ok": true, "pending": false}))
+            }
+            s => Err(ApiError::Conflict(format!("task is {}; can't take over now", format!("{s:?}").to_lowercase()), json!({}))),
+        }
+    }
+
+    pub(crate) async fn take_over_now(self: &Arc<Self>, t: &Task) -> Result<(), String> {
+        match self.open_session(t, crate::build::Start::TakeOver).await? {
+            true => Ok(()),
+            false => {
+                // No room right now: stays Approved with take_over set; the scheduler retries.
+                if t.status != Status::Approved {
+                    self.record(Some(&t.id), "build.continue", "crowmark", json!({"prompt": t.next_prompt}))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct AddBudget {
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub minutes: u64,
+    #[serde(default)]
+    pub dollars: f64,
+}
+
+impl AddBudget {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.turns > 500 || self.minutes > 24 * 60 || !(0.0..=200.0).contains(&self.dollars) || (self.turns == 0 && self.minutes == 0 && self.dollars == 0.0) {
+            return Err(ApiError::Bad("add_budget: turns ≤ 500, minutes ≤ 1440, dollars 0–200, and at least one above 0".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Budget, Models};
+
+    fn binding() -> Binding {
+        Binding { task_id: "t".into(), plan_hash: "p".into(), base_sha: "b".into(), mode: "auto".into(), criteria_hash: "c".into(),
+                  budget: Budget { turns: Some(40), minutes: Some(25), dollars: Some(2.0) }, models: Models::default() }
+    }
+
+    #[test]
+    fn budget_math() {
+        let b = binding();
+        let l = budget_left(&b, &Spent::default(), &Spent::default());
+        assert_eq!(l, Left { turns: Some(40), seconds: Some(1500), dollars: Some(2.0) });
+        assert!(l.exhausted().is_none());
+        let spent = Spent { turns: 40, seconds: 100, dollars: 0.5 };
+        assert_eq!(budget_left(&b, &spent, &Spent::default()).exhausted(), Some("turns"));
+        let extra = Spent { turns: 10, seconds: 0, dollars: 0.0 };
+        assert_eq!(budget_left(&b, &spent, &extra).turns, Some(10));
+        let spent = Spent { turns: 1, seconds: 1490, dollars: 0.5 };
+        assert_eq!(budget_left(&b, &spent, &Spent::default()).exhausted(), Some("minutes"));
+        let spent = Spent { turns: 1, seconds: 10, dollars: 2.5 };
+        let l = budget_left(&b, &spent, &Spent::default());
+        assert_eq!((l.dollars, l.exhausted()), (Some(0.0), Some("dollars")));
+        // No budget: never exhausted, no flags, a long safety timeout per run.
+        let mut nb = binding();
+        nb.budget = Budget::default();
+        let l = budget_left(&nb, &Spent { turns: 9999, seconds: 99_999, dollars: 999.0 }, &Spent::default());
+        assert_eq!((l.turns, l.seconds, l.dollars, l.exhausted()), (None, None, None, None));
+        assert_eq!(l.run_seconds(), NO_LIMIT_RUN_SECONDS);
+    }
+
+    #[test]
+    fn terraform_paths() {
+        for p in ["infra/main.tf", "x.tfvars", "a/terraform/readme.md", "envs/prod/terragrunt.hcl", "m.tf.json"] {
+            assert!(is_terraform_path(p), "{p}");
+        }
+        for p in ["src/app.py", "docs/terraforming.md", "tfx.py"] {
+            assert!(!is_terraform_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn add_budget_validation() {
+        assert!(AddBudget { turns: 10, ..Default::default() }.validate().is_ok());
+        assert!(AddBudget::default().validate().is_err());
+        assert!(AddBudget { dollars: -1.0, ..Default::default() }.validate().is_err());
+        assert!(AddBudget { turns: 501, ..Default::default() }.validate().is_err());
+    }
+}

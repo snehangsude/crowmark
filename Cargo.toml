@@ -1,0 +1,26 @@
+[package]
+name = "crowmark"
+version = "0.1.0"
+edition = "2021"
+description = "A board of cards per project; Claude Code agents in sbx sandboxes plan and build them."
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "signal", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2", default-features = false, features = ["json"] }
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1.13.2"
+tokio-stream = { version = "0.1", features = ["sync"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+
+[dev-dependencies]
+tempfile = "3"

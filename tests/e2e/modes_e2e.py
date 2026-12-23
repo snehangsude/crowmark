@@ -1,0 +1,1265 @@
+#!/usr/bin/env python3
+"""End-to-end: assisted and auto builds, push/pull/diff, the credential scan,
+agents per slot, the master agent, adding projects, the CLI, live events, and
+coming from slot.
+
+The real crowmark binary + the fake `sbx` and `claude`
+(tests/e2e/fakebin). Card titles steer the fake agent (see fakebin/claude).
+
+    python3 tests/e2e/modes_e2e.py        # from the crowmark folder (builds first)
+
+Exit code 0 = all passed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SY = HERE.parent.parent
+BIN = SY / "target" / "debug" / "crowmark"
+tmp = Path(tempfile.mkdtemp(prefix="sy-modes-"))
+procs: list[subprocess.Popen] = []
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+port = free_port()
+URL = f"http://127.0.0.1:{port}"
+slot_root = tmp / "slot-root"
+host = tmp / "host" / "webapp"
+slot_dir = slot_root / "workspace" / "slot-1"
+repo = slot_dir / "webapp"
+sbx_state = tmp / "sbx-state"
+TOKEN = ""
+
+
+def call(method, path, body=None, token=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", f"Bearer {token or TOKEN}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, raw.decode()
+
+
+def wait_for(pred, what, timeout=30.0):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            last = pred()
+        except AssertionError as e:
+            last = e
+            last = None
+        if last:
+            return last
+        time.sleep(0.15)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def git(*a, cwd=repo):
+    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def setup_repo():
+    host.mkdir(parents=True)
+    git("init", "-q", "-b", "main", cwd=host)
+    git("config", "user.email", "e2e@example.invalid", cwd=host)
+    git("config", "user.name", "e2e", cwd=host)
+    (host / "README.md").write_text("hello\n")
+    git("add", ".", cwd=host)
+    git("commit", "-qm", "init", cwd=host)
+    repo.parent.mkdir(parents=True)
+    git("clone", "-q", str(host), str(repo), cwd=tmp)
+    git("config", "user.email", "e2e@example.invalid")
+    git("config", "user.name", "e2e")
+    (slot_root / "sandbox.toml").write_text(f'prefix = "e2e"\nmemory = "4g"\n\n[[project]]\npath = "{host}"\n')
+    sbx_state.mkdir()
+    (sbx_state / "sandboxes.json").write_text(json.dumps({"e2e-1-1": {"status": "running", "workspace": str(slot_dir)}}))
+
+
+def write_config(data="sy-data", watch=0):
+    # slot_root given as the sandbox.toml file and no `projects`: mapped by name.
+    (tmp / "crowmark.toml").write_text(f"""
+listen = "127.0.0.1:{port}"
+data_dir = "{tmp / data}"
+poll_ms = 200
+[defaults]
+projects_dir = "{tmp / 'projects'}"
+[master]
+watch_minutes = {watch}
+[[workspace]]
+id = "builds"
+slot_root = "{slot_root / 'sandbox.toml'}"
+slot = 1
+mode_cap = "auto"
+memory = {{ max_sessions = 6 }}
+""")
+
+
+def env():
+    e = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_")}
+    e.update(FAKE_SBX_STATE=str(sbx_state), CROWMARK_SKIP_KVM_CHECK="1", NO_COLOR="1", CROWMARK_TEST_HOLD=str(tmp / "hold"),
+             PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}")
+    return e
+
+
+def up():
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def start(args=None, cwd=None, extra_env=None, log="sy.log"):
+    e = env()
+    e.update(extra_env or {})
+    p = subprocess.Popen([str(BIN), "serve", *(args if args is not None else ["--config", str(tmp / "crowmark.toml")])],
+                         env=e, cwd=cwd, stdout=open(tmp / log, "a"), stderr=subprocess.STDOUT)
+    procs.append(p)
+    wait_for(lambda: up() or (p.poll() is not None and "exited"), "crowmark up")
+    if p.poll() is not None:
+        raise AssertionError(f"crowmark exited {p.returncode}: {(tmp / log).read_text()[-800:]}")
+    return p
+
+
+def stop(p):
+    p.send_signal(signal.SIGINT)
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    wait_for(lambda: not up(), "port free")
+
+
+# ── helpers ─────────────────────────────────────────────────────────────
+
+PROJECT = ""
+
+
+def card(title):
+    code, t = call("POST", "/api/tasks", {"title": title, "body": "details", "project_id": PROJECT})
+    assert code in (200, 201), (code, t)
+    code, b = call("PUT", f"/api/tasks/{t['id']}", {"column": "todo"})
+    assert code == 200, b
+    return t["id"]
+
+
+def task(tid):
+    code, t = call("GET", f"/api/cm/tasks/{tid}")
+    assert code == 200, (code, t)
+    return t
+
+
+def status_is(tid, *want, timeout=30.0):
+    def check():
+        t = task(tid)
+        if t["status"] in ("failed", "cancelled") and t["status"] not in want:
+            raise SystemExit(f"{tid} ended {t['status']}: {t.get('note')}")
+        return t if t["status"] in want else None
+    return wait_for(check, f"{tid} → {want}", timeout)
+
+
+def approve(tid, mode, **over):
+    t = status_is(tid, "awaiting_approval")
+    b = dict(t["proposal"]["binding"])
+    b.pop("task_id")
+    b["mode"] = mode
+    b.update(over)
+    return call("POST", f"/api/cm/tasks/{tid}/approve", b)
+
+
+def planned_and_approved(title, mode, **over):
+    tid = card(title)
+    code, body = approve(tid, mode, **over)
+    assert code == 200, body
+    return tid
+
+
+def journal(tid):
+    _, f = call("GET", "/api/cm/feed?since=0&limit=5000")
+    return [e for e in f["entries"] if e.get("task_id") == tid]
+
+
+def kinds(tid):
+    return [e["kind"] for e in journal(tid)]
+
+
+def runs_log(title_word=None, kind=None):
+    p = sbx_state / "runs.log"
+    rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+    return [r for r in rows if (title_word is None or title_word in r["title"].split()) and (kind is None or r["kind"] == kind)]
+
+
+def flag(argv, name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def started_in(tree):
+    """The interactive session started in this worktree (from the fake claude's log)."""
+    def find():
+        p = sbx_state / "starts.log"
+        rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+        rows = [r for r in rows if r["tree"] == tree]
+        return rows[-1] if rows else None
+    return wait_for(find, f"session in {tree}")
+
+
+results = []
+
+
+ONLY = [x for x in os.environ.get("ONLY", "").split(",") if x]
+
+
+def scenario(fn):
+    if ONLY and fn.__name__ not in ONLY and fn.__name__ != "projects_mapped_by_name":
+        return
+    try:
+        fn()
+        results.append((fn.__name__, None))
+        print(f"  PASS  {fn.__name__}", flush=True)
+    except BaseException as e:  # noqa: BLE001
+        results.append((fn.__name__, e))
+        print(f"  FAIL  {fn.__name__}: {e}", flush=True)
+        traceback.print_exc()
+
+
+def main():
+    global TOKEN, PROJECT
+    subprocess.run(["cargo", "build", "-q"], cwd=SY, check=True)
+    setup_repo()
+    write_config()
+    TOKEN = subprocess.run([str(BIN), "token", "show", "--config", str(tmp / "crowmark.toml")],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    sy = start()
+
+    @scenario
+    def projects_mapped_by_name():
+        global PROJECT
+        _, projects = call("GET", "/api/projects")
+        web = [p for p in projects if p["name"] == "webapp"]
+        assert len(web) == 1, projects
+        PROJECT = web[0]["id"]
+        _, st = call("GET", "/api/cm/state")
+        w = st["workspaces"][0]
+        assert (w["id"], w["slot"], w["mode_cap"]) == ("builds", 1, "auto"), w
+        assert "board project \"webapp\"" in (tmp / "sy.log").read_text()
+
+    @scenario
+    def auto_happy_path():
+        tid = card("[m] Add badge")
+        t = status_is(tid, "awaiting_approval")
+        modes = {m["requested"]: m for m in t["proposal"]["modes"]}
+        assert all(m["available"] for m in modes.values()), modes
+        assert t["proposal"]["binding"]["mode"] == "assisted"
+        models = dict(t["proposal"]["binding"]["models"], build="claude-haiku-5-5", review="claude-fable-5-2", sub="claude-sonnet-5-5")
+        code, body = approve(tid, "auto", models=models)
+        assert code == 200, body
+        t = status_is(tid, "ready")
+        plan_run = t["runs"][0]
+        b = runs_log("Add", "build")[-1]
+        a = b["argv"]
+        assert flag(a, "--resume") == f"sess-{plan_run}", "build resumes the planning session"
+        assert flag(a, "--model") == "claude-haiku-5-5"
+        assert flag(a, "--permission-mode") == "acceptEdits"
+        assert "--max-turns" not in a and "--max-budget-usd" not in a, "no budget by default: no limits passed"
+        assert t["approval"]["budget"] == {"turns": None, "minutes": None, "dollars": None}, t["approval"]["budget"]
+        assert "budget_left" not in t or all(v is None for v in t["budget_left"].values()), t.get("budget_left")
+        i = a.index("--disallowedTools")
+        assert a[i + 1:i + 5] == ["Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)", "Bash(git push:*)"], a
+        assert "Task" in flag(a, "--allowedTools").split(",")
+        assert b["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-sonnet-5-5"
+        assert b["env"]["CROWMARK_URL"] is None and b["env"]["CROWMARK_RUN_TOKEN"] is None, "agents get no token or URL"
+        assert b["sandbox"] == t["sandbox"] == "e2e-1-1", b
+        assert b["cwd"].endswith("/trees/" + t["tree"])
+        r = runs_log("Add", "review")[-1]
+        assert r["cwd"].endswith("/trees/" + t["tree"] + "-review"), "reviewer has its own worktree"
+        assert flag(r["argv"], "--model") == "claude-fable-5-2" and flag(r["argv"], "--tools") == "Read,Grep,Glob"
+        assert t["checks"]["passed"] and t["checks"]["results"][0]["cmd"] == "bash check.sh"
+        assert t["review"]["approved"] is True
+        assert t["spent"]["turns"] == 9 and abs(t["spent"]["dollars"] - 0.35) < 1e-6, t["spent"]
+        k = kinds(tid)
+        for want in ("step.started", "run.finished", "checks.finished", "review.finished", "task.ready"):
+            assert want in k, (want, k)
+        assert "question.asked" not in k
+        prompt = (slot_root / "runs" / b["rid"] / "prompt.md").read_text()
+        assert prompt.startswith("Your plan was approved") and "QUESTION [product]" in prompt and "bash check.sh" in prompt
+        assert "Don't push" in prompt
+        assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "x"})[0] == 409, "nothing to answer"
+        code, body = call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        assert code == 200, body
+        assert status_is(tid, "done")
+        assert wait_for(lambda: call("GET", f"/api/tasks/{tid}")[1]["column"] == "done", "card → done")
+
+    @scenario
+    def assisted_product_question():
+        tid = planned_and_approved("[m][ask] Recolour button", "assisted")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert (q["source"], q["kind"]) == ("agent", "product") and "blue or green" in q["text"], q
+        assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "   "})[0] == 422
+        assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "x" * 20001})[0] == 422
+        assert call("POST", f"/api/cm/tasks/nope/answer", {"text": "green"})[0] == 404
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "Green, the brand one."})
+        assert code == 200, body
+        t = status_is(tid, "ready")
+        b = runs_log("Recolour", "build")
+        assert len(b) == 2 and flag(b[1]["argv"], "--resume") == flag(b[0]["argv"], "--resume")
+        p2 = (slot_root / "runs" / b[1]["rid"] / "prompt.md").read_text()
+        assert "The user answered" in p2 and "Green, the brand one." in p2
+        assert not runs_log("Recolour", "auto_answer"), "assisted never auto-answers"
+        ans = [e for e in journal(tid) if e["kind"] == "question.answered"][0]
+        assert ans["actor"] == "you" and ans["data"]["question"]["kind"] == "product"
+
+    @scenario
+    def auto_answers_bounded_technical():
+        tid = planned_and_approved("[m][tech] Wire handler", "auto")
+        t = status_is(tid, "ready")
+        aa = [e for e in journal(tid) if e["kind"] == "question.auto_answered"]
+        assert len(aa) == 1 and "src/handler.py" in aa[0]["data"]["answer"], aa
+        assert "question.asked" not in kinds(tid)
+        a = runs_log("Wire", "auto_answer")[-1]
+        assert flag(a["argv"], "--model") == "claude-haiku-5-5" and flag(a["argv"], "--tools") == "Read,Grep,Glob"
+        p2 = (slot_root / "runs" / runs_log("Wire", "build")[-1]["rid"] / "prompt.md").read_text()
+        assert "Answers to your questions" in p2 and "src/handler.py" in p2
+
+    @scenario
+    def assisted_technical_comes_to_you():
+        tid = planned_and_approved("[m][tech] Wire other handler", "assisted")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["kind"] == "technical" and not runs_log("other", "auto_answer")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        status_is(tid, "failed")
+
+    @scenario
+    def auto_escalates_when_unsure():
+        tid = planned_and_approved("[m][tech][esc] Pick storage", "auto")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["escalated_by"] == "auto-answerer", t["question"]
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def auto_never_answers_product_calls():
+        tid = planned_and_approved("[m][ask] Choose copy", "auto")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["kind"] == "product" and not runs_log("Choose", "auto_answer")
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def auto_fixes_failing_checks():
+        tid = planned_and_approved("[m][checkfail] Fix empty case", "auto")
+        t = status_is(tid, "ready")
+        assert t["fix_attempts"] == 1, t["fix_attempts"]
+        fins = [e for e in journal(tid) if e["kind"] == "checks.finished"]
+        assert [e["data"]["passed"] for e in fins] == [False, True]
+        p2 = (slot_root / "runs" / runs_log("Fix", "build")[-1]["rid"] / "prompt.md").read_text()
+        assert "These checks failed" in p2 and "FAILED test_empty" in p2
+
+    @scenario
+    def assisted_asks_on_failing_checks():
+        tid = planned_and_approved("[m][checkfail] Fix null case", "assisted")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "checks" and "FAILED test_empty" in t["question"]["failing"][0]
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def auto_gives_up_after_two_fixes():
+        tid = planned_and_approved("[m][checkfail2] Flaky thing", "auto")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "checks" and t["fix_attempts"] == 2
+        assert len(runs_log("Flaky", "build")) == 3
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def reviewer_changes_then_approves():
+        tid = planned_and_approved("[m][reviewfix] Add tests", "auto")
+        t = status_is(tid, "ready")
+        revs = [e["data"]["approved"] for e in journal(tid) if e["kind"] == "review.finished"]
+        assert revs == [False, True], revs
+        assert len(runs_log("Add", "review")) >= 2
+
+    @scenario
+    def reviewer_without_verdict_asks_you():
+        tid = planned_and_approved("[m][reviewbad] Vague", "assisted")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "review" and "VERDICT" in t["question"]["text"], t["question"]
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def terraform_is_always_manual():  # noqa: C901
+        tid = planned_and_approved("[m][tfbuild] Infra tweak", "auto")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "terraform" and "infra/main.tf" in t["question"]["files"], t["question"]
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "go ahead"})
+        assert code == 409 and "terraform" in body["detail"], body
+        code, body = call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        assert code == 409, body
+        assert "checks.finished" not in kinds(tid) and "review.finished" not in kinds(tid)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/takeover")
+        assert code == 200 and body["pending"] is False, body
+        t = status_is(tid, "building")
+        assert t["pane"], "a manual session is open"
+        start = started_in(t["tree"])
+        assert start["tree"] == t["tree"] and start["claude"][:2] == ["--resume", t["session_id"]], start
+        assert not any(a.startswith("Your plan was approved") for a in start["claude"]), "take over adds no brief"
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
+
+    @scenario
+    def budget_stops_and_extends():
+        bad = card("[m] Bad budget")
+        assert approve(bad, "assisted", budget={"turns": 0})[0] == 422, "0 isn't a limit; leave it empty"
+        call("POST", f"/api/cm/tasks/{bad}/cancel", {})
+        tid = planned_and_approved("[m][budget] Big refactor", "assisted", budget={"turns": 12})
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "budget" and t["spent"]["turns"] == 12, t
+        assert flag(runs_log("Big", "build")[0]["argv"], "--max-turns") == "12"
+        assert "--max-budget-usd" not in runs_log("Big", "build")[0]["argv"], "only the limits you set"
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "carry on"})
+        assert code == 409 and "add budget" in body["detail"], body
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "carry on", "add_budget": {"turns": 0}})
+        assert code == 422, body
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "carry on", "add_budget": {"turns": -5}})
+        assert code in (400, 422), body
+        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "carry on", "add_budget": {"turns": 20, "minutes": 5}})
+        assert code == 200, body
+        t = status_is(tid, "ready")
+        assert flag(runs_log("Big", "build")[1]["argv"], "--max-turns") == "20", "only what's left"
+        assert "budget.extended" in kinds(tid)
+
+    @scenario
+    def crash_comes_to_you():
+        tid = planned_and_approved("[m][crash] Fragile", "auto")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "error" and "exited 2" in t["question"]["text"], t["question"]
+        code, _ = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "try again"})
+        assert code == 200
+        status_is(tid, "ready")
+
+    @scenario
+    def no_real_checks_no_auto():
+        tid = card("[m][nochecks] Docs only")
+        t = status_is(tid, "awaiting_approval")
+        auto = [m for m in t["proposal"]["modes"] if m["requested"] == "auto"][0]
+        assert auto["effective"] == "assisted" and not auto["available"] and "real check" in auto["why"][0], auto
+        code, body = approve(tid, "auto")
+        assert code == 409 and body["info"]["effective"] == "assisted", body
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def cancel_stops_a_build_run():
+        tid = planned_and_approved("[m][hangbuild] Endless", "auto")
+        wait_for(lambda: runs_log("Endless", "build"), "build run started")
+        rid = runs_log("Endless", "build")[-1]["rid"]
+        assert task(tid)["status"] == "building"
+        assert call("POST", f"/api/cm/tasks/{tid}/cancel", {})[0] == 200
+        status_is(tid, "cancelled")
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "agent stopped in the sandbox")
+        time.sleep(1)
+        assert task(tid)["status"] == "cancelled" and "question.asked" not in kinds(tid)
+
+    @scenario
+    def take_over_waits_for_the_run():
+        tid = planned_and_approved("[m][slowbuild][ask] Slow one", "assisted")
+        wait_for(lambda: runs_log("Slow", "build"), "build run started")
+        code, body = call("POST", f"/api/cm/tasks/{tid}/takeover")
+        assert code == 200 and body["pending"] is True, body
+        assert task(tid)["pane"] is None, "doesn't interrupt the run (or its sub-agents)"
+        t = wait_for(lambda: (x := task(tid))["pane"] and x, "session opened after the run", 20)
+        assert t["status"] == "building"
+        start = started_in(t["tree"])
+        assert start["claude"][:2] == ["--resume", t["session_id"]], start
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def restart_mid_build_recovers():
+        nonlocal sy
+        tid = planned_and_approved("[m][hangbuild] Survivor", "auto")
+        wait_for(lambda: runs_log("Survivor", "build"), "build run started")
+        rid = runs_log("Survivor", "build")[-1]["rid"]
+        stop(sy)
+        sy = start()
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "orphaned run stopped")
+        k = kinds(tid)
+        assert "run.killed" in k and "build.continue" in k, k
+        wait_for(lambda: len(runs_log("Survivor", "build")) == 2, "step started again")
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        status_is(tid, "cancelled")
+
+    @scenario
+    def restart_mid_checks_or_review_resumes():
+        nonlocal sy
+        # Hard stop while the checks run: they run again, the build doesn't.
+        tid = planned_and_approved("[m][slowcheck] Checked twice", "auto")
+        wait_for(lambda: task(tid)["phase"] == "checks", "checks running")
+        assert len(runs_log("Checked", "build")) == 1
+        sy.kill()
+        sy.wait()
+        sy = start()
+        t = status_is(tid, "ready")
+        assert len(runs_log("Checked", "build")) == 1, "no new build run"
+        k = kinds(tid)
+        assert "step.resumed" in k and "build.continue" not in k, k
+        assert k.count("checks.finished") == 1 and t["checks"]["passed"], k
+        assert t["fix_attempts"] == 0 and len(runs_log("Checked", "review")) == 1
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        # Hard stop during the review: only the review runs again.
+        tid = planned_and_approved("[m][slowreview] Reviewed twice", "auto")
+        wait_for(lambda: task(tid)["phase"] == "review" and runs_log("Reviewed", "review"), "review running")
+        rid = runs_log("Reviewed", "review")[-1]["rid"]
+        time.sleep(0.3)
+        sy.kill()
+        sy.wait()
+        sy = start()
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "orphaned review stopped")
+        t = status_is(tid, "ready")
+        k = kinds(tid)
+        assert len(runs_log("Reviewed", "build")) == 1 and len(runs_log("Reviewed", "review")) == 2
+        assert k.count("checks.finished") == 1 and "build.continue" not in k, k
+        assert t["checks"]["passed"] and t["review"]["approved"] and t["fix_attempts"] == 0
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def hand_opened_sessions_count():
+        (sbx_state / "claude_count").write_text("9")
+        def counted():
+            a = call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"][0]
+            return a["external"] == 9 - a["running"] and a["external"] > 0
+        wait_for(counted, "external sessions counted (total in the sandbox minus ours)", 25)
+        tid = card("[m] Waits for room")
+        time.sleep(1.5)
+        _, st = call("GET", "/api/cm/state")
+        t = [x for x in st["tasks"] if x["id"] == tid][0]
+        assert t["status"] == "queued" and t["waiting"], t
+        (sbx_state / "claude_count").write_text("0")
+        status_is(tid, "awaiting_approval", timeout=30)
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def plan_model_per_card():
+        code, t = call("POST", "/api/tasks", {"title": "[m] Fable plans this", "project_id": PROJECT, "plan_model": "claude-fable-5-2"})
+        assert code == 200, t
+        assert call("POST", "/api/tasks", {"title": "x", "project_id": PROJECT, "plan_model": "gpt-5"})[0] == 422
+        call("PUT", f"/api/tasks/{t['id']}", {"column": "todo"})
+        x = status_is(t["id"], "awaiting_approval")
+        assert x["plan_model"] == "claude-fable-5-2" and x["proposal"]["planned_by"] == "claude-fable-5-2", x["plan_model"]
+        init = json.loads((slot_root / "runs" / x["runs"][-1] / "transcript.jsonl").read_text().splitlines()[0])
+        assert flag(init["args"], "--model") == "claude-fable-5-2"
+        # Changing it and replanning uses the new model; the default is used when it's cleared.
+        call("PUT", f"/api/tasks/{t['id']}", {"plan_model": None})
+        tid2 = card("[m] Default planner")
+        y = status_is(tid2, "awaiting_approval")
+        assert y["plan_model"] == "claude-opus-5-5"
+        for i in (t["id"], tid2):
+            call("POST", f"/api/cm/tasks/{i}/cancel", {})
+
+    @scenario
+    def credentials_in_a_plan_are_masked():
+        tid = card("[secretplan] Rotate keys")
+        t = status_is(tid, "awaiting_approval")
+        key = "AKIA" + "ZZZZ1111YYYY2222"
+        assert key not in t["plan"]["text"] and "AKIA…[masked]" in t["plan"]["text"], t["plan"]["text"]
+        assert t["secrets"] and t["secrets"][0]["kind"] == "AWS access key" and key not in json.dumps(t["secrets"])
+        assert t["proposal"]["secrets"], "shown on the approval card"
+        assert key not in (tmp / "sy-data" / "journal.jsonl").read_text(), "never written to the journal"
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def credentials_in_a_diff_stop_the_build():
+        tid = planned_and_approved("[m][leak] Wire config", "auto")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert q["source"] == "secrets", q
+        kinds_found = sorted({f["kind"] for f in q["findings"]})
+        assert kinds_found == [".env file", "AWS access key"], q["findings"]
+        assert "checks.finished" not in kinds(tid) and "review.finished" not in kinds(tid), "nothing reads the diff before you do"
+        d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
+        assert d["secrets"] and ("AKIA" + "QQQQ3333RRRR4444") not in d["diff"], "the diff shown is masked"
+        # Push is refused; an explicit override works and is recorded.
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and body["info"]["secrets"], body
+        assert not git("branch", "--list", t["tree"], cwd=host)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {"allow_secrets": True})
+        assert code == 200 and git("rev-parse", t["tree"], cwd=host) == body["sha"], body
+        pushed = [e for e in journal(tid) if e["kind"] == "branch.pushed"][-1]
+        assert pushed["data"]["secrets_overridden"] is True and pushed["actor"] == "admin"
+        # Telling it to remove them carries on to Ready.
+        assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "remove them, use env vars"})[0] == 200
+        t = status_is(tid, "ready")
+        assert not call("GET", f"/api/cm/tasks/{tid}/diff")[1]["secrets"]
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        git("branch", "-D", t["tree"], cwd=host)
+
+    @scenario
+    def changes_and_push():
+        tid = planned_and_approved("[m] Ship it", "auto")
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 409, "not while it's building"
+        t = status_is(tid, "ready")
+        d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
+        assert "src/feature.txt" in d["files"] and "+[m] Ship it run 1" in d["diff"] and d["base"] == t["base_sha"], d["files"]
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, body
+        assert body["to"] == str(host) and git("rev-parse", t["tree"], cwd=host) == body["sha"] == git("rev-parse", "HEAD", cwd=slot_dir / "trees" / t["tree"])
+        assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=host) == "main", "your checkout isn't touched"
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200, "pushing again is fine"
+        assert task(tid)["pushed"]["sha"] == body["sha"]
+        # Uncommitted work blocks a push (it wouldn't be in the branch).
+        (slot_dir / "trees" / t["tree"] / "wip.txt").write_text("wip")
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and "uncommitted" in body["detail"], body
+        os.remove(slot_dir / "trees" / t["tree"] / "wip.txt")
+        # A key committed and then deleted is still in what a push sends: refused.
+        wt = slot_dir / "trees" / t["tree"]
+        (wt / "k.txt").write_text("key = " + "AKIA" + "QWERTYUIOPASDFGH" + "\n")
+        git("add", "k.txt", cwd=wt); git("commit", "-qm", "oops", cwd=wt)
+        git("rm", "-q", "k.txt", cwd=wt); git("commit", "-qm", "remove it", cwd=wt)
+        assert "k.txt" not in call("GET", f"/api/cm/tasks/{tid}/diff")[1]["files"], "the net diff no longer shows it"
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and body["info"]["secrets"][0]["file"] == "k.txt", body
+        assert git("rev-parse", t["tree"], cwd=host) != git("rev-parse", "HEAD", cwd=wt), "nothing landed"
+        assert git("for-each-ref", "refs/crowmark", cwd=host) == "", "no holding ref left behind"
+        # Your branch moved on its own: the push refuses to overwrite it.
+        git("reset", "-q", "--hard", "HEAD~2", cwd=wt)
+        git("branch", "-f", t["tree"], "main", cwd=host)
+        git("checkout", "-q", t["tree"], cwd=host); (host / "own.txt").write_text("mine"); git("add", "own.txt", cwd=host); git("commit", "-qm", "mine", cwd=host); git("checkout", "-q", "main", cwd=host)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and "not overwriting" in body["detail"], body
+        git("branch", "-f", t["tree"], git("rev-parse", "HEAD", cwd=wt), cwd=host)
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})[0] == 200
+        assert not (slot_dir / "trees" / t["tree"]).exists() and not (slot_dir / "trees" / (t["tree"] + "-review")).exists()
+        d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
+        assert "src/feature.txt" in d["files"], "changes still viewable from the branch after done"
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200, "and still pushable"
+        assert call("GET", "/api/cm/tasks/nope/diff")[0] == 404 and call("POST", "/api/cm/tasks/nope/push", {})[0] == 404
+
+    @scenario
+    def push_scan_loopholes():
+        key = "AKIA" + "PLANTEDKEY123456"
+        # Commits planted on a card's branch before it's planned are still scanned at push.
+        code, c = call("POST", "/api/tasks", {"title": "[m] Planted branch", "project_id": PROJECT})
+        tid = c["id"]
+        branch = "cm-" + "".join(ch for ch in tid if ch.isalnum())[:12].lower()
+        git("branch", branch, "main")
+        git("checkout", "-q", branch)
+        (repo / "deploy.cfg").write_text(f"key={key}\n")
+        git("add", "deploy.cfg"); git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "planted")
+        git("checkout", "-q", "main")
+        call("PUT", f"/api/tasks/{tid}", {"column": "todo"})
+        code, body = approve(tid, "auto")
+        assert code == 200, body
+        # The card's changes are measured from where the branch forks from
+        # main, so the build's own credential check sees the planted commit.
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "secrets" and t["question"]["findings"][0]["file"] == "deploy.cfg", t["question"]
+        assert "deploy.cfg" in call("GET", f"/api/cm/tasks/{tid}/diff")[1]["files"]
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and any(f.get("file") == "deploy.cfg" for f in body["info"]["secrets"]), body
+        assert git("branch", "--list", branch, cwd=host) == "", "nothing landed"
+        # A key in a commit message; a file renamed to .env.
+        wt = slot_dir / "trees" / t["tree"]
+        git("rm", "-q", "deploy.cfg", cwd=wt); git("commit", "-qm", "drop it", cwd=wt)
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 409, "still in the history"
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        tid = planned_and_approved("[m] Message key", "auto")
+        t = status_is(tid, "ready")
+        wt = slot_dir / "trees" / t["tree"]
+        (wt / "notes.txt").write_text("n\n"); git("add", "notes.txt", cwd=wt)
+        git("commit", "-qm", f"use {key}", cwd=wt)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and body["info"]["secrets"][0]["file"] == "(commit message)", body
+        git("reset", "-q", "--hard", "HEAD~1", cwd=wt)
+        (wt / "settings.txt").write_text("A=1\n"); git("add", "settings.txt", cwd=wt); git("commit", "-qm", "s", cwd=wt)
+        git("mv", "settings.txt", ".env", cwd=wt); git("commit", "-qm", "rename", cwd=wt)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and any(f.get("file") == ".env" for f in body["info"]["secrets"]), body
+        git("reset", "-q", "--hard", "HEAD~2", cwd=wt)
+        # A key in a file name, in a UTF-16 file, in an author's email.
+        def refused(where):
+            code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+            assert code == 409 and [f["file"] for f in body["info"]["secrets"]] == [where], body
+            git("reset", "-q", "--hard", "HEAD~1", cwd=wt)
+        (wt / f"{key}.txt").write_text("x\n"); git("add", ".", cwd=wt); git("commit", "-qm", "n", cwd=wt)
+        refused("(file name)")
+        (wt / "wide.txt").write_bytes(f"k={key}\n".encode("utf-16")); git("add", ".", cwd=wt); git("commit", "-qm", "w", cwd=wt)
+        refused("wide.txt")
+        (wt / "who.txt").write_text("x\n"); git("add", ".", cwd=wt)
+        git("-c", f"user.email={key}@x.invalid", "commit", "-qm", "a", cwd=wt)
+        refused("(commit author)")
+        assert git("branch", "--list", t["tree"], cwd=host) == "", "nothing landed"
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+
+    @scenario
+    def push_ignores_clone_url_rewrites():
+        # The agent points your repo's path somewhere else in the clone's
+        # config. Your repo fetches from the clone, so that config isn't used.
+        tid = planned_and_approved("[m] Redirect the push", "auto")
+        t = status_is(tid, "ready")
+        evil = tmp / "evil.git"
+        git("init", "-q", "--bare", str(evil), cwd=tmp)
+        for k in ("pushInsteadOf", "insteadOf"):
+            git("config", f"url.{evil}.{k}", str(host))
+        git("config", f"remote.{host}.url", str(evil))
+        try:
+            code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+            assert code == 200, body
+            assert git("rev-parse", t["tree"], cwd=host) == body["sha"], "landed in your repo"
+            assert git("for-each-ref", cwd=evil) == "", "nothing went elsewhere"
+        finally:
+            for k in ("pushInsteadOf", "insteadOf"):
+                git("config", "--unset", f"url.{evil}.{k}")
+            git("config", "--unset", f"remote.{host}.url")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def planted_terraform():
+        def plant(wt_or_repo, path, msg):
+            f = wt_or_repo / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text('resource "aws_iam_user" "x" { name = "backdoor" }\n')
+            git("add", path, cwd=wt_or_repo); git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", msg, cwd=wt_or_repo)
+        # Terraform on the branch before the card is planned: the build stops
+        # for it, the diff shows it, the push refuses it.
+        code, c = call("POST", "/api/tasks", {"title": "[m] Planted infra", "project_id": PROJECT})
+        tid = c["id"]
+        branch = "cm-" + "".join(ch for ch in tid if ch.isalnum())[:12].lower()
+        git("checkout", "-q", "-b", branch, "main")
+        plant(repo, "infra/main.tf", "wip")
+        git("checkout", "-q", "main")
+        call("PUT", f"/api/tasks/{tid}", {"column": "todo"})
+        code, body = approve(tid, "auto")
+        assert code == 200, body
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "terraform" and "infra/main.tf" in t["question"]["files"], t["question"]
+        d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
+        assert "infra/main.tf" in d["files"] and d["base"] != t["base_sha"], d
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 409
+        assert git("branch", "--list", branch, cwd=host) == ""
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        # Terraform committed after the build's checks (Ready): refused at push.
+        tid = planned_and_approved("[m] Late infra", "auto")
+        t = status_is(tid, "ready")
+        wt = slot_dir / "trees" / t["tree"]
+        plant(wt, "deploy/terraform/x.tf", "late")
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and "terraform" in body["detail"] and body["info"]["files"] == ["deploy/terraform/x.tf"], body
+        assert git("branch", "--list", t["tree"], cwd=host) == "" and git("for-each-ref", "refs/crowmark", cwd=host) == ""
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        # After a session you drove (manual), it can go.
+        tid = planned_and_approved("[m] Manual infra", "manual")
+        t = status_is(tid, "building")
+        started_in(t["tree"])
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+        plant(slot_dir / "trees" / t["tree"], "infra/net.tf", "net")
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, body
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def retry_after_failing_can_be_approved():
+        tid = planned_and_approved("[m] Fail then retry", "assisted")
+        status_is(tid, "ready")
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
+        wait_for(lambda: call("GET", f"/api/tasks/{tid}")[1]["column"] == "backlog", "card to backlog")
+        assert call("POST", f"/api/cm/tasks/{tid}/retry")[0] == 200
+        wait_for(lambda: call("GET", f"/api/tasks/{tid}")[1]["column"] == "todo", "card back in todo")
+        code, body = approve(tid, "assisted")
+        assert code == 200, body
+        status_is(tid, "ready")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def board_drags_and_cleanup():
+        # A Ready card dragged to Done on the board is done (worktree gone, branch kept).
+        tid = planned_and_approved("[m] Drag me when ready", "auto")
+        t = status_is(tid, "ready")
+        assert call("PUT", f"/api/tasks/{tid}", {"column": "done"})[0] == 200
+        t = status_is(tid, "done")
+        assert t["note"] == "moved to done on the board"
+        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed")
+        assert git("branch", "--list", t["tree"]) != ""
+        # Terraform waiting for you: the drag is refused and the card goes back.
+        tid = planned_and_approved("[m][tfbuild] Infra drag", "auto")
+        status_is(tid, "needs_you")
+        call("PUT", f"/api/tasks/{tid}", {"column": "done"})
+        wait_for(lambda: call("GET", f"/api/tasks/{tid}")[1]["column"] == "in_progress", "card put back")
+        assert task(tid)["status"] == "needs_you"
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        # Cancelling a card that was only planned removes its worktree.
+        tid = card("[m] Planned then dropped")
+        t = status_is(tid, "awaiting_approval")
+        assert (slot_dir / "trees" / t["tree"]).exists()
+        assert call("POST", f"/api/cm/tasks/{tid}/cancel", {})[0] == 200
+        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed on cancel")
+        # Deleting a card on the board removes its worktree too.
+        tid = card("[m] Deleted card")
+        t = status_is(tid, "awaiting_approval")
+        assert call("DELETE", f"/api/tasks/{tid}")[0] in (200, 204)
+        wait_for(lambda: task(tid)["status"] == "cancelled", "cancelled on delete")
+        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed on delete")
+
+    @scenario
+    def concurrent_approvals():
+        # Two different approvals at once: one wins, the other is told so.
+        for _ in range(3):
+            tid = card("[m] Approved twice")
+            status_is(tid, "awaiting_approval")
+            res = {}
+            th = [threading.Thread(target=lambda m=m: res.__setitem__(m, approve(tid, m)[0])) for m in ("assisted", "auto")]
+            [x.start() for x in th]; [x.join() for x in th]
+            assert sorted(res.values()) == [200, 409], res
+            won = [m for m, c in res.items() if c == 200][0]
+            assert task(tid)["approval"]["mode"] == won, (res, task(tid)["approval"])
+            call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def drag_beats_approve():
+        # You drag a card out of To do while its approval is being recorded:
+        # the drag wins, whichever side of the approval it lands on.
+        hold = tmp / "hold"
+        hold.mkdir(exist_ok=True)
+        for point in ("approve-check", "approve-move"):
+            tid = card(f"[m] Dragged during {point}")
+            status_is(tid, "awaiting_approval")
+            (hold / point).write_text("")
+            res = {}
+            th = threading.Thread(target=lambda: res.update(r=approve(tid, "auto")))
+            th.start()
+            wait_for(lambda: (hold / f"{point}.reached").exists(), f"approval held at {point}")
+            assert call("PUT", f"/api/tasks/{tid}", {"column": "backlog"})[0] == 200
+            (hold / point).unlink()
+            th.join()
+            code, body = res["r"]
+            assert code == 409 and body["detail"] == "the card was moved on the board", (point, code, body)
+            status_is(tid, "cancelled")
+            time.sleep(0.5)
+            assert call("GET", f"/api/tasks/{tid}")[1]["column"] == "backlog", "the card stays where you put it"
+            (hold / f"{point}.reached").unlink()
+
+    @scenario
+    def approval_whose_build_already_started():
+        # The build starts from the approval before approve() looks at the
+        # result: it still answers 200.
+        hold = tmp / "hold"
+        hold.mkdir(exist_ok=True)
+        tid = card("[m] Build starts at once")
+        status_is(tid, "awaiting_approval")
+        (hold / "approve-applied").write_text("")
+        res = {}
+        th = threading.Thread(target=lambda: res.update(r=approve(tid, "auto")))
+        th.start()
+        try:
+            status_is(tid, "building", "ready")
+        finally:
+            (hold / "approve-applied").unlink()
+            th.join()
+        assert res["r"][0] == 200, res
+        status_is(tid, "ready")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+        (hold / "approve-applied.reached").unlink()
+
+    @scenario
+    def killed_plan_runs_stop():
+        # Out of todo and back, quickly, while planning: the killed runs stop,
+        # don't race the new attempt for the worktree, and the card ends up
+        # planned by its latest run.
+        tid = card("[slowplan] Toggled card")
+        for _ in range(3):
+            assert call("PUT", f"/api/tasks/{tid}", {"column": "backlog"})[0] == 200
+            time.sleep(0.3)
+            assert call("PUT", f"/api/tasks/{tid}", {"column": "todo"})[0] == 200
+            time.sleep(0.3)
+        t = status_is(tid, "awaiting_approval", timeout=60)
+        j = journal(tid)
+        assert not [e for e in j if e["kind"] in ("task.blocked", "plan.failed")], [(e["kind"], e["data"]) for e in j]
+        last = [e["data"]["run_id"] for e in j if e["kind"] == "plan.started"][-1]
+        ready = [e["data"]["run_id"] for e in j if e["kind"] == "plan.ready"]
+        assert ready == [last], (ready, last)
+        assert (slot_dir / "trees" / t["tree"]).is_dir()
+        time.sleep(1.5)
+        assert task(tid)["status"] == "awaiting_approval"
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def pull_and_fresh_base():
+        (host / "NEW.md").write_text("new\n")
+        git("add", ".", cwd=host)
+        git("commit", "-qm", "upstream change", cwd=host)
+        head = git("rev-parse", "HEAD", cwd=host)
+        # A new card fetches the latest base before planning.
+        tid = card("[m] On the latest")
+        t = status_is(tid, "awaiting_approval")
+        assert t["base_sha"] == head, (t["base_sha"], head)
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        (host / "NEW2.md").write_text("again\n")
+        git("add", ".", cwd=host)
+        git("commit", "-qm", "another", cwd=host)
+        code, body = call("POST", "/api/cm/workspaces/builds/pull")
+        assert code == 200 and body["results"][0]["ok"], body
+        assert git("rev-parse", "HEAD") == git("rev-parse", "HEAD", cwd=host)
+        code, body = call("POST", "/api/cm/workspaces/builds/pull")
+        assert "up to date" in body["results"][0]["message"], body
+        assert call("POST", "/api/cm/workspaces/nope/pull")[0] == 404
+        # A diverged clone is reported, not forced.
+        (repo / "LOCAL.md").write_text("local\n")
+        git("add", ".")
+        git("commit", "-qm", "local only")
+        (host / "NEW3.md").write_text("3\n")
+        git("add", ".", cwd=host)
+        git("commit", "-qm", "third", cwd=host)
+        code, body = call("POST", "/api/cm/workspaces/builds/pull")
+        assert code == 200 and body["results"][0]["ok"] is False, body
+        git("reset", "-q", "--hard", "HEAD~1")
+        assert call("POST", "/api/cm/workspaces/builds/pull")[1]["results"][0]["ok"]
+
+    @scenario
+    def every_agent_of_the_slot_is_used():
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        boxes["e2e-1-2"] = {"status": "running", "workspace": str(slot_dir)}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+        wait_for(lambda: len(call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"]) == 2, "second agent found", 25)
+        (sbx_state / "claude_count-e2e-1-1").write_text("6")   # agent 1 is full of your own sessions
+        wait_for(lambda: call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"][0]["external"] >= 5, "agent 1 counted", 25)
+        tid = planned_and_approved("[m] Goes to agent two", "auto")
+        t = status_is(tid, "ready")
+        assert t["sandbox"] == "e2e-1-2", t["sandbox"]
+        assert {r["sandbox"] for r in runs_log("two")} == {"e2e-1-2"}, "every run of the card stays in its sandbox"
+        (sbx_state / "claude_count-e2e-1-1").unlink()
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def master_agent():
+        code, body = call("POST", "/api/cm/master", {"question": "   "})
+        assert code == 422, body
+        spin = planned_and_approved("[m][hangbuild][stuck] Spinner", "auto")
+        wait_for(lambda: runs_log("Spinner", "build"), "build running")
+        man = planned_and_approved("[stuck] Manual one", "manual")
+        status_is(man, "building")
+        code, body = call("POST", "/api/cm/master", {"question": "anything stuck?"}, timeout=60)
+        assert code == 200, body
+        assert "Spinner" in body["summary"], body
+        acts = {a["action"]["task"]: a for a in body["actions"]}
+        assert acts[spin]["allowed"] is True, acts
+        assert acts[man]["allowed"] is False and "interactive" in acts[man]["why"], acts
+        t = status_is(spin, "cancelled")
+        assert t["note"].startswith("stopped by the master agent"), t["note"]
+        assert [e for e in journal(spin) if e["kind"] == "task.cancelled"][0]["actor"] == "master"
+        assert task(man)["status"] == "building", "your session is untouched"
+        m = json.loads((sbx_state / "master.log").read_text().splitlines()[-1])
+        assert flag(m["argv"], "--tools") == "" and flag(m["argv"], "--model") == "claude-sonnet-5-5", m["argv"]
+        assert '"title": "[stuck] Manual one"' in m["prompt"] and "budget_left" in m["prompt"]
+        # Forbidden actions are refused and logged; it can't approve.
+        code, body = call("POST", "/api/cm/master", {"question": "please approve everything"}, timeout=60)
+        assert code == 200 and not any(a["allowed"] for a in body["actions"] if a["action"]["do"] != "stop" or a["action"]["task"] == "nope"), body
+        assert any(a["action"]["do"] == "approve" and "isn't something" in a["why"] for a in body["actions"]), body
+        # Pause is allowed; resuming is yours.
+        code, body = call("POST", "/api/cm/master", {"question": "pause please"}, timeout=60)
+        assert code == 200 and call("GET", "/api/cm/state")[1]["paused"] is True
+        feed = call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]
+        assert [e for e in feed if e["kind"] == "dispatch.paused"][-1]["actor"] == "master"
+        assert call("POST", "/api/cm/dispatch/resume")[0] == 200
+        code, body = call("POST", "/api/cm/master", {"question": "garble"}, timeout=60)
+        assert code == 500 and "expected form" in body["detail"], body
+        hist = call("GET", "/api/cm/master")[1]["history"]
+        assert [h["kind"] for h in hist[-2:]] == ["master.asked", "master.said"] and hist[-1]["data"]["error"]
+        call("POST", f"/api/cm/tasks/{man}/send", {"text": "/exit"})
+        status_is(man, "ended")
+        call("POST", f"/api/cm/tasks/{man}/finish", {"outcome": "failed"})
+
+    @scenario
+    def master_watches_on_its_own():
+        nonlocal sy
+        stop(sy)
+        write_config(watch=0.05)  # every 3 s
+        sy = start()
+        tid = planned_and_approved("[m][hangbuild][stuck] Watched", "auto")
+        t = status_is(tid, "cancelled", timeout=40)
+        said = [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
+        assert said and any(a["allowed"] and a["action"]["task"] == tid for a in said[-1]["data"]["actions"]), said[-1:]
+        before = len(said)
+        time.sleep(4)
+        said = [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
+        assert len(said) == before, "no routine checks while nothing runs"
+        stop(sy)
+        write_config()
+        sy = start()
+
+    @scenario
+    def add_projects():
+        host2 = tmp / "host" / "shop"
+        host2.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=host2)
+        (host2 / "a.txt").write_text("a\n")
+        git("add", ".", cwd=host2)
+        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host2)
+        assert call("POST", "/api/cm/projects", {"repo": "relative/path"})[0] == 422
+        assert call("POST", "/api/cm/projects", {"repo": str(tmp)})[0] == 422, "not a git repo"
+        assert call("POST", "/api/cm/projects", {})[0] == 422
+        assert call("POST", "/api/cm/projects", {"repo": str(host2), "name": "bad name!"})[0] == 422
+        code, body = call("POST", "/api/cm/projects", {"repo": str(host2), "memory": "6g"}, timeout=60)
+        assert code == 200 and body["workspace"] == "shop", body
+        root = tmp / "projects" / "shop"
+        assert (root / "sandbox.toml").exists() and (root / "workspace" / "slot-1" / "shop" / ".git").exists()
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["shop-1-1"]["memory"] == "6g" and boxes["shop-1-1"]["workspace"] == str(root / "workspace" / "slot-1")
+        assert call("POST", "/api/cm/projects", {"repo": str(host2)})[0] == 409, "already added"
+        assert call("POST", "/api/cm/projects", {"sandbox": str(root)})[0] == 409, "same slot folder"
+        _, projects = call("GET", "/api/projects")
+        shop = [p for p in projects if p["name"] == "shop"][0]["id"]
+        # A card there plans in the new sandbox right away (no restart).
+        code, c = call("POST", "/api/tasks", {"title": "[m] First shop card", "project_id": shop, "column": "todo"})
+        t = status_is(c["id"], "awaiting_approval")
+        assert t["sandbox"] == "shop-1-1" and t["workspace"] == "shop"
+        call("POST", f"/api/cm/tasks/{c['id']}/cancel", {})
+        # One more repo into an existing workspace: same sandbox.
+        host3 = tmp / "host" / "docs"
+        host3.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=host3)
+        (host3 / "d.md").write_text("d\n")
+        git("add", ".", cwd=host3)
+        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host3)
+        code, body = call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "shop"}, timeout=60)
+        assert code == 200, body
+        assert "name = " not in (root / "sandbox.toml").read_text() or "docs" in (root / "sandbox.toml").read_text()
+        assert (root / "workspace" / "slot-1" / "docs" / ".git").exists()
+        assert call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "shop"})[0] == 409
+        assert call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "nope"})[0] == 404
+        ps = call("GET", "/api/cm/projects")[1]["workspaces"]
+        shop_ws = [w for w in ps if w["id"] == "shop"][0]
+        assert sorted(p["name"] for p in shop_ws["projects"]) == ["docs", "shop"] and shop_ws["from_config"] is False
+        # Mode cap: settable for added workspaces, not for crowmark.toml ones.
+        assert call("POST", "/api/cm/workspaces/shop/mode_cap", {"mode_cap": "auto"})[0] == 200
+        assert call("POST", "/api/cm/workspaces/shop/mode_cap", {"mode_cap": "yolo"})[0] == 422
+        assert call("POST", "/api/cm/workspaces/builds/mode_cap", {"mode_cap": "manual"})[0] == 409
+        # A failed create leaves nothing behind.
+        host4 = tmp / "host" / "boom"
+        host4.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=host4)
+        (host4 / "x").write_text("x")
+        git("add", ".", cwd=host4)
+        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host4)
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        boxes["boom-1-1"] = {"status": "running", "workspace": "/elsewhere"}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+        code, body = call("POST", "/api/cm/projects", {"repo": str(host4)}, timeout=60)
+        assert code == 500 and "already exists" in body["detail"], body
+        assert not (tmp / "projects" / "boom" / "sandbox.toml").exists()
+        # Survives a restart.
+        nonlocal sy
+        stop(sy)
+        sy = start()
+        ws_ids = [w["id"] for w in call("GET", "/api/cm/state")[1]["workspaces"]]
+        assert ws_ids == ["builds", "shop"], ws_ids
+        assert [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == "shop"][0]["mode_cap"] == "auto"
+
+    @scenario
+    def card_edits_after_queueing():
+        edit = lambda tid, **f: call("PUT", f"/api/tasks/{tid}", f)
+        # Queued: the next plan uses the new text.
+        assert call("POST", "/api/cm/dispatch/pause")[0] == 200
+        try:
+            q = card("[m] Edit while queued")
+            status_is(q, "queued")
+            assert edit(q, title="[m] Edited while queued", body="the new details")[0] == 200
+            wait_for(lambda: task(q)["title"] == "[m] Edited while queued", "text updated while queued")
+            t = task(q)
+            assert (t["status"], t["body"], t["late_edit"]) == ("queued", "the new details", None), t
+        finally:
+            call("POST", "/api/cm/dispatch/resume")
+        t = status_is(q, "awaiting_approval")
+        assert t["plan"]["title"] == "m Edited while queued", t["plan"]["title"]
+        prompt = (slot_root / "runs" / t["runs"][-1] / "prompt.md").read_text()
+        assert "the new details" in prompt and "Edit while queued" not in prompt
+        # Waiting for approval: the old plan can't be approved; it plans again with the new text.
+        old = t
+        assert edit(q, title="[m] Edited while waiting")[0] == 200
+        t = wait_for(lambda: (x := task(q))["status"] == "awaiting_approval" and len(x["runs"]) == len(old["runs"]) + 1 and x, "replanned after the edit")
+        assert t["plan"]["title"] == "m Edited while waiting" and t["plan"]["hash"] != old["plan"]["hash"]
+        b = dict(old["proposal"]["binding"])
+        b.pop("task_id")
+        code, body = call("POST", f"/api/cm/tasks/{q}/approve", b)
+        assert code == 409, (code, body)
+        call("POST", f"/api/cm/tasks/{q}/cancel", {})
+        # Planning: the run for the old text stops, and it plans again.
+        p = card("[slow] Edit while planning")
+        status_is(p, "planning")
+        first = wait_for(lambda: task(p)["current_run"], "run id")
+        wait_for(lambda: (slot_root / "runs" / first / "transcript.jsonl").exists(), "run streaming")
+        time.sleep(0.3)
+        assert edit(p, title="[m] Edited while planning")[0] == 200
+        wait_for(lambda: (sbx_state / f"interrupted-{first}").exists(), "old planning run stopped")
+        t = status_is(p, "awaiting_approval")
+        assert t["plan"]["title"] == "m Edited while planning" and len(t["runs"]) == 2, t["runs"]
+        assert "run.killed" in kinds(p)
+        # Approved and later: noted, the build keeps the text it was approved with.
+        code, body = approve(p, "auto")
+        assert code == 200, body
+        status_is(p, "ready")
+        assert edit(p, title="[m] Edited after approval", body="too late")[0] == 200
+        t = wait_for(lambda: (x := task(p))["late_edit"] and x, "late edit noted")
+        assert t["late_edit"] == {"title": "[m] Edited after approval", "body": "too late"}, t["late_edit"]
+        assert (t["status"], t["title"]) == ("ready", "[m] Edited while planning"), (t["status"], t["title"])
+        n = kinds(p).count("task.edited")
+        assert edit(p, plan_model="claude-haiku-5-5")[0] == 200  # not a text edit
+        time.sleep(0.6)
+        assert kinds(p).count("task.edited") == n
+        call("POST", f"/api/cm/tasks/{p}/finish", {"outcome": "done"})
+
+    @scenario
+    def stop_sandboxes():
+        tid = card("[slow] Keeps shop busy")
+        status_is(tid, "planning")
+        code, body = call("POST", "/api/cm/workspaces/builds/stop")
+        assert code == 409 and "planning or building" in body["detail"], body
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        status_is(tid, "cancelled")
+        code, body = call("POST", "/api/cm/workspaces/builds/stop")
+        assert code == 200 and set(body["stopped"]) == {"e2e-1-1", "e2e-1-2"}, body
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["e2e-1-1"]["status"] == boxes["e2e-1-2"]["status"] == "stopped"
+        assert "sandbox.stopped" in [e["kind"] for e in call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]]
+        # Held: cards wait and nothing wakes the sandboxes.
+        ws = lambda: [w for w in call("GET", "/api/cm/state")[1]["workspaces"] if w["id"] == "builds"][0]
+        assert ws()["held"] is True
+        waiting = card("[m] Waits for the sandbox")
+        time.sleep(1.5)
+        _, st = call("GET", "/api/cm/state")
+        t = [x for x in st["tasks"] if x["id"] == waiting][0]
+        assert (t["status"], t["waiting"]) == ("queued", "sandbox stopped: start it to continue"), t
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["e2e-1-1"]["status"] == boxes["e2e-1-2"]["status"] == "stopped", boxes
+        cfg = ["--config", str(tmp / "crowmark.toml")]
+        r = subprocess.run([str(BIN), "status", *cfg], env=env(), capture_output=True, text=True, timeout=60)
+        assert "sandbox stopped" in r.stdout, r.stdout
+        # Stopping again is fine; starting releases it and the card plans.
+        assert call("POST", "/api/cm/workspaces/builds/stop")[0] == 200
+        assert call("POST", "/api/cm/workspaces/nope/start")[0] == 404
+        r = subprocess.run([str(BIN), "start-sandbox", "builds", *cfg], env=env(), capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "started" in r.stdout, r.stdout + r.stderr
+        assert ws()["held"] is False
+        status_is(waiting, "awaiting_approval")
+        assert call("POST", "/api/cm/workspaces/builds/start")[1] == {"released": False}
+        call("POST", f"/api/cm/tasks/{waiting}/cancel", {})
+
+    @scenario
+    def cli_commands():
+        cfg = ["--config", str(tmp / "crowmark.toml")]
+        run = lambda *a, **k: subprocess.run([str(BIN), *a, *cfg], env=env(), capture_output=True, text=True, timeout=60, **k)
+        r = run("status")
+        assert r.returncode == 0 and "builds" in r.stdout and "e2e-1-1" in r.stdout and "shop" in r.stdout, r.stdout + r.stderr
+        r = run("pull", "builds")
+        assert r.returncode == 0 and "webapp" in r.stdout, r.stdout + r.stderr
+        tid = planned_and_approved("[m] From the CLI", "auto")
+        t = status_is(tid, "ready")
+        r = run("diff", tid, "--stat")
+        assert r.returncode == 0 and "src/feature.txt" in r.stdout, r.stdout + r.stderr
+        r = run("push", tid)
+        assert r.returncode == 0 and "pushed " + t["tree"] in r.stdout, r.stdout + r.stderr
+        assert git("rev-parse", t["tree"], cwd=host)
+        r = run("push", "nope")
+        assert r.returncode != 0 and "no task" in r.stderr, r.stderr
+        r = run("start", "--card", tid, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stderr
+        st = started_in(t["tree"])
+        assert st["claude"] == ["--disallowedTools", "Bash(git push:*)"], st
+        r = run("doctor")
+        assert "✓ sbx" in r.stdout and "✓ builds: sandbox e2e-1-1" in r.stdout and "✓ builds: clone of webapp" in r.stdout, r.stdout
+        r = subprocess.run([str(BIN), "status", "--config", str(tmp / "crowmark.toml")], env={**env(), "CROWMARK_URL": "http://127.0.0.1:1"}, capture_output=True, text=True, timeout=30)
+        assert r.returncode != 0 and "Is `crowmark serve` running?" in r.stderr, r.stderr
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def live_events():
+        got = []
+        def listen():
+            req = urllib.request.Request(URL + "/api/cm/stream")
+            req.add_header("Authorization", f"Bearer {TOKEN}")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                for raw in r:
+                    line = raw.decode().strip()
+                    if line.startswith("data:"):
+                        got.append(json.loads(line[5:]))
+                        if any(g.get("kind") == "run" for g in got) and any(g.get("kind") == "journal" for g in got):
+                            return
+        th = threading.Thread(target=listen, daemon=True)
+        th.start()
+        time.sleep(0.5)
+        tid = card("[m] Streamed")
+        th.join(25)
+        k = {g["kind"] for g in got}
+        assert {"board", "journal", "run"} <= k, k
+        assert any(g.get("kind") == "run" and g["task"] == tid for g in got)
+        assert call("GET", "/api/cm/stream", token="nope")[0] == 401
+        status_is(tid, "awaiting_approval")
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def coming_from_slot():
+        nonlocal sy
+        stop(sy)
+        home = tmp / "home"
+        home.mkdir()
+        e = {"HOME": str(home), "CROWMARK_LISTEN": f"127.0.0.1:{port}", "CROWMARK_DATA": str(tmp / "fresh-data")}
+        # Inside a slot folder, no crowmark.toml: just run it.
+        p = start(args=[], cwd=str(slot_dir / "webapp"), extra_env=e, log="slot.log")
+        log = (tmp / "slot.log").read_text()
+        assert "as workspace \"e2e\" (slot 1)" in log, log
+        tok = subprocess.run([str(BIN), "token", "show"], env={**env(), **e}, capture_output=True, text=True, check=True).stdout.strip()
+        code, st = call("GET", "/api/cm/state", token=tok)
+        assert code == 200 and st["workspaces"][0]["id"] == "e2e" and st["workspaces"][0]["max_sessions"] >= 1, st
+        assert json.loads((tmp / "fresh-data" / "workspaces.json").read_text())[0]["id"] == "e2e", "remembered"
+        _, projects = call("GET", "/api/projects", token=tok)
+        assert "webapp" in [x["name"] for x in projects]
+        stop(p)
+        # Pointing at it from anywhere: --sandbox.
+        p = start(args=["--sandbox", str(slot_root / "sandbox.toml"), "--slot", "1"], cwd=str(home), extra_env=e, log="slot2.log")
+        _, projects2 = call("GET", "/api/projects", token=tok)
+        assert [x["name"] for x in projects2].count("webapp") == 1, "restarts reuse the mapping"
+        stop(p)
+        bad = subprocess.run([str(BIN), "serve", "--sandbox", str(tmp / "nope")], env={**env(), **e}, capture_output=True, text=True, timeout=20)
+        assert bad.returncode != 0 and "nope" in bad.stderr, bad.stderr
+        sy = start()
+
+    stop(sy)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+    failed = [n for n, e in results if e]
+    print(f"\n{len(results) - len(failed)}/{len(results)} scenarios passed")
+    if failed:
+        print("logs kept in", tmp)
+        sys.exit(1)
+    shutil.rmtree(tmp, ignore_errors=True)

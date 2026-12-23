@@ -1,0 +1,80 @@
+# Security
+
+## Reporting a problem
+
+Please report vulnerabilities privately, through GitHub's **Report a
+vulnerability** button on this repository (Security tab), not in a public
+issue. Expect a first reply within a week.
+
+## What Crowmark protects
+
+Crowmark runs AI coding agents on your code. The agents run inside Docker
+`sbx` microVM sandboxes; Crowmark runs on your machine and is the only thing
+that touches your real repositories. The aim: **an agent that goes wrong (bad
+instructions, a malicious repo, a prompt injection) can damage its sandbox,
+not your machine or your repos.**
+
+What enforces that:
+
+| Boundary | How |
+|---|---|
+| Sandbox ↔ your machine | `sbx` microVMs. The slot folder (clones, worktrees) is shared with the sandbox; nothing else of yours is. |
+| Sandbox → your repos | Only **Push branch**, which you click. Crowmark notes your repo's branch and tag tips, then your repo fetches the branch's commit from the clone into a holding ref (`refs/crowmark/incoming/…`): the clone never pushes, so its config (URL rewrites, remotes) isn't used. No tags are sent; if any other ref changes meanwhile, the push is refused. Everything new to your repo is scanned for credentials: each commit's changes (binary and UTF-16 files as text, merges against their first parent), file names, messages, authors and committers. Terraform files anywhere in it need a session you drove. Then your branch is created or fast-forwarded (never rewritten). |
+| Shared folder → host git | Agents can write the clones' `.git` (config, hooks, attributes). Crowmark never runs git on your machine in a way that reads those: checkouts, status and worktree diffs run inside the sandbox; on your machine git only reads commits and refs, with hooks, fsmonitor, external diff, textconv, pagers, submodules, replace refs (`GIT_NO_REPLACE_OBJECTS`) and non-file transports switched off. On the clone's side of a push only `git upload-pack` runs. Clones are made without hard links, so a sandbox can't edit your repo's object files. |
+| Browser/network → Crowmark | Listens on loopback only (inside the Docker image: published on the host's 127.0.0.1). Every `/api` route needs the admin token or a browser session (HMAC-signed, HttpOnly, SameSite=Strict, Origin-checked; cross-site requests refused). Agent text is escaped or sanitised (DOMPurify; no forms, images or styles). |
+| Secrets you give agents | `[[project.secrets]]` files are copied into the clone private to you (0600), and never through a symlink the repo planted. |
+| Crowmark's own files | Token, journal and run logs are private to you (0600/0700 on macOS and Linux; your user profile's ACLs on Windows). |
+
+## Guardrails, not walls
+
+These are Claude Code settings inside the sandbox. They stop mistakes; an
+agent determined to get round them (or one that rewrites the sandbox's own
+Claude Code) can:
+
+- `git push` and terraform/tofu/terragrunt are denied by prefix rules
+  (`Bash(git push:*)`).
+- The planner and reviewer get read-only tools.
+- Budgets (turns, dollars) are read from what Claude Code reports. The time
+  limit is enforced by Crowmark.
+
+So: keep credentials that could push or deploy **out of the sandbox** (use
+the sbx network policy to block what agents shouldn't reach), and treat every
+pushed branch as code to review.
+
+## Known limits
+
+- The credential scan is pattern-based. It catches common key formats, not
+  everything. UTF-16 is read by dropping NUL bytes, so other encodings (or a
+  key split across lines) get through. The check when a build finishes
+  covers its net change and file names; earlier commits, messages and
+  authors are checked at push.
+- Transcripts are stored as the agent wrote them (a line over 4 MB is
+  dropped). If an agent prints a secret it can read, it's in the run log
+  (private to you) and the UI.
+- A build's first prompt is passed to `sbx` on the command line, so other
+  users of your machine could see it in the process list.
+- The master agent reads agent-written text; a prompt injection there can
+  make it pause dispatch or stop headless cards. That's the worst it can do.
+- Auto mode's "needs a real check" test is a heuristic: checks that always
+  pass (`true`, `x || true`, `x &`…) are rejected, and checks run with
+  `pipefail`, but checks and the review run code the builder can edit, in
+  the same sandbox, so a builder can make them pass. Auto mode relies on
+  the push gate, not on them.
+- Cancel (and stopping a session) finds the agent's process inside the
+  sandbox by a pidfile, which the agent could rewrite. It can then miss the
+  process or stop another one in that sandbox.
+- The Changes tab shows the branch's changes since it forked from your base
+  branch. The push scan covers every commit your repo doesn't have yet;
+  the two can differ.
+- `crowmark token rotate` takes effect after a restart.
+
+## Not verified yet
+
+Crowmark is tested end to end against a fake `sbx`. Not yet run against a
+real one:
+
+- real `sbx exec`/`create` on macOS, Windows and Linux, and how each mounts
+  the slot folder (Crowmark expects the same relative layout inside);
+- Claude Code's `--tools ""`, `--disallowedTools` and
+  `CLAUDE_CODE_SUBAGENT_MODEL` as used here;
+- the Docker image driving the host's `sbx`.

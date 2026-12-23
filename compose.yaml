@@ -1,0 +1,29 @@
+# Crowmark in Docker. Sandboxes run on the host through the host's sbx, so:
+#  · the projects folder is mounted at the SAME path inside and out
+#    (sbx on the host mounts slot folders by path);
+#  · the sbx CLI and its socket come from the host (set SBX_BIN / SBX_SOCK).
+# Open http://127.0.0.1:7878 and sign in with:
+#   docker compose exec crowmark crowmark token show
+services:
+  crowmark:
+    build: .
+    image: crowmark
+    ports: ["127.0.0.1:7878:7878"]
+    user: "${UID:-1000}"
+    environment:
+      CROWMARK_PROJECTS: ${HOME}/crowmark
+      HOME: /data
+      # Reached by a name other than localhost/127.0.0.1 (a reverse proxy, a
+      # LAN name)? List it, or requests are refused (403):
+      # CROWMARK_ALLOWED_HOSTS: crowmark.example.lan
+    volumes:
+      - crowmark-data:/data
+      - ${HOME}/crowmark:${HOME}/crowmark
+      # Existing slot folders: mount each at its own path, e.g.
+      # - ${HOME}/sandboxes/personal:${HOME}/sandboxes/personal
+      # Host sbx (unverified: see README "Docker"):
+      - ${SBX_BIN:-/usr/local/bin/sbx}:/usr/local/bin/sbx:ro
+      - ${SBX_SOCK:-/run/sbx}:${SBX_SOCK:-/run/sbx}
+    restart: unless-stopped
+volumes:
+  crowmark-data:

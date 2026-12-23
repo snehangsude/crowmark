@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Fake Claude Code for the end-to-end tests (runs behind the fake `sbx`).
+
+Headless (-p): stream-json out, prompt on stdin.
+  Dispatcher prompts ("# Task\\n<title>") are steered by the title:
+    [slow] hang until stopped (TERM → writes $FAKE_SBX_STATE/interrupted-<run_id>)
+    [slowplan] plans after 2 s
+    [tf] a plan that touches terraform · [bad] not a plan · [fail] an error result
+  Build / auto-answer / review runs (assisted and auto modes) are steered by
+  the title too, found from the resumed session or the plan text in the prompt:
+    [ask] product question first · [tech] technical question first · [esc] the
+    auto-answerer escalates · [checkfail] check fails until fixed · [checkfail2]
+    check never passes · [tfbuild] writes terraform · [budget] hits --max-turns ·
+    [crash] exits 2 · [hangbuild] hangs until stopped · [slowbuild] 3 s run ·
+    [reviewfix] reviewer wants changes once · [reviewbad] reviewer gives no verdict ·
+    [nochecks] trivial checks · [leak] commits an AWS key and a .env ·
+    [secretplan] quotes a key in the plan · [slowcheck] its check takes 4 s ·
+    [slowreview] the first review hangs until stopped.
+  Every such run is logged to $FAKE_SBX_STATE/runs.log.
+  The master agent's prompt: replies with a summary; asks to stop every card
+  whose title has [stuck] or that looks stuck, and to pause when asked
+  "pause"; "approve" asks for a forbidden action; "garble" replies non-JSON.
+  Other prompts: SLEEP → hang, FAIL → exit 3, else echo the first line + cwd.
+Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
+  `/exit` → 0, `/fail` → 3. A card titled [stubborn] ignores Ctrl+C and hangups
+  and keeps running after its terminal goes (only TERM/KILL stop it); its pid
+  is in $FAKE_SBX_STATE/stubborn-<tree>.pid.
+"""
+import glob, json, os, re, signal, sys, time
+from pathlib import Path
+
+state = Path(os.environ.get("FAKE_SBX_STATE", "/tmp"))
+argv = sys.argv[1:]
+
+
+def out(o):
+    print(json.dumps(o), flush=True)
+
+
+def run_id():
+    """The pidfile the inner command wrote holds our pid or our parent's (timeout)."""
+    for f in glob.glob("/tmp/slot-run-*.pid"):
+        try:
+            if int(Path(f).read_text().strip()) in (os.getpid(), os.getppid()):
+                return Path(f).name[len("slot-run-"):-len(".pid")]
+        except (OSError, ValueError):
+            pass
+    return "unknown"
+
+
+if "-p" not in argv:
+    tree = os.path.basename(os.getcwd())
+    with (state / "starts.log").open("a") as fh:
+        fh.write(json.dumps({"tree": tree, "claude": argv}) + "\n")
+    resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+    sess_file = state / "sessions" / resumed if resumed else None
+    stubborn = bool(sess_file and sess_file.is_file() and "[stubborn]" in sess_file.read_text())
+    if stubborn:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        (state / f"stubborn-{tree}.pid").write_text(str(os.getpid()))
+    print(f"FAKE CLAUDE in trees/{tree}", flush=True)
+    try:
+        for line in sys.stdin:
+            line = line.rstrip("\n")
+            if line == "/exit":
+                sys.exit(0)
+            if line == "/fail":
+                sys.exit(3)
+            print(f"you said: {line}", flush=True)
+    except OSError:
+        pass  # the terminal went away
+    if stubborn:
+        time.sleep(120)
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+sid = f"sess-{os.getpid()}"
+
+sessions = state / "sessions"
+sessions.mkdir(exist_ok=True)
+
+
+def arg(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def log_run(kind, title, rid):
+    with (state / "runs.log").open("a") as fh:
+        fh.write(json.dumps({"kind": kind, "title": title, "rid": rid, "argv": argv, "cwd": os.getcwd(),
+                             "env": {k: os.environ.get(k) for k in ("CLAUDE_CODE_SUBAGENT_MODEL", "CROWMARK_URL", "CROWMARK_RUN_ID", "CROWMARK_RUN_TOKEN")},
+                             "sandbox": os.environ.get("FAKE_SBX_NAME")}) + "\n")
+
+
+def result(code, text, sid, is_error=False, turns=4, cost=0.12, subtype=None):
+    out({"type": "result", "subtype": subtype or ("error" if is_error else "success"), "is_error": is_error,
+         "result": text, "num_turns": turns, "total_cost_usd": cost, "session_id": sid})
+    sys.exit(code)
+
+
+def hang(rid):
+    def on_term(*_):
+        (state / f"interrupted-{rid}").write_text("yes")
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    for _ in range(1200):
+        time.sleep(0.1)
+
+
+if "You are the master agent of Crowmark" in prompt:
+    rid = run_id()
+    with (state / "master.log").open("a") as fh:
+        fh.write(json.dumps({"argv": argv, "sandbox": os.environ.get("FAKE_SBX_NAME"), "prompt": prompt}) + "\n")
+    snap = json.loads(prompt.split("```json\n", 1)[1].split("\n```", 1)[0])
+    asked = prompt.split("# The user asks\n", 1)[1].split("\n\n", 1)[0] if "# The user asks\n" in prompt else ""
+    out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
+    if "garble" in asked:
+        result(0, "I think things are fine overall.", sid, turns=1, cost=0.01)
+    actions = []
+    for t in snap["tasks"]:
+        if "[stuck]" in t["title"] or t.get("looks_stuck"):
+            actions.append({"do": "stop", "task": t["id"], "why": "no output for too long"})
+    if "pause" in asked:
+        actions.append({"do": "pause", "why": "you asked"})
+    if "approve" in asked:
+        actions += [{"do": "approve", "task": "x"}, {"do": "stop", "task": "nope"}]
+    running = [t["title"] for t in snap["tasks"] if t["status"] in ("planning", "building")]
+    reply = {"summary": f"{len(running)} running: {', '.join(running) or 'nothing'}.", "actions": actions}
+    result(0, "```json\n" + json.dumps(reply) + "\n```", sid, turns=1, cost=0.02)
+
+if "# Task\n" in prompt:
+    rid = run_id()
+    sid = f"sess-{rid}"
+    title = prompt.split("# Task\n", 1)[1].split("\n", 1)[0]
+    (sessions / sid).write_text(title)
+    out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
+
+    def finish(code, text, is_error=False):
+        result(code, text, sid, is_error)
+
+    if "[slow]" in title:
+        hang(rid)
+        finish(0, "too late")
+    if "[slowplan]" in title:
+        time.sleep(2)
+    if "[fail]" in title:
+        finish(1, "API error: overloaded", is_error=True)
+    if "[bad]" in title:
+        finish(0, "I looked around and I think it's fine.")
+    touches = "  - infra/main.tf\n" if "[tf]" in title else "  - src/app.py\n"
+    fb = "\n(addresses feedback)\n" if "Feedback on earlier plans" in prompt else ""
+    clean = title.replace("][", "] [").replace("[", "").replace("]", "")
+    checks = "  - " + os.environ.get("FAKE_CHECKS", "pytest -q") + "\n"
+    if "[m]" in title:
+        checks = "  - echo ok\n" if "[nochecks]" in title else "  - bash check.sh\n"
+    leak = "\nThe config has AWS_KEY=" + "AKIA" + "ZZZZ1111YYYY2222" + " in it.\n" if "[secretplan]" in title else ""
+    finish(0, f"Here's the plan.\n\n---\ntitle: {clean}\nrisk: low\ntouches:\n{touches}checks:\n{checks}---\n## Steps\n1. Change it{fb}{leak}\n## Questions\nnone\n")
+
+if "You answer implementation questions" in prompt or "You are reviewing a change" in prompt:
+    rid = run_id()
+    sid = f"sess-{rid}"
+    m = re.search(r"^title: (.*)$", prompt, re.M)
+    title = m.group(1) if m else ""
+    out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
+    if "You answer implementation questions" in prompt:
+        log_run("auto_answer", title, rid)
+        if "esc" in title.split():
+            result(0, "ESCALATE: this is really about what the user wants", sid, turns=1, cost=0.01)
+        result(0, "ANSWER: the handler lives in src/handler.py", sid, turns=2, cost=0.02)
+    log_run("review", title, rid)
+    words = title.split()
+    if "reviewbad" in words:
+        result(0, "Seems fine to me.", sid, turns=2, cost=0.05)
+    hung = state / f"review-hung-{'-'.join(words)}"
+    if "slowreview" in words and not hung.exists():
+        hung.write_text(rid)
+        hang(rid)
+    if "reviewfix" in words and "fixed-after-review" not in prompt:
+        result(0, "VERDICT: changes\n- add a test for the empty case in tests/test_app.py", sid, turns=3, cost=0.05)
+    result(0, "VERDICT: approve\nDoes what the plan says.", sid, turns=3, cost=0.05)
+
+resume = arg("--resume")
+if resume and (sessions / resume).exists():
+    # A build run of an assisted/auto task (resumes the planning session).
+    rid = run_id()
+    sid = resume
+    title = (sessions / sid).read_text()
+    log_run("build", title, rid)
+    out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
+    out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": f"Working on: {title}"}, {"type": "tool_use", "name": "Edit", "input": {"file": "src/feature.txt"}}]}})
+    n_file = sessions / f"{sid}.n"
+    n = int(n_file.read_text()) + 1 if n_file.exists() else 1
+    n_file.write_text(str(n))
+    answered = "The user answered" in prompt or "Answers to your questions" in prompt or "Note from the user" in prompt
+    if "[hangbuild]" in title:
+        hang(rid)
+    if "[slowbuild]" in title:
+        time.sleep(3)
+    if "[crash]" in title and n == 1:
+        print("boom: something broke", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if "[budget]" in title and n == 1:
+        turns = int(arg("--max-turns") or 40)
+        result(1, "Reached max turns", sid, is_error=True, turns=turns, cost=0.4, subtype="error_max_turns")
+    if "[ask]" in title and not answered:
+        result(0, "I need a decision first.\n\nQUESTION [product]: Should the new button be blue or green?", sid)
+    if "[tech]" in title and not answered:
+        result(0, "Quick one.\nQUESTION [technical]: Which module holds the request handler?", sid)
+    # Do the work in the worktree.
+    os.makedirs("src", exist_ok=True)
+    Path("src/feature.txt").write_text(f"{title} run {n}\n" + ("fixed-after-review\n" if "A reviewer asked for changes" in prompt else ""))
+    if "[leak]" in title and "remove them" not in prompt.lower() and "Note from the user" not in prompt:
+        Path("src/config.py").write_text('KEY = "' + "AKIA" + "QQQQ3333RRRR4444" + '"\n')
+        Path(".env").write_text("DB_PASSWORD=hunter2hunter2\n")
+    elif "[leak]" in title:
+        for f in ("src/config.py", ".env"):
+            if os.path.exists(f):
+                os.remove(f)
+    if "[tfbuild]" in title:
+        os.makedirs("infra", exist_ok=True)
+        Path("infra/main.tf").write_text('resource "null_resource" "x" {}\n')
+    passing = True
+    if "[checkfail2]" in title or ("[checkfail]" in title and "These checks failed" not in prompt):
+        passing = False
+    slow = "sleep 4\n" if "[slowcheck]" in title else ""
+    Path("check.sh").write_text(slow + ("echo checking\nexit 0\n" if passing else "echo 'FAILED test_empty'\nexit 1\n"))
+    import subprocess
+    subprocess.run(["git", "add", "-A"], capture_output=True)
+    subprocess.run(["git", "-c", "user.email=agent@example.invalid", "-c", "user.name=agent", "commit", "-qm", f"build run {n}"], capture_output=True)
+    result(0, "Done: implemented it and committed.", sid, turns=6, cost=0.3)
+
+out({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd(), "args": argv})
+first = prompt.strip().splitlines()[0] if prompt.strip() else ""
+out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": f"got: {first} in {os.path.basename(os.getcwd())}"}, {"type": "tool_use", "name": "Read"}]}})
+print("not json, raw", flush=True)
+if "SLEEP" in prompt:
+    time.sleep(120)
+if "FAIL" in prompt:
+    sys.exit(3)
+out({"type": "result", "subtype": "success", "session_id": sid, "num_turns": 2, "total_cost_usd": 0.0123, "is_error": False})

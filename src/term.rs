@@ -1,0 +1,308 @@
+//! Interactive sessions in a terminal Crowmark runs itself (a pseudo-terminal:
+//! ConPTY on Windows, openpty on macOS and Linux), so manual builds need no
+//! tmux and work the same everywhere. One session per manual build; the UI
+//! reads its screen and types into it. Sessions end when Crowmark stops
+//! (reopen the card to `--continue` where it left off).
+//!
+//! Killing the local process doesn't stop what it started inside a sandbox
+//! (`sbx exec`): a session can carry a cleanup that `stop` runs afterwards.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
+
+const ROWS: u16 = 50;
+const COLS: u16 = 220;
+const HISTORY: usize = 20_000;
+
+/// What a session is doing.
+#[derive(Debug, PartialEq)]
+pub enum Pane {
+    Alive,
+    Dead { status: Option<i32> },
+    Gone,
+}
+
+struct Session {
+    screen: Mutex<vt100::Parser>,
+    input: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// None while running; Some(exit code) once it ended.
+    ended: Mutex<Option<Option<i32>>>,
+    /// Run once by `stop`, after the local process is gone (blocking is fine).
+    on_stop: Mutex<Option<Cleanup>>,
+    // Keeps the terminal open (dropping the master closes it).
+    _master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+}
+
+/// What `stop` does after ending a session's local process.
+pub type Cleanup = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Default)]
+pub struct Terminals {
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Terminals {
+    fn get(&self, id: &str) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().get(id).cloned()
+    }
+
+    /// Start `argv` (no shell in between) in `cwd`; returns the session id.
+    pub async fn open(&self, cwd: &Path, argv: &[String]) -> Result<String, String> {
+        self.open_with_cleanup(cwd, argv, None).await
+    }
+
+    /// Like `open`; `stop` also runs `cleanup` (e.g. kill what the session
+    /// started inside a sandbox). Never run if the session fails to start.
+    pub async fn open_with_cleanup(&self, cwd: &Path, argv: &[String], cleanup: Option<Cleanup>) -> Result<String, String> {
+        let (cwd, argv, me) = (cwd.to_path_buf(), argv.to_vec(), self.clone());
+        tokio::task::spawn_blocking(move || me.open_blocking(&cwd, &argv, cleanup)).await.map_err(|e| e.to_string())?
+    }
+
+    fn open_blocking(&self, cwd: &Path, argv: &[String], cleanup: Option<Cleanup>) -> Result<String, String> {
+        let prog = argv.first().ok_or("nothing to run")?;
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: ROWS, cols: COLS, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| format!("could not open a terminal: {e}"))?;
+        let mut cmd = CommandBuilder::new(prog);
+        cmd.args(&argv[1..]);
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("could not start {prog}: {e}"))?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let rows = std::num::NonZeroU16::new(ROWS).unwrap();
+        let cols = std::num::NonZeroU16::new(COLS).unwrap();
+        let s = Arc::new(Session {
+            screen: Mutex::new(vt100::Parser::new(rows, cols, HISTORY)),
+            input: Mutex::new(writer),
+            killer: Mutex::new(child.clone_killer()),
+            ended: Mutex::new(None),
+            on_stop: Mutex::new(cleanup),
+            _master: Mutex::new(pair.master),
+        });
+        let mut b = [0u8; 8];
+        getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+        let id = format!("t-{}", hex::encode(b));
+        // Output → the screen.
+        let s2 = s.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => s2.screen.lock().unwrap().process(&buf[..n]),
+                }
+            }
+        });
+        // Exit → status.
+        let s3 = s.clone();
+        std::thread::spawn(move || {
+            let code = child.wait().ok().map(|st| st.exit_code() as i32);
+            // Let the last output land before anyone reads the final screen.
+            std::thread::sleep(Duration::from_millis(100));
+            *s3.ended.lock().unwrap() = Some(code);
+        });
+        self.sessions.lock().unwrap().insert(id.clone(), s);
+        Ok(id)
+    }
+
+    pub async fn pane(&self, id: &str) -> Pane {
+        match self.get(id) {
+            None => Pane::Gone,
+            Some(s) => match *s.ended.lock().unwrap() {
+                None => Pane::Alive,
+                Some(status) => Pane::Dead { status },
+            },
+        }
+    }
+
+    /// The last `lines` lines (history included), as plain text.
+    pub async fn capture(&self, id: &str, lines: u32) -> Result<String, String> {
+        let s = self.get(id).ok_or("no such session")?;
+        let mut p = s.screen.lock().unwrap();
+        let rows = p.screen().size().0.get() as usize;
+        let want = (lines as usize).saturating_sub(rows);
+        let history = p.screen().scrollback_len().min(want);
+        let mut out: Vec<String> = Vec::with_capacity(history + rows);
+        // Scrolled back by k, the top row on view is the k-th line above the screen.
+        for k in (1..=history).rev() {
+            p.screen_mut().set_scrollback(k);
+            out.extend(p.screen().rows(0, COLS).next());
+        }
+        p.screen_mut().set_scrollback(0);
+        out.extend(p.screen().rows(0, COLS));
+        while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            out.pop();
+        }
+        Ok(out.iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn write(s: &Session, bytes: &[u8]) -> Result<(), String> {
+        let mut w = s.input.lock().unwrap();
+        w.write_all(bytes).and_then(|_| w.flush()).map_err(|e| format!("could not type into the session: {e}"))
+    }
+
+    /// Type text and press Enter. Multi-line text goes in as one bracketed
+    /// paste (when the program asked for those), so it lands as one message.
+    pub async fn send(&self, id: &str, text: &str) -> Result<(), String> {
+        let s = self.get(id).ok_or("no such session")?;
+        let paste = text.contains('\n') && s.screen.lock().unwrap().screen().bracketed_paste();
+        if paste {
+            Self::write(&s, format!("\x1b[200~{text}\x1b[201~").as_bytes())?;
+        } else {
+            Self::write(&s, text.replace('\n', "\r").as_bytes())?;
+        }
+        // Enter on its own, a moment later, so it isn't read as part of a paste.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        Self::write(&s, b"\r")
+    }
+
+    /// Ask the program to quit (Ctrl+C twice, which exits Claude Code), kill
+    /// it if it doesn't, run its cleanup, and forget the session.
+    pub async fn stop(&self, id: &str) {
+        let Some(s) = self.get(id) else { return };
+        if s.ended.lock().unwrap().is_none() {
+            let _ = Self::write(&s, b"\x03");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = Self::write(&s, b"\x03");
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if s.ended.lock().unwrap().is_some() {
+                    break;
+                }
+            }
+            if s.ended.lock().unwrap().is_none() {
+                let _ = s.killer.lock().unwrap().kill();
+            }
+        }
+        // Even if it had already ended: the local process can die (or be
+        // killed) while what it started in the sandbox lives on.
+        let cleanup = s.on_stop.lock().unwrap().take();
+        if let Some(f) = cleanup {
+            let _ = tokio::task::spawn_blocking(f).await;
+        }
+        self.sessions.lock().unwrap().remove(id);
+    }
+
+    /// True once Crowmark is shutting down (sessions ending then aren't news).
+    pub fn closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop every session (Crowmark is shutting down).
+    pub async fn stop_all(&self) {
+        self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        // All at once, so shutting down takes as long as the slowest one.
+        let mut set = tokio::task::JoinSet::new();
+        for id in ids {
+            let me = self.clone();
+            set.spawn(async move { me.stop(&id).await });
+        }
+        while set.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    async fn wait_for(t: &Terminals, id: &str, what: &str) -> String {
+        for _ in 0..100 {
+            let s = t.capture(id, 200).await.unwrap();
+            if s.contains(what) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what:?} never showed: {}", t.capture(id, 200).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn open_type_read_exit_stop() {
+        let t = Terminals::default();
+        let d = tempfile::tempdir().unwrap();
+        // A tiny interactive program: echoes lines, exits 3 on "bye".
+        let prog = "while IFS= read -r l; do [ \"$l\" = bye ] && exit 3; echo \"got:$l\"; done";
+        let id = t.open(d.path(), &["bash".into(), "-c".into(), prog.into()]).await.unwrap();
+        assert_eq!(t.pane(&id).await, Pane::Alive);
+        t.send(&id, "hello world").await.unwrap();
+        wait_for(&t, &id, "got:hello world").await;
+        // Lots of output: history is kept beyond the 50 visible rows.
+        for i in 0..80 {
+            t.send(&id, &format!("line{i}")).await.unwrap();
+        }
+        let s = wait_for(&t, &id, "got:line79").await;
+        assert!(s.contains("got:line0"), "history kept");
+        assert!(!t.capture(&id, 20).await.unwrap().contains("got:line0"), "but only as much as asked");
+        t.send(&id, "bye").await.unwrap();
+        for _ in 0..100 {
+            if t.pane(&id).await != Pane::Alive { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(t.pane(&id).await, Pane::Dead { status: Some(3) });
+        assert!(t.capture(&id, 200).await.unwrap().contains("got:line79"), "screen readable after exit");
+        t.stop(&id).await;
+        assert_eq!(t.pane(&id).await, Pane::Gone);
+        assert_eq!(t.pane("t-nope").await, Pane::Gone);
+    }
+
+    #[tokio::test]
+    async fn stop_kills_what_ignores_ctrl_c() {
+        let t = Terminals::default();
+        let d = tempfile::tempdir().unwrap();
+        let id = t.open(d.path(), &["bash".into(), "-c".into(), "trap '' INT; echo ready; sleep 600".into()]).await.unwrap();
+        wait_for(&t, &id, "ready").await;
+        let started = std::time::Instant::now();
+        t.stop(&id).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(t.pane(&id).await, Pane::Gone);
+    }
+
+    #[tokio::test]
+    async fn stop_runs_the_cleanup_once() {
+        let t = Terminals::default();
+        let d = tempfile::tempdir().unwrap();
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let r2 = runs.clone();
+        let cleanup: Cleanup = Box::new(move || { r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+        let id = t.open_with_cleanup(d.path(), &["bash".into(), "-c".into(), "echo ready; exit 0".into()], Some(cleanup)).await.unwrap();
+        wait_for(&t, &id, "ready").await;
+        for _ in 0..100 {
+            if t.pane(&id).await != Pane::Alive { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0, "not on its own exit");
+        t.stop(&id).await;
+        t.stop(&id).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "on stop, even after it exited; once");
+        let r3 = runs.clone();
+        let id = t.open_with_cleanup(d.path(), &["bash".into(), "-c".into(), "echo up; sleep 600".into()], Some(Box::new(move || { r3.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }))).await.unwrap();
+        wait_for(&t, &id, "up").await;
+        t.stop_all().await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2, "stop_all too");
+    }
+
+    #[tokio::test]
+    async fn bad_program() {
+        let t = Terminals::default();
+        let d = tempfile::tempdir().unwrap();
+        let r = t.open(d.path(), &["/definitely/not/here".into()]).await;
+        // Either it fails to start, or it starts and dies at once.
+        if let Ok(id) = r {
+            for _ in 0..100 {
+                if t.pane(&id).await != Pane::Alive { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(matches!(t.pane(&id).await, Pane::Dead { .. }));
+        }
+    }
+}

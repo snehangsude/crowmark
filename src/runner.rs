@@ -75,7 +75,9 @@ pub async fn ensure_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
 pub async fn remove_trees(ws: &Workspace, project: &str, tree: &str, sandbox: Option<String>) -> Result<(), String> {
     let (root, slot, project, tree) = (ws.slot_root.clone(), ws.slot, project.to_string(), tree.to_string());
     blocking(move || {
-        let sh = sandbox.map(ops::sandbox_shell);
+        // Only in a running sandbox: a command would start a stopped one again.
+        // The folders still go; git's records of them are pruned next time.
+        let sh = sandbox.filter(|s| crate::slot::sbx::running(s)).map(ops::sandbox_shell);
         let sh: Option<ops::Shell> = sh.as_ref().map(|f| f as ops::Shell);
         ops::remove_tree(&root, slot, &project, &format!("{tree}-review"), sh)?;
         ops::remove_tree(&root, slot, &project, &tree, sh)

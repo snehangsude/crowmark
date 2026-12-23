@@ -72,13 +72,13 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, ba
         return Err(format!("worktree {} already exists", wt.display()));
     }
     let to = format!("../{}", tree_rel(name));
-    let reuse = format!("cd {} && git worktree add --quiet {} {}", q(&proj.name), q(&to), q(name));
+    let reuse = format!("cd {} && git worktree prune && git worktree add --quiet {} {}", q(&proj.name), q(&to), q(name));
     if git::branch_exists(&repo, name) {
         // The card was planned before (moved back to todo): carry on from its branch.
         sh(&reuse)?;
     } else {
         let sha = git::fetch_branch(&repo, &proj.path, base).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
-        if let Err(e) = sh(&format!("cd {} && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
+        if let Err(e) = sh(&format!("cd {} && git worktree prune && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
             // The branch appeared meanwhile: carry on from it.
             if !git::branch_exists(&repo, name) || exists_no_follow(&wt) {
                 return Err(e);
@@ -113,7 +113,7 @@ pub fn diff_base(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, b
 pub fn add_detached(root: &Path, slot: u32, project_name: &str, name: &str, sha: &str, sh: Shell) -> Result<PathBuf, String> {
     remove_tree(root, slot, project_name, name, Some(sh))?;
     let to = format!("../{}", tree_rel(name));
-    sh(&format!("cd {} && git worktree add --quiet --detach {} {}", q(project_name), q(&to), q(sha)))?;
+    sh(&format!("cd {} && git worktree prune && git worktree add --quiet --detach {} {}", q(project_name), q(&to), q(sha)))?;
     Ok(worktree_dir(root, slot, name))
 }
 

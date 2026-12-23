@@ -310,6 +310,11 @@ pub fn run(spec: RunSpec, cancel: Option<Arc<AtomicBool>>, mut on_event: impl Fn
 /// TERM the run's process inside the sandbox, KILL after a grace period.
 /// True if there was a live process to stop.
 pub fn kill_in_sandbox(sandbox: &str, run_id: &str) -> bool {
+    // A stopped sandbox has no processes left, and running a command in it
+    // would start it again (e.g. right after you clicked Stop sandbox).
+    if !sbx::running(sandbox) {
+        return false;
+    }
     let pf = shell_quote(&pidfile_path(run_id));
     let script = format!(
         "pid=$(cat {pf} 2>/dev/null || true); [ -n \"$pid\" ] || exit 0; kill -TERM \"$pid\" 2>/dev/null || exit 0; echo stopped; for i in $(seq 1 {KILL_GRACE_SECONDS}); do kill -0 \"$pid\" 2>/dev/null || exit 0; sleep 1; done; kill -KILL \"$pid\" 2>/dev/null || true"

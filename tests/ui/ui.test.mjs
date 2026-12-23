@@ -132,6 +132,31 @@ await step('drag a card', async () => {
   check('dragging moves the card', true);
 });
 
+await step('a live update mid-drag keeps the drag', async () => {
+  // Start a drag, let a refresh land (as live events do), then drop: the card
+  // being dragged must not be redrawn away, and the drop must still move it.
+  await page.click('#board .col[data-col=backlog] [data-act=nc-open]');
+  await page.fill('#nc-title', 'Drag through an update');
+  await page.click('[data-act=nc-save]');
+  await page.waitForSelector('#ce-title');
+  const id = await page.evaluate(() => window.CM.state.sel);
+  const same = await page.evaluate(async i => {
+    const el = document.querySelector(`#board [data-card="${i}"]`);
+    const dt = new DataTransfer();
+    el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+    await window.CM.refresh();
+    const kept = document.querySelector(`#board [data-card="${i}"]`) === el;
+    const col = document.querySelector('#board .col[data-col=done]');
+    col.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    col.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    el.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    return kept;
+  }, id);
+  check('the dragged card isn\'t redrawn mid-drag', same);
+  await page.waitForFunction(i => document.querySelector(`#board .col[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
+  check('the drop still moves it', true);
+});
+
 await step('approval', async () => {
   await open(IDS.approve);
   await page.waitForSelector('#approval');

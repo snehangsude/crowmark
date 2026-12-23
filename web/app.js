@@ -133,7 +133,8 @@
 
   function renderLeft() {
     const el = $('#left'); if (!el) return;
-    if (editing(el)) { dirty.left = true; return; }
+    // Not while you type in it, or drag a card: redrawing would drop the drag.
+    if (editing(el) || S.dragging) { dirty.left = true; return; }
     dirty.left = false;
     if (!S.projects.length) {
       el.innerHTML = `<div class="empty"><h2>Add your first project</h2><p>Point Crowmark at a git repo (it creates a sandbox), or at a slot folder you already use.</p>
@@ -382,7 +383,7 @@
       <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Repo into a workspace'], ['slot', 'Existing slot folder']].map(([k, l]) => `<button class="${a.kind === k ? 'on' : ''}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.ws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
       ${a.kind === 'slot' ? `<p class="mute">A folder with a <span class="mono">sandbox.toml</span> you already use with slot. Its sandboxes, clones and worktrees are used as they are.</p>
         <label class="f" for="ap-sandbox">Folder or sandbox.toml (full path)</label><input class="in" style="width:100%" id="ap-sandbox" placeholder="/home/you/my-slot">
-        <label class="f" for="ap-slot">Slot (optional)</label><input class="in num" id="ap-slot" type="number" min="1">`
+        <label class="f" for="ap-slot">Slot (optional: Crowmark makes a new one)</label><input class="in num" id="ap-slot" type="number" min="1">`
       : `<label class="f" for="ap-repo">Git repo (full path on this machine)</label><input class="in" style="width:100%" id="ap-repo" placeholder="/home/you/code/my-app">
         <label class="f" for="ap-name">Name (optional)</label><input class="in" style="width:100%" id="ap-name" placeholder="my-app">
         ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace (shares its sandbox)</label><select class="sel" id="ap-ws">${wsOpts}</select>`
@@ -496,7 +497,9 @@
   });
   document.addEventListener('focusout', () => setTimeout(() => { if (dirty.left) renderLeft(); if (dirty.right) renderRight(); }, 0));
   // Drag cards between columns.
-  document.addEventListener('dragstart', e => { const c = e.target.closest('[data-card]'); if (c) e.dataTransfer.setData('text/plain', c.dataset.card); });
+  document.addEventListener('dragstart', e => { const c = e.target.closest('[data-card]'); if (c) { S.dragging = true; e.dataTransfer.setData('text/plain', c.dataset.card); } });
+  // The drag is over (dropped or abandoned): catch up on what changed meanwhile.
+  document.addEventListener('dragend', () => { S.dragging = false; if (dirty.left) renderLeft(); });
   document.addEventListener('dragover', e => { const col = e.target.closest('.col'); if (col) { e.preventDefault(); col.classList.add('drop'); } });
   document.addEventListener('dragleave', e => { const col = e.target.closest('.col'); if (col) col.classList.remove('drop'); });
   document.addEventListener('drop', e => {

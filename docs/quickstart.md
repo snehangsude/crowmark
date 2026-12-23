@@ -50,7 +50,9 @@ Crowmark clones it into `~/crowmark/<name>/`, writes a `sandbox.toml` there
 and creates a sandbox for it. Your repo itself isn't touched.
 
 Already have a slot folder with a `sandbox.toml`? Run `crowmark serve` in
-that folder instead, or choose **Existing slot folder** in Add project.
+that folder instead, or choose **Existing slot folder** in Add project. Give it a
+slot number you don't use by hand (e.g. 2): if it doesn't exist yet, Crowmark
+creates it.
 
 ## 4. Make a card and plan it
 

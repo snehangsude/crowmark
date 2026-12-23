@@ -424,6 +424,16 @@ async fn serve(mut cfg: Config, sandboxes: Vec<PathBuf>, slot_n: Option<u32>) {
         if list.iter().any(|w| w.id == ws.id) {
             die(&format!("workspace {:?} is already defined", ws.id));
         }
+        let sd = slot::paths::slot_dir(&ws.slot_root, ws.slot);
+        if !sd.exists() {
+            // A slot that doesn't exist yet: make it (clones, secrets, hooks, sandbox).
+            eprintln!("crowmark: slot {} doesn't exist yet in {}: creating it", ws.slot, ws.slot_root.display());
+            let sc = slot::config::SlotConfig::load(&ws.slot_root).unwrap_or_else(|e| die(&e));
+            if let Err(e) = slot::ops::create_slot(&ws.slot_root, &sc, ws.slot, &mut |l| eprintln!("crowmark: {l}")) {
+                let _ = std::fs::remove_dir_all(&sd);
+                die(&format!("couldn't create slot {}: {e}", ws.slot));
+            }
+        }
         eprintln!("crowmark: using {} as workspace {:?} (slot {})", ws.slot_root.join("sandbox.toml").display(), ws.id, ws.slot);
         list.push(ws);
     }

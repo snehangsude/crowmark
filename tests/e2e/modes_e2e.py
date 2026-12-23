@@ -1324,6 +1324,29 @@ def main():
         bad = subprocess.run([str(BIN), "serve", "--sandbox", str(tmp / "nope")], env={**env(), **e}, capture_output=True, text=True, timeout=20)
         assert bad.returncode != 0 and "nope" in bad.stderr, bad.stderr
         sy = start()
+        # A slot that doesn't exist yet is created, from the UI/API…
+        slot1_before = sorted(os.listdir(slot_dir))
+        code, body = call("POST", "/api/cm/projects", {"sandbox": str(slot_root), "slot": 3}, timeout=120)
+        assert code == 200 and any("creating slot 3" in l for l in body["log"]), body
+        s3 = slot_root / "workspace" / "slot-3"
+        assert (s3 / "webapp" / ".git").exists(), "its projects are cloned"
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["e2e-3-1"]["workspace"] == str(s3), boxes.get("e2e-3-1")
+        assert sorted(os.listdir(slot_dir)) == slot1_before, "slot 1 untouched"
+        # …and a failed create leaves no half-made slot behind.
+        boxes["e2e-4-1"] = {"status": "running", "workspace": "/elsewhere"}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+        code, body = call("POST", "/api/cm/projects", {"sandbox": str(slot_root), "slot": 4}, timeout=120)
+        assert code >= 400 and not (slot_root / "workspace" / "slot-4").exists(), (code, body)
+        del boxes["e2e-4-1"]
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+        # …and from the command line.
+        stop(sy)
+        p = start(args=["--sandbox", str(slot_root), "--slot", "5"], cwd=str(home), extra_env=e, log="slot5.log")
+        assert "creating it" in (tmp / "slot5.log").read_text() and (slot_root / "workspace" / "slot-5" / "webapp" / ".git").exists()
+        assert "e2e-5-1" in json.loads((sbx_state / "sandboxes.json").read_text())
+        stop(p)
+        sy = start()
 
     stop(sy)
 

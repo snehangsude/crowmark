@@ -94,7 +94,29 @@ impl App {
             if list.iter().any(|w| w.id == ws.id) {
                 return Err(conflict(format!("a workspace named {:?} already exists", ws.id)));
             }
-            log.push(format!("using {} (slot {})", ws.slot_root.display(), ws.slot));
+            let slot_dir = paths::slot_dir(&ws.slot_root, ws.slot);
+            if slot_dir.exists() {
+                log.push(format!("using {} (slot {})", ws.slot_root.display(), ws.slot));
+            } else {
+                // A slot that doesn't exist yet: make it, like slot would
+                // (clone every project, copy secrets, run hooks, create its
+                // sandbox). Other slots of the folder aren't touched.
+                let (root, slot) = (ws.slot_root.clone(), ws.slot);
+                let made = blocking(move || {
+                    let cfg = SlotConfig::load(&root)?;
+                    let mut lines = vec![format!("creating slot {slot} in {}", root.display())];
+                    ops::create_slot(&root, &cfg, slot, &mut |l| lines.push(l))?;
+                    Ok(lines)
+                }).await;
+                match made {
+                    Ok(lines) => log.extend(lines),
+                    Err(e) => {
+                        // Only what this call made: the new slot's folder.
+                        let _ = std::fs::remove_dir_all(&slot_dir);
+                        return Err(e);
+                    }
+                }
+            }
             ws_id = ws.id.clone();
             list.push(ws);
         } else if let Some(repo) = &req.repo {

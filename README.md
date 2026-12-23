@@ -67,8 +67,13 @@ crowmark service install --sandbox ~/my-slot/sandbox.toml --slot 2   # the same,
 Each project in the sandbox.toml gets a board project of the same name.
 Sandboxes, clones and agent sandboxes (`<prefix>-<slot>-<n>`) are used as they
 are. Crowmark remembers it (`workspaces.json` in the data dir), so later a
-plain `crowmark serve` is enough. Don't run the old `slot` CLI on the same
-slot while Crowmark is running.
+plain `crowmark serve` is enough.
+
+A slot number that doesn't exist yet is created for you (its projects
+cloned, secrets copied, hooks run, sandbox made), and the other slots are
+left alone. That's the easy way to keep using slot by hand on slot 1 while
+Crowmark works on slot 2. Don't run slot commands that change a slot
+(stop, rm, pull, push) on the slot Crowmark uses while it's running.
 
 ## Using it
 

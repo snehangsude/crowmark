@@ -1,13 +1,14 @@
 //! crowmark: the board, the sandboxes and the dispatcher between them, in one process.
 //! `serve` runs it; the other commands talk to the running server (same
-//! actions as the UI), except `start` (attaches your terminal) and `doctor`.
+//! actions as the UI), except `start` (attaches your terminal), `doctor` and
+//! `service` (runs `serve` in the background at login).
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crowmark::{app::App, auth, board, config::Config, server, slot, workspaces};
+use crowmark::{app::App, auth, board, config::Config, server, service, slot, workspaces};
 
 #[derive(Parser)]
 #[command(name = "crowmark", version, about = "A board of cards per project → plan → approve → Claude Code builds in Docker sandboxes → push.")]
@@ -30,6 +31,14 @@ enum Cmd {
         /// Which slot of it (default: its lowest).
         #[arg(long)]
         slot: Option<u32>,
+        /// Append output to this file instead (the Windows service uses it).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+    },
+    /// Run `crowmark serve` in the background from login, for you only (no admin rights).
+    Service {
+        #[command(subcommand)]
+        op: ServiceOp,
     },
     /// Add a project: a git repo (creates its sandbox), or --sandbox for an existing slot folder.
     Add {
@@ -92,6 +101,24 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum ServiceOp {
+    /// Start it now and at every login (again: updates it). Linux: systemd
+    /// user unit; macOS: LaunchAgent; Windows: Task Scheduler.
+    Install {
+        /// An existing slot folder or its sandbox.toml, as for serve. Repeatable.
+        #[arg(long)]
+        sandbox: Vec<PathBuf>,
+        /// Which slot of it, as for serve.
+        #[arg(long)]
+        slot: Option<u32>,
+    },
+    /// Stop it and remove it.
+    Uninstall,
+    /// Is it installed and running, and where.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum TokenOp {
     Show,
     /// Replace it; signs every browser out (restart the server to use it).
@@ -105,10 +132,26 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let cli = Cli::parse();
+    // First, so that even a bad settings file is reported there.
+    if let Cmd::Serve { log_file: Some(f), .. } = &cli.cmd {
+        service::redirect_output(f).unwrap_or_else(|e| die(&e));
+    }
     let explicit = std::env::var_os("CROWMARK_CONFIG").is_some() || std::env::args().any(|a| a == "--config" || a == "-c" || a.starts_with("--config="));
     let cfg = Config::load_or_default(&cli.config, !explicit).unwrap_or_else(|e| die(&e));
     match cli.cmd {
-        Cmd::Serve { sandbox, slot: slot_n } => serve(cfg, sandbox, slot_n),
+        Cmd::Serve { sandbox, slot: slot_n, .. } => serve(cfg, sandbox, slot_n),
+        Cmd::Service { op } => {
+            let r = match op {
+                ServiceOp::Install { sandbox, slot } => {
+                    // The settings file in use, if any, goes with it (the service doesn't start in this folder).
+                    let config = cli.config.exists().then(|| cli.config.clone());
+                    service::install(&cfg, &service::Install { config, sandboxes: sandbox, slot })
+                }
+                ServiceOp::Uninstall => service::uninstall(&cfg),
+                ServiceOp::Status => service::status(&cfg),
+            };
+            std::process::exit(r.unwrap_or_else(|e| die(&e)));
+        }
         Cmd::Check => {
             println!("ok: {} workspace(s) in {}, listening on {}, data in {}", cfg.workspaces.len(), cli.config.display(), cfg.listen, cfg.data_dir.display());
         }

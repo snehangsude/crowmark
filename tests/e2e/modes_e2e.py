@@ -1204,6 +1204,76 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
+    def service_commands():
+        # Linux path of `crowmark service`, with the fake systemctl (fakebin): the
+        # unit it writes really starts crowmark. Odd characters in every path.
+        state = tmp / "systemctl"
+        home = tmp / "svc home"
+        here = tmp / "svc cwd"
+        slot = tmp / "my slots" / """it's "100%" $HOME"""
+        for d in (home, here, slot / "workspace" / "slot-2"):
+            d.mkdir(parents=True)
+        shutil.copy(slot_root / "sandbox.toml", slot / "sandbox.toml")
+        port2 = free_port()
+        e = {**env(), "HOME": str(home), "FAKE_SYSTEMCTL_STATE": str(state), "CROWMARK_PROJECTS": "projects-rel",
+             "CROWMARK_ADMIN_TOKEN": "s3cret-token-not-for-units"}
+        e.pop("XDG_CONFIG_HOME", None)
+        svc = lambda *a: subprocess.run([str(BIN), "service", *a], env=e, cwd=here, capture_output=True, text=True, timeout=90)
+        unit = home / ".config" / "systemd" / "user" / "crowmark.service"
+        url2 = f"http://127.0.0.1:{port2}"
+        answers = lambda u: subprocess.run(["curl", "-fsS", u + "/api/health"], capture_output=True).returncode == 0
+        try:
+            # Something already on the port: refused, nothing written.
+            (here / "crowmark.toml").write_text(f'listen = "127.0.0.1:{port}"\ndata_dir = "{tmp / "svc-data"}"\n')
+            r = svc("install")
+            assert r.returncode != 0 and "already answers" in r.stderr and not unit.exists(), r.stdout + r.stderr
+
+            (here / "crowmark.toml").write_text(f'listen = "127.0.0.1:{port2}"\ndata_dir = "{tmp / "svc-data"}"\n')
+            r = svc("install", "--sandbox", str(slot), "--slot", "2")
+            assert r.returncode == 0 and f"running at {url2}" in r.stdout, r.stdout + r.stderr
+            assert "loginctl enable-linger" in r.stdout and "journalctl --user -u crowmark" in r.stdout, r.stdout
+            u = unit.read_text()
+            q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+            assert f'ExecStart={q(str(BIN))} "serve" "--config" {q(str(here / "crowmark.toml"))} "--sandbox" {q(str(slot))} "--slot" "2"\n' in u, u
+            assert f'Environment="CROWMARK_PROJECTS={here / "projects-rel"}"' in u and 'Environment="PATH=' in u, u
+            assert "s3cret" not in u and "ADMIN_TOKEN" not in u, "no secrets in the unit"
+            assert "Restart=on-failure" in u and "WantedBy=default.target" in u
+            calls = [json.loads(l) for l in (state / "calls.jsonl").read_text().splitlines()]
+            for c in (["--user", "daemon-reload"], ["--user", "enable", "crowmark.service"], ["--user", "restart", "crowmark.service"]):
+                assert c in calls, calls
+            assert answers(url2)
+            # The service got the slot folder whole (quotes, %, $ and all).
+            log = (state / "service.log").read_text()
+            assert "as workspace \"e2e-s2\" (slot 2)" in log and "it's \"100%\" $HOME" in log, log
+
+            r = svc("status")
+            assert r.returncode == 0 and f"installed  {unit} (starts at login)" in r.stdout and f"running    yes, at {url2}" in r.stdout, r.stdout + r.stderr
+            # Again: updated in place and restarted.
+            r = svc("install", "--sandbox", str(slot), "--slot", "2")
+            assert r.returncode == 0 and f"running at {url2}" in r.stdout, r.stdout + r.stderr
+            assert ["--user", "stop", "crowmark.service"] in [json.loads(l) for l in (state / "calls.jsonl").read_text().splitlines()]
+
+            r = svc("uninstall")
+            assert r.returncode == 0 and f"removed {unit}" in r.stdout, r.stdout + r.stderr
+            assert not unit.exists() and not answers(url2)
+            r = svc("status")
+            assert r.returncode == 3 and "installed  no" in r.stdout and "running    no" in r.stdout, r.stdout + r.stderr
+            r = svc("uninstall")
+            assert r.returncode == 0 and "not installed" in r.stdout, r.stdout + r.stderr
+
+            # serve --log-file takes everything, even a bad setting.
+            logf = tmp / "svc-data" / "logs" / "crowmark.log"
+            r = subprocess.run([str(BIN), "serve", "--log-file", str(logf)], env={**env(), "CROWMARK_LISTEN": "0.0.0.0:1"}, cwd=home, capture_output=True, text=True, timeout=30)
+            assert r.returncode == 2 and r.stderr == "" and "loopback" in logf.read_text(), (r.stderr, logf.read_text() if logf.exists() else "")
+        finally:
+            pid = state / "pid"
+            if pid.exists():
+                try:
+                    os.kill(int(pid.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @scenario
     def live_events():
         got = []
         def listen():

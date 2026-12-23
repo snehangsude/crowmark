@@ -19,6 +19,7 @@ pub mod projects;
 pub mod runner;
 pub mod secrets;
 pub mod server;
+pub mod service;
 pub mod slot;
 pub mod state;
 pub mod term;

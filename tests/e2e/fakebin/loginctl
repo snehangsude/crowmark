@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake loginctl for the `crowmark service` tests.
+echo Linger=no

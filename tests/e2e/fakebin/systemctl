@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Fake `systemctl --user` for the `crowmark service` tests, so they never touch
+the real user's services. State lives in $FAKE_SYSTEMCTL_STATE; every call is
+logged to calls.jsonl. `restart` really starts the unit's ExecStart, parsed
+with systemd's quoting rules, with only the unit's Environment= (plus HOME and
+the test's FAKE_*/CROWMARK_SKIP_KVM_CHECK, as a user manager would have), in
+its WorkingDirectory; output goes to service.log. `stop` and `disable --now`
+stop it."""
+import json, os, shlex, signal, subprocess, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_SYSTEMCTL_STATE"])
+state.mkdir(parents=True, exist_ok=True)
+args = sys.argv[1:]
+with open(state / "calls.jsonl", "a") as f:
+    f.write(json.dumps(args) + "\n")
+if not args or args[0] != "--user":
+    sys.exit("fake systemctl: only --user")
+args = args[1:]
+home = os.environ["HOME"]
+units = Path(os.environ.get("XDG_CONFIG_HOME") or Path(home) / ".config") / "systemd" / "user"
+pidfile, enabled = state / "pid", state / "enabled"
+
+
+def unescape(word):
+    # Our units use only %% and $$ (a literal % and $).
+    return word.replace("%%", "%").replace("$$", "$")
+
+
+def unit(name):
+    exec_, env, cwd = None, {}, None
+    for line in (units / name).read_text().splitlines():
+        k, _, v = line.partition("=")
+        if k == "ExecStart":
+            exec_ = [unescape(w) for w in shlex.split(v)]
+        elif k == "Environment":
+            for w in shlex.split(v):
+                a, _, b = unescape(w).partition("=")
+                env[a] = b
+        elif k == "WorkingDirectory":
+            cwd = home if v == "%h" else v
+    return exec_, env, cwd
+
+
+def alive():
+    if not pidfile.exists():
+        return False
+    pid = int(pidfile.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie (not reaped yet) counts as stopped.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def stop():
+    if alive():
+        pid = int(pidfile.read_text())
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(100):
+            if not alive():
+                break
+            time.sleep(0.1)
+    pidfile.unlink(missing_ok=True)
+
+
+def start(name):
+    exec_, env, cwd = unit(name)
+    base = {"HOME": home, "USER": os.environ.get("USER", "")}
+    base.update({k: v for k, v in os.environ.items() if k.startswith("FAKE_") or k == "CROWMARK_SKIP_KVM_CHECK"})
+    base.update(env)
+    p = subprocess.Popen(exec_, env=base, cwd=cwd, stdin=subprocess.DEVNULL, stdout=open(state / "service.log", "a"),
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    pidfile.write_text(str(p.pid))
+
+
+cmd, rest = args[0], args[1:]
+if cmd == "daemon-reload":
+    pass
+elif cmd == "enable":
+    enabled.write_text("1")
+elif cmd == "disable":
+    enabled.unlink(missing_ok=True)
+    if "--now" in rest:
+        stop()
+elif cmd == "restart":
+    stop()
+    start(rest[0])
+elif cmd == "stop":
+    stop()
+elif cmd == "is-enabled":
+    print("enabled" if enabled.exists() else "disabled")
+    sys.exit(0 if enabled.exists() else 1)
+elif cmd == "is-active":
+    print("active" if alive() else "inactive")
+    sys.exit(0 if alive() else 3)
+else:
+    sys.exit(f"fake systemctl: {cmd}?")

@@ -66,6 +66,11 @@ pub fn ensure_kvm() -> Result<(), String> {
     if std::env::var("CROWMARK_SKIP_KVM_CHECK").as_deref() == Ok("1") {
         return Ok(());
     }
+    // In the Docker image the sandboxes run on the host, through its sbx:
+    // KVM is the host's business, not the container's.
+    if crate::config::in_container() {
+        return Ok(());
+    }
     if cfg!(target_os = "macos") {
         return if cfg!(target_arch = "aarch64") { Ok(()) } else { Err("sbx needs a Mac with Apple silicon (M1 or later) on macOS 14+.".into()) };
     }

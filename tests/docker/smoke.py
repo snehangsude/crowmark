@@ -133,6 +133,7 @@ def main():
     # The plain image: starts, and doctor says sbx is missing (it comes from the host).
     r = sh("docker", "run", "--rm", "crowmark", "doctor", timeout=60)
     check("runtime image: doctor reports missing sbx", "sbx" in r.stdout and "✗" in r.stdout, r.stdout + r.stderr)
+    check("runtime image: doctor doesn't ask for KVM (that's the host's)", "✓" in "".join(l for l in r.stdout.splitlines() if "for sandboxes" in l), r.stdout)
     # As people run it: plain image, no config, port published on loopback only.
     p2 = M.free_port()
     r = sh("docker", "run", "-d", "--name", NAME + "-plain", "-p", f"127.0.0.1:{p2}:7878", "crowmark")

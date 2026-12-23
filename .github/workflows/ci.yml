@@ -77,3 +77,40 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python3 tests/docker/smoke.py
+
+  install-sh:
+    name: ${{ matrix.os }} · install.sh
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (POSIX sh)
+        if: runner.os == 'Linux'
+        run: shellcheck --shell=sh install.sh && dash -n install.sh
+      - name: Install from a local copy of the releases
+        run: python3 tests/install/install_sh.py
+
+  install-ps1:
+    name: windows-2022 · install.ps1 parses
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Host $_.ToString() }; exit 1 }
+      - name: Parse in PowerShell 7, and PSScriptAnalyzer errors
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Host $_.ToString() }; exit 1 }
+          if (Get-Module -ListAvailable PSScriptAnalyzer) {
+            $found = Invoke-ScriptAnalyzer -Path install.ps1 -Severity Error
+            if ($found) { $found | Format-Table -AutoSize | Out-String -Width 200 | Write-Host; exit 1 }
+          }

@@ -316,12 +316,34 @@ impl App {
             }
             return Err(busy(running));
         }
+        // A cancelled run may still be stopping its process inside the
+        // sandbox; that would start the sandbox again after we stop it.
+        // Wait until every run of this workspace has finished.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.runs_in_flight(ws_id) > 0 {
+            if std::time::Instant::now() > deadline {
+                if !was_held {
+                    self.record(None, "workspace.released", "crowmark", json!({"workspace": ws_id, "reason": "runs still stopping"})).map_err(ApiError::Internal)?;
+                }
+                return Err(conflict("a cancelled run is still stopping in the sandbox: try again in a minute"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         let names: Vec<String> = self.agents_of(&ws).into_iter().map(|a| a.sandbox).collect();
         let n2 = names.clone();
         blocking(move || { for n in &n2 { sbx::stop(n); } Ok(()) }).await?;
         self.refresh_agents(true).await;
         self.record(None, "sandbox.stopped", actor, json!({"workspace": ws_id, "sandboxes": names})).map_err(ApiError::Internal)?;
         Ok(json!({"stopped": names}))
+    }
+
+    /// Headless runs (plans, builds, reviews) of this workspace that haven't
+    /// returned yet, cancelled ones included: a run is registered until it
+    /// has finished, including stopping its process inside the sandbox.
+    fn runs_in_flight(&self, ws_id: &str) -> usize {
+        let runs: Vec<String> = self.cancels.lock().unwrap().keys().cloned().collect();
+        let st = self.state.lock().unwrap();
+        runs.iter().filter(|r| st.tasks.values().any(|t| t.workspace.as_deref() == Some(ws_id) && t.runs.iter().any(|x| x == *r))).count()
     }
 
     /// Lift the hold `stop_sandboxes` put on a workspace. The sandboxes start

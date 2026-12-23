@@ -444,8 +444,7 @@ def main():
         to_todo(tid)
         t = status_is(tid, "planning")
         run = wait_for(lambda: task(tid)["current_run"], "run id")
-        wait_for(lambda: (slot_root / "runs" / run / "transcript.jsonl").exists(), "run streaming")
-        time.sleep(0.3)
+        wait_for(lambda: (sbx_state / f"hanging-{run}").exists(), "run going in the sandbox", 60)
         P("PUT", f"/api/tasks/{tid}", {"column": "backlog"})
         t = status_is(tid, "cancelled")
         assert t["note"] == "card moved out of todo on the board"
@@ -545,9 +544,9 @@ def main():
         status_is(tid, "planning")
         first = wait_for(lambda: task(tid)["current_run"], "run id")
         wait_for(lambda: "run.started" in journal_kinds(tid), "run journaled")
-        # Wait until the run is really going (its SIGINT handling is set up).
-        wait_for(lambda: (slot_root / "runs" / first / "transcript.jsonl").exists(), "run streaming")
-        time.sleep(0.3)
+        # Wait until the run is really going inside the sandbox (its stop
+        # handling is set up), not just until Crowmark has made its log file.
+        wait_for(lambda: (sbx_state / f"hanging-{first}").exists(), "run going in the sandbox", 60)
         sy.kill()  # hard stop: no chance to clean up; the run is orphaned
         sy.wait()
         assert not (sbx_state / f"interrupted-{first}").exists()

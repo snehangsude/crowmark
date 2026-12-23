@@ -534,7 +534,7 @@ def main():
         tid = planned_and_approved("[m][slowreview] Reviewed twice", "auto")
         wait_for(lambda: task(tid)["phase"] == "review" and runs_log("Reviewed", "review"), "review running")
         rid = runs_log("Reviewed", "review")[-1]["rid"]
-        time.sleep(0.3)
+        wait_for(lambda: (sbx_state / f"hanging-{rid}").exists(), "review going in the sandbox", 60)
         sy.kill()
         sy.wait()
         sy = start()
@@ -896,7 +896,9 @@ def main():
             time.sleep(0.3)
             assert call("PUT", f"/api/tasks/{tid}", {"column": "todo"})[0] == 200
             time.sleep(0.3)
-        t = status_is(tid, "awaiting_approval", timeout=60)
+        # The server works through the moves in order; on a slow machine the
+        # card may still look cancelled for a moment before the last one.
+        t = wait_for(lambda: (x := task(tid))["status"] == "awaiting_approval" and x, "planned after the last move", 90)
         j = journal(tid)
         assert not [e for e in j if e["kind"] in ("task.blocked", "plan.failed")], [(e["kind"], e["data"]) for e in j]
         last = [e["data"]["run_id"] for e in j if e["kind"] == "plan.started"][-1]
@@ -1001,8 +1003,9 @@ def main():
         sy = start()
         tid = planned_and_approved("[m][hangbuild][stuck] Watched", "auto")
         t = status_is(tid, "cancelled", timeout=40)
-        said = [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
-        assert said and any(a["allowed"] and a["action"]["task"] == tid for a in said[-1]["data"]["actions"]), said[-1:]
+        # The master records its stop, then what it said: wait for the second.
+        watch_said = lambda: [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
+        said = wait_for(lambda: [h for h in watch_said() if any(a["allowed"] and a["action"].get("task") == tid for a in h["data"]["actions"])] and watch_said(), "master's report of the stop")
         before = len(said)
         time.sleep(4)
         said = [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
@@ -1111,8 +1114,7 @@ def main():
         p = card("[slow] Edit while planning")
         status_is(p, "planning")
         first = wait_for(lambda: task(p)["current_run"], "run id")
-        wait_for(lambda: (slot_root / "runs" / first / "transcript.jsonl").exists(), "run streaming")
-        time.sleep(0.3)
+        wait_for(lambda: (sbx_state / f"hanging-{first}").exists(), "run going in the sandbox", 60)
         assert edit(p, title="[m] Edited while planning")[0] == 200
         wait_for(lambda: (sbx_state / f"interrupted-{first}").exists(), "old planning run stopped")
         t = status_is(p, "awaiting_approval")
@@ -1136,14 +1138,20 @@ def main():
     def stop_sandboxes():
         tid = card("[slow] Keeps shop busy")
         status_is(tid, "planning")
+        wait_for(lambda: task(tid)["current_run"] and (sbx_state / f"hanging-{task(tid)['current_run']}").exists(), "run going in the sandbox", 60)
         code, body = call("POST", "/api/cm/workspaces/builds/stop")
         assert code == 409 and "planning or building" in body["detail"], body
+        # The cancelled run's cleanup inside the sandbox is slow (as on CI):
+        # Stop must wait for it, or that cleanup starts the sandbox again.
+        (sbx_state / "kill_delay").write_text("3")
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
         status_is(tid, "cancelled")
-        code, body = call("POST", "/api/cm/workspaces/builds/stop")
-        assert code == 200 and set(body["stopped"]) == {"e2e-1-1", "e2e-1-2"}, body
-        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        assert boxes["e2e-1-1"]["status"] == boxes["e2e-1-2"]["status"] == "stopped"
+        code, body = call("POST", "/api/cm/workspaces/builds/stop", timeout=90)
+        (sbx_state / "kill_delay").unlink()
+        mine = {n for n in json.loads((sbx_state / "sandboxes.json").read_text()) if n.startswith("e2e-1-")}
+        assert code == 200 and set(body["stopped"]) == mine and "e2e-1-1" in mine, body
+        all_stopped = lambda: all(json.loads((sbx_state / "sandboxes.json").read_text())[n]["status"] == "stopped" for n in mine)
+        assert all_stopped(), json.loads((sbx_state / "sandboxes.json").read_text())
         assert "sandbox.stopped" in [e["kind"] for e in call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]]
         # Held: cards wait and nothing wakes the sandboxes.
         ws = lambda: [w for w in call("GET", "/api/cm/state")[1]["workspaces"] if w["id"] == "builds"][0]
@@ -1153,8 +1161,8 @@ def main():
         _, st = call("GET", "/api/cm/state")
         t = [x for x in st["tasks"] if x["id"] == waiting][0]
         assert (t["status"], t["waiting"]) == ("queued", "sandbox stopped: start it to continue"), t
-        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        assert boxes["e2e-1-1"]["status"] == boxes["e2e-1-2"]["status"] == "stopped", boxes
+        time.sleep(3.5)   # past the slow kill: nothing may wake them later either
+        assert all_stopped(), json.loads((sbx_state / "sandboxes.json").read_text())
         cfg = ["--config", str(tmp / "crowmark.toml")]
         r = subprocess.run([str(BIN), "status", *cfg], env=env(), capture_output=True, text=True, timeout=60)
         assert "sandbox stopped" in r.stdout, r.stdout

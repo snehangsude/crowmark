@@ -38,14 +38,19 @@ def out(o):
 
 
 def run_id():
-    """The pidfile the inner command wrote holds our pid or our parent's (timeout)."""
+    """The pidfile the inner command wrote holds our pid or our parent's (timeout).
+    Old pidfiles stay in /tmp (it's shared by every test run here, unlike a real
+    sandbox's), and pids get reused: of the files that match, ours is the newest."""
+    best = None
     for f in glob.glob("/tmp/slot-run-*.pid"):
         try:
             if int(Path(f).read_text().strip()) in (os.getpid(), os.getppid()):
-                return Path(f).name[len("slot-run-"):-len(".pid")]
+                m = os.stat(f).st_mtime_ns
+                if best is None or m > best[0]:
+                    best = (m, Path(f).name[len("slot-run-"):-len(".pid")])
         except (OSError, ValueError):
             pass
-    return "unknown"
+    return best[1] if best else "unknown"
 
 
 if "-p" not in argv:
@@ -104,6 +109,8 @@ def hang(rid):
         sys.exit(143)
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
+    # Tells the tests it's really going: from here a stop is noticed.
+    (state / f"hanging-{rid}").write_text("yes")
     for _ in range(1200):
         time.sleep(0.1)
 
@@ -119,7 +126,8 @@ if "You are the master agent of Crowmark" in prompt:
         result(0, "I think things are fine overall.", sid, turns=1, cost=0.01)
     actions = []
     for t in snap["tasks"]:
-        if "[stuck]" in t["title"] or t.get("looks_stuck"):
+        # Only a build that's running can look stuck (a card still planning hasn't had the chance).
+        if ("[stuck]" in t["title"] and t["status"] == "building") or t.get("looks_stuck"):
             actions.append({"do": "stop", "task": t["id"], "why": "no output for too long"})
     if "pause" in asked:
         actions.append({"do": "pause", "why": "you asked"})

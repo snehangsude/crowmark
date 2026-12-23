@@ -23,6 +23,14 @@ def shell(name, cmd, stdin_ok, tty=False):
         f = state / f"claude_count-{name}"
         f = f if f.exists() else state / "claude_count"
         print(f.read_text().strip() if f.exists() else "0"); sys.exit(0)
+    # A slow in-sandbox kill (as on a loaded CI machine): the test turns it on
+    # to make a cancelled run's cleanup land after Stop sandbox.
+    delay = state / "kill_delay"
+    if "kill -TERM" in cmd and delay.exists():
+        import time
+        time.sleep(float(delay.read_text().strip() or "3"))
+        boxes.update(json.loads(db.read_text()) if db.exists() else {})
+        box = boxes[name]
     if box["status"] != "running":
         box["status"] = "running"; save()
     home = state / f"home-{name}"

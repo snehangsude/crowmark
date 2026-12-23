@@ -60,10 +60,13 @@ impl Journal {
                 }
             }
         }
-        let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if file.metadata().map(|m| m.len()).unwrap_or(0) > good_len {
-            file.set_len(good_len).map_err(|e| e.to_string())?;
+        // Cut a torn tail first, with a handle that may write anywhere: Windows
+        // refuses to truncate through an append-only handle.
+        if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > good_len {
+            let f = OpenOptions::new().write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            f.set_len(good_len).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Journal { path: path.to_path_buf(), inner: Mutex::new(Inner { file, entries }) })
     }
 

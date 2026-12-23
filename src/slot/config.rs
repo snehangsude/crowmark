@@ -92,8 +92,10 @@ impl ProjectSpec {
                 if host.is_empty() || slot.is_empty() {
                     return Err(format!("project[{idx}].secrets[{si}] has empty path(s)"));
                 }
+                // Relative to the clone on every OS: no root (`/x`, `\\x`), no drive (`C:x`).
+                let rooted = slot.starts_with('/') || slot.starts_with('\\') || slot.as_bytes().get(1) == Some(&b':');
                 let slot = PathBuf::from(slot);
-                if slot.is_absolute() {
+                if rooted || slot.is_absolute() {
                     return Err(format!("project[{idx}].secrets[{si}].slot must be relative (got {})", slot.display()));
                 }
                 secrets.push(Secret { host: expand_user(&host), slot });
@@ -251,6 +253,10 @@ env = ".env.agents"
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\nskills='all'").contains("skills"));
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nslot='/etc/x'").contains("relative"));
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nslot='x'").contains("'host'"));
+        for slot in ["/etc/x", "\\\\x", "C:/x", "C:x"] {
+            let t = format!("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nslot='{slot}'");
+            assert!(bad(&t).contains("relative"), "{slot}");
+        }
         assert!(bad("prefix = [").contains("Could not parse"));
     }
 

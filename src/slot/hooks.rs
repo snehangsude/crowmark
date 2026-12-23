@@ -114,9 +114,14 @@ pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String>
                 let _ = std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(mode | 0o111));
             }
         }
+        // Windows can't exec a script: hooks there run with bash (Git for
+        // Windows has it), so like Unix they need a shebang line.
+        if !cfg!(unix) && !shebang {
+            ui::warn(&format!("skipping {name} — no shebang"));
+            continue;
+        }
         ui::info(&format!("→ {name}"));
-        // Windows can't exec a script: hooks run with bash (Git for Windows has it).
-        let mut cmd = if cfg!(unix) || !shebang { Command::new(&hook) } else { let mut c = Command::new("bash"); c.arg(&hook); c };
+        let mut cmd = if cfg!(unix) { Command::new(&hook) } else { let mut c = Command::new("bash"); c.arg(&hook); c };
         let st = cmd.current_dir(root).env_clear().envs(&env).status().map_err(|e| format!("hook {phase}/{name}: {e}"))?;
         if !st.success() {
             return Err(format!("hook failed: {phase}/{name} (exit {})", st.code().unwrap_or(-1)));
@@ -162,8 +167,10 @@ mod tests {
         let ph = hooks_dir(root, Some("post-clone"));
         std::fs::create_dir_all(&ph).unwrap();
         let out = root.join("out.txt");
-        std::fs::write(ph.join("02-b.sh"), format!("#!/bin/sh\necho \"b $SLOT_NUM $SLOT_PHASE ${{AWS_X:-none}} $K\" >> {}\n", out.display())).unwrap();
-        std::fs::write(ph.join("01-a.sh"), format!("#!/bin/sh\necho a >> {}\n", out.display())).unwrap();
+        // Quoted, and with / so Git Bash on Windows reads it as a path too.
+        let o = format!("'{}'", out.display().to_string().replace('\\', "/"));
+        std::fs::write(ph.join("02-b.sh"), format!("#!/bin/sh\necho \"b $SLOT_NUM $SLOT_PHASE ${{AWS_X:-none}} $K\" >> {o}\n")).unwrap();
+        std::fs::write(ph.join("01-a.sh"), format!("#!/bin/sh\necho a >> {o}\n")).unwrap();
         std::fs::write(ph.join("_off.sh"), "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::write(ph.join("03-noshebang"), "exit 1\n").unwrap();
         std::fs::write(root.join(".env.agents"), "K=fromfile\n").unwrap();

@@ -1,0 +1,126 @@
+# Troubleshooting
+
+Start with `crowmark doctor` (in Docker: `docker compose exec crowmark
+crowmark doctor`). It checks sbx, virtualization, git, the data dir, and
+each project's `crow.toml`, sandbox and clones, and says what to do about
+anything marked ✗.
+
+## `crowmark doctor` fails
+
+| ✗ | What to do |
+|---|---|
+| `` `sbx` is not on PATH `` | [Install sbx](https://docs.docker.com/sandboxes-cli/install/), then `sbx login`. If it lives somewhere unusual, set `CROWMARK_SBX` to its path. |
+| `sbx` installed but didn't respond | `sbx login`, then `sbx daemon status`. |
+| KVM: no `/dev/kvm` (Linux) | Turn on virtualization in the firmware; inside a VM, turn on nested virtualization on its host. `lsmod \| grep kvm` should list it. |
+| KVM: no permission (Linux) | `sudo usermod -aG kvm $USER`, then log out and back in. |
+| Apple silicon (macOS) | sbx needs an M-series Mac on macOS 14+. |
+| data dir | Make it writable, or point `CROWMARK_DATA` (or `data_dir` in crowmark.toml) somewhere that is. |
+| `<workspace>: sandbox crow-…` | The crow's sandbox is gone: add the project again (or remove `crow-N/` and add the crow again). |
+| `<workspace>: your repo …` | The repo moved: fix its `path` in the project's `crow.toml`. |
+
+On Windows, doctor leaves the Windows Hypervisor Platform check to sbx: if
+sandboxes won't start, turn that Windows feature on.
+
+The service keeps the `PATH` it was installed with. If you install sbx (or
+move it) afterwards, run `crowmark service install` again.
+
+## A card stays in To do
+
+The reason is shown under the card on the board, and in the card's
+**Overview** ("Waiting to plan: …"). `crowmark status` prints it too.
+
+- **sandbox stopped**: someone pressed Stop sandbox. Press **Start
+  sandbox** in the top bar, or `crowmark start-sandbox <workspace>`.
+- **dispatch is paused**: press **Resume dispatch** in the top bar. The
+  master agent can pause it too; its tab says why.
+- **sessions already running** / **one more session would use about N GB**:
+  the crow's sandbox is full. Wait for a card to finish, close sessions you
+  opened by hand (they count too), or make room: another agent sandbox
+  (`sbx create` one named `crow-<prefix>-<N>-<n>`) or another crow
+  (`crowmark add --to <workspace> --new-crow`).
+
+A card shown as **Blocked** couldn't get a worktree (or its project has no
+workspace). The Overview says why; fix that and press **Retry**.
+
+## A plan fails
+
+The card turns **Failed** (or Blocked) with the reason in its Overview.
+Open the card's **Log** tab: every step is listed, with the error
+(`plan.failed`). **Transcript** shows what the planner did. Common causes:
+the planning run timed out or hit its cost cap (`plan_minutes`,
+`plan_dollars` in crowmark.toml), Claude Code in the sandbox couldn't run,
+or the reply had no plan in it. **Retry (plan again)** starts over. Full
+transcripts of every run are in the project folder's `runs/`.
+
+## Open in terminal doesn't open a window
+
+When Crowmark can't open a window it says why in the Session box and shows
+the command to run instead (**Copy**). Paste it into any terminal: it is
+the same `crowmark attach <card>`. In Docker, run it from the folder with
+`compose.yaml`.
+
+- **Linux** needs a desktop (`DISPLAY` or `WAYLAND_DISPLAY`) and a terminal
+  app: `$TERMINAL`, else the first of x-terminal-emulator, gnome-terminal,
+  konsole, kitty, alacritty, wezterm, xterm. Set `TERMINAL` before
+  `crowmark service install` and the service keeps it.
+- **Linux service**: a systemd user unit can start before your desktop.
+  Crowmark then reads the desktop variables from the user manager; if your
+  desktop doesn't put them there, `crowmark service install` prints a
+  `systemctl --user import-environment DISPLAY …` line. Run it (no restart
+  needed), or have your desktop run it at login. Check with
+  `systemctl --user show-environment`.
+- **macOS** uses Terminal, or the app named in `$TERMINAL` (e.g. iTerm).
+  **Windows** uses Windows Terminal, else a console window.
+
+These terminals and desktops haven't all been tried yet: if yours doesn't
+work, the pasted command does.
+
+## Push branch is refused
+
+The message says which:
+
+- **looks like it contains credentials**: the findings are listed. Remove
+  them (Reopen session or Take over, then commit), or, if they're not real,
+  push anyway: confirm in the UI, or `crowmark push <card> --allow-secrets`.
+  That is journaled (`secrets_overridden`).
+- **has commits the card's branch doesn't: not overwriting it**: the branch
+  in your repo moved on (not a fast-forward). Crowmark never rewrites a
+  branch: merge or rename it in your repo, then push again.
+- **the branch changes terraform files** / **the build changed terraform**:
+  terraform only goes out after a session you drove. Take over (manual),
+  check it there, then push.
+- **uncommitted file(s) in the worktree**: open a session and commit them.
+- **push once the build has stopped**: wait for Ready (or Needs you, or the
+  session to end).
+- **the push changed other refs in your repo**: something else wrote to
+  your repo meanwhile. Push again.
+
+## Where things live
+
+| | Data dir (board, journal, token) | Logs |
+|---|---|---|
+| Linux | `~/.local/share/crowmark` | service: `journalctl --user -u crowmark` |
+| macOS | `~/Library/Application Support/crowmark` | service: `crowmark.log` in the data dir |
+| Windows | `%APPDATA%\crowmark` | service: `crowmark.log` in the data dir |
+| Docker | the `crowmark-data` volume (`/data`) | `docker compose logs crowmark` |
+
+`crowmark serve` logs to its terminal. `crowmark service status` prints
+where the service logs. The data dir holds `board.db`, `journal.jsonl`
+(everything that happened, append-only), `admin.token` and
+`workspaces.json` (the projects you added). Project folders are in
+`~/crowmark/<name>/` (`CROWMARK_PROJECTS`): clones, worktrees, and
+transcripts in `runs/`.
+
+## Stop or uninstall
+
+1. Stop Crowmark: `crowmark service uninstall` (stops and removes the
+   service), or Ctrl+C on `crowmark serve`. Docker: `docker compose down`
+   (add `-v` to delete the data volume too).
+2. Stop the sandboxes: **Stop sandbox**, or `crowmark stop <workspace>`
+   (while Crowmark runs). They're named `crow-<prefix>-<N>-<n>`; remove
+   them with sbx if you don't want them.
+3. Delete the data dir (above) and, if you don't need them, the project
+   folders in `~/crowmark/`. Branches you pushed are already in your repos,
+   which Crowmark never changed otherwise.
+4. Delete the binary: `~/.local/bin/crowmark`, or on Windows
+   `%LOCALAPPDATA%\Programs\crowmark` (and remove it from your user PATH).

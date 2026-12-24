@@ -326,7 +326,7 @@
         out += `<div class="bub sys">■ ${E(l.subtype || 'done')}${l.num_turns != null ? ` · ${E(l.num_turns)} turns` : ''}${l.total_cost_usd != null ? ` · $${(+l.total_cost_usd).toFixed(2)}` : ''}</div>`;
         if (l.result && (S.full || !said)) out += `<div class="bub"><div class="md">${MD(l.result)}</div></div>`;
       } else if (S.full && l.type !== 'user') {
-        out += `<div class="pre">${E((l.type === 'slot.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div>`;
+        out += `<div class="pre">${E((l.type === 'crowmark.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div>`;
       }
     }
     return out;

@@ -420,7 +420,7 @@ def main():
         pid = int(pidfile.read_text())
         start = [e for e in journal(tid) if e["kind"] == "build.started"][-1]
         run = start["data"]["session_run"]
-        assert run.startswith("session-") and f"echo $$ > /tmp/slot-run-{run}.pid" in " ".join(json.loads(l)[-1] for l in (sbx_state / "calls.jsonl").read_text().splitlines() if json.loads(l)[:2] == ["exec", "-it"]), "the session records its pid"
+        assert run.startswith("session-") and f"echo $$ > /tmp/crowmark-run-{run}.pid" in " ".join(json.loads(l)[-1] for l in (sbx_state / "calls.jsonl").read_text().splitlines() if json.loads(l)[:2] == ["exec", "-it"]), "the session records its pid"
         assert S("POST", f"/api/cm/tasks/{tid}/cancel")[0] == 200
         wait_for(lambda: not session_procs(t["tree"]), "local sbx exec stopped")
         wait_for(lambda: not pid_alive(pid), "claude stopped inside the sandbox")

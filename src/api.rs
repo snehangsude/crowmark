@@ -268,7 +268,7 @@ fn read_transcript_page(mut r: impl BufRead, from: usize, limit: usize, line_max
             }
             bytes += n;
             let line = String::from_utf8_lossy(&buf);
-            lines.push(serde_json::from_str::<Value>(&line).unwrap_or_else(|_| json!({"type": "slot.raw", "text": line})));
+            lines.push(serde_json::from_str::<Value>(&line).unwrap_or_else(|_| json!({"type": "crowmark.raw", "text": line})));
         }
         next = from + lines.len();
     }
@@ -380,9 +380,9 @@ mod tests {
         let (l, next) = page(0, 10, 1000);
         assert_eq!(next, 5);
         assert_eq!(l[0], json!({"n": 0}));
-        assert_eq!(l[1], json!({"type": "slot.raw", "text": "not json"}));
+        assert_eq!(l[1], json!({"type": "crowmark.raw", "text": "not json"}));
         assert_eq!(l[2]["type"], "x");
-        assert_eq!(l[3]["type"], "slot.raw");
+        assert_eq!(l[3]["type"], "crowmark.raw");
         assert!(l[3]["text"].as_str().unwrap().contains("500-byte line was dropped"));
         assert_eq!(l[4], json!({"n": 4}));
         // Byte cap: stops before the line that would pass it, but always serves one.

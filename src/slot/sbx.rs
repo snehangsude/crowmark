@@ -374,6 +374,6 @@ mod tests {
         assert!(m.contains("docker network rm p-1-1-net") && m.contains("sbx rm p-1-1"));
         assert!(network_collision_message("p-1-1", None).contains("docker network ls | grep p-1-1"));
         assert_eq!(subdir_command("trees/feat x", &["--resume".into(), "it's".into()], None), "cd 'trees/feat x' && exec claude --resume 'it'\"'\"'s'");
-        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/slot-run-s 1.pid")), "cd trees/a && echo $$ > '/tmp/slot-run-s 1.pid' && exec claude");
+        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/crowmark-run-s 1.pid")), "cd trees/a && echo $$ > '/tmp/crowmark-run-s 1.pid' && exec claude");
     }
 }

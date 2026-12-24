@@ -75,9 +75,9 @@ def wait_for(pred, what, timeout=20.0):
 sy_port = free_port()
 SY_URL = f"http://127.0.0.1:{sy_port}"
 
-slot_root = tmp / "slot-root"
+proj_root = tmp / "proj-root"            # a Crowmark project folder
 host = tmp / "host" / "webapp"           # the real repo
-repo = slot_root / "workspace" / "slot-1" / "webapp"   # slot 1's clone of it
+repo = proj_root / "crow-1" / "webapp"   # crow 1's clone of it
 sbx_state = tmp / "sbx-state"
 host.mkdir(parents=True)
 git = lambda *a, cwd=repo: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
@@ -91,16 +91,16 @@ repo.parent.mkdir(parents=True)
 git("clone", "-q", str(host), str(repo), cwd=tmp)
 git("config", "user.email", "e2e@example.invalid")
 git("config", "user.name", "e2e")
-(slot_root / "sandbox.toml").write_text(f'prefix = "e2e"\nmemory = "4g"\n\n[[project]]\npath = "{host}"\n')
-# Slot 1's sandbox, as `crowmark create 1` would have left it.
+(proj_root / "crow.toml").write_text(f'prefix = "e2e"\nmemory = "4g"\n\n[[project]]\npath = "{host}"\n')
+# Crow 1's sandbox, as `crowmark add` would have left it.
 sbx_state.mkdir()
-(sbx_state / "sandboxes.json").write_text(json.dumps({"e2e-1-1": {"status": "running", "workspace": str(repo.parent)}}))
+(sbx_state / "sandboxes.json").write_text(json.dumps({"crow-e2e-1-1": {"status": "running", "workspace": str(repo.parent)}}))
 
 
-# A second slot folder whose clone was never made: planning there is blocked.
+# A second project folder whose clone was never made: planning there is blocked.
 broken_root = tmp / "broken-root"
-(broken_root / "workspace" / "slot-1").mkdir(parents=True)
-(broken_root / "sandbox.toml").write_text(f'prefix = "broken"\n\n[[project]]\npath = "{host}"\nname = "elsewhere"\n')
+(broken_root / "crow-1").mkdir(parents=True)
+(broken_root / "crow.toml").write_text(f'prefix = "broken"\n\n[[project]]\npath = "{host}"\nname = "elsewhere"\n')
 
 
 def write_config(max_sessions: int):
@@ -112,14 +112,13 @@ poll_ms = 200
 watch_minutes = 0
 [[workspace]]
 id = "personal-builds"
-slot_root = "{slot_root}"
-slot = 1
+root = "{proj_root}"
+crow = 1
 mode_cap = "assisted"
 memory = {{ max_sessions = {max_sessions} }}
 [[workspace]]
 id = "broken"
-slot_root = "{broken_root}"
-slot = 1
+root = "{broken_root}"
 """)
 
 
@@ -225,7 +224,7 @@ def main():
     SY_ADMIN = subprocess.run([str(BIN), "token", "show", *env_cfg], capture_output=True, text=True, check=True).stdout.strip()
     assert len(SY_ADMIN) == 64
     assert oct((tmp / "sy-data" / "admin.token").stat().st_mode & 0o777) == "0o600"
-    # Every sandbox.toml project gets a board project of the same name.
+    # Every crow.toml project gets a board project of the same name.
     sy = start_sy()
     _, projects = P("GET", "/api/projects")
     by_name = {p["name"]: p["id"] for p in projects}
@@ -257,13 +256,13 @@ def main():
         assert t["plan"]["checks"] == ["pytest -q"]
         assert t["tree"].startswith("cm-") and t["base_sha"] == git("rev-parse", "main")
         run = t["runs"][-1]
-        init = json.loads((slot_root / "runs" / run / "transcript.jsonl").read_text().splitlines()[0])
+        init = json.loads((proj_root / "runs" / run / "transcript.jsonl").read_text().splitlines()[0])
         args = init["args"]
-        assert init["cwd"] == str(slot_root / "workspace" / "slot-1" / "trees" / t["tree"]), "runs inside the task's worktree"
+        assert init["cwd"] == str(proj_root / "crow-1" / "trees" / t["tree"]), "runs inside the task's worktree"
         assert args[:4] == ["-p", "--output-format", "stream-json", "--verbose"], args
         assert args[args.index("--tools") + 1] == "Read,Grep,Glob", "planning is read-only"
         assert args[args.index("--model") + 1] == "claude-opus-5-5"
-        prompt = (slot_root / "runs" / run / "prompt.md").read_text()
+        prompt = (proj_root / "runs" / run / "prompt.md").read_text()
         assert "Fix login redirect" in prompt and "details for Fix login redirect" in prompt
         code, tr = S("GET", f"/api/cm/runs/{run}/transcript")
         assert code == 200 and [l["type"] for l in tr["lines"]] == ["system", "result"], tr
@@ -359,7 +358,7 @@ def main():
         assert wait_for(lambda: P("GET", f"/api/tasks/{tid}")[1]["column"] == "done", "card → done")
         wait_for(lambda: not session_procs(t["tree"]), "session process gone")
         # Done: the worktree goes, the branch stays.
-        assert not (slot_root / "workspace" / "slot-1" / "trees" / t["tree"]).exists()
+        assert not (proj_root / "crow-1" / "trees" / t["tree"]).exists()
         assert git("branch", "--list", t["tree"]) != ""
         assert "tree.removed" in journal_kinds(tid)
 
@@ -373,7 +372,7 @@ def main():
         assert S("POST", f"/api/cm/tasks/{tid}/reject", {"feedback": "only the settings page"})[0] == 200
         t = wait_for(lambda: (x := task(tid))["status"] == "awaiting_approval" and len(x["runs"]) == 2 and x, "replan")
         assert t["plan"]["hash"] != first_hash and t["tree"] == first_tree, "same worktree, new plan"
-        prompt = (slot_root / "runs" / t["runs"][-1] / "prompt.md").read_text()
+        prompt = (proj_root / "runs" / t["runs"][-1] / "prompt.md").read_text()
         assert "only the settings page" in prompt
         ids["rejected"] = tid
 
@@ -473,7 +472,7 @@ def main():
         tid = new_card("Drifting", PROJECT)
         to_todo(tid)
         t = status_is(tid, "awaiting_approval")
-        wt = slot_root / "workspace" / "slot-1" / "trees" / t["tree"]
+        wt = proj_root / "crow-1" / "trees" / t["tree"]
         (wt / "x.txt").write_text("x")
         git("add", "x.txt", cwd=wt)
         git("commit", "-qm", "drift", cwd=wt)
@@ -496,7 +495,7 @@ def main():
         assert tb["status"] == "queued" and "1 of 1 sessions" in tb["waiting"], tb
         _, st = S("GET", "/api/cm/state")
         ws = st["workspaces"][0]
-        assert ws["running"] == 1 and ws["max_sessions"] == 1 and ws["agents"][0]["sandbox"] == "e2e-1-1"
+        assert ws["running"] == 1 and ws["max_sessions"] == 1 and ws["agents"][0]["sandbox"] == "crow-e2e-1-1"
         S("POST", f"/api/cm/tasks/{a}/cancel")
         status_is(b, "awaiting_approval")
         ids["b"] = b
@@ -596,7 +595,7 @@ if __name__ == "__main__":
         for p in procs:
             if p.poll() is None:
                 p.kill()
-        # Orphaned fake slot runs ([slow]) from killed daemons.
+        # Orphaned fake runs ([slow]) from killed daemons.
         subprocess.run(["pkill", "-INT", "-f", "[f]ake_slot.py run 1"], capture_output=True)
     failed = [n for n, e in results if e]
     print(f"\n{len(results) - len(failed)}/{len(results)} scenarios passed")

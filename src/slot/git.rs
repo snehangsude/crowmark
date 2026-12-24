@@ -1,6 +1,6 @@
 //! Every git call Crowmark makes on your machine goes through here.
 //!
-//! The slot's clones live in the sandbox's mount, so an agent can write
+//! The crows' clones live in the sandbox's mount, so an agent can write
 //! their `.git/config`, hooks and attributes. Git reads those, and some
 //! settings run programs (hooks, fsmonitor, filters, diff drivers). So on the
 //! host Crowmark only reads commits and refs, never a worktree (no checkout,
@@ -187,7 +187,7 @@ pub fn clone_local(src: &Path, dest: &Path, branch: Option<&str>) -> Result<(), 
     run(&a, None).map(|_| ())
 }
 
-/// Bring `branch` from `source` (your repo) into the slot's clone `repo`, and
+/// Bring `branch` from `source` (your repo) into the crow's clone `repo`, and
 /// return the commit it's at in your repo. The clone's own branch of that
 /// name is moved too unless it's checked out there (then only the objects
 /// come over: moving a checkout is the sandbox's job). Never rewrites it.
@@ -202,7 +202,7 @@ pub fn fetch_branch(repo: &Path, source: &Path, branch: &str) -> Result<String, 
     Ok(sha)
 }
 
-/// Bring commit `sha` (and its history) from the slot's clone `src` into
+/// Bring commit `sha` (and its history) from the crow's clone `src` into
 /// `repo` (your repo) as `dest_ref`; any existing value is replaced.
 ///
 /// Your repo fetches; the clone doesn't push. A push runs in the clone and
@@ -294,7 +294,7 @@ pub fn delete_ref(repo: &Path, r: &str) {
     let _ = git_c(repo, &["update-ref", "-d", r]);
 }
 
-/// Fast-forward `repo`'s checkout (your own repo, never a slot's clone) to `sha`.
+/// Fast-forward `repo`'s checkout (your own repo, never a crow's clone) to `sha`.
 pub fn merge_ff(repo: &Path, sha: &str) -> Result<(), String> {
     git_c(repo, &["merge", "--ff-only", "--quiet", sha]).map(|_| ())
 }

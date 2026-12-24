@@ -1,6 +1,6 @@
 //! Memory-aware admission: may one more Claude session start in this workspace?
 //!
-//! A slot is one sbx microVM with a fixed memory size (4 GB by default). Every
+//! A crow's sandbox is one sbx microVM with a fixed memory size (4 GB by default). Every
 //! session in it (planner, builder, reviewer, or a session the user opened)
 //! shares that memory. We estimate rather than measure: a fixed base for the
 //! VM plus a per-session cost, with a limit under the total so a burst of

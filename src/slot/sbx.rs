@@ -1,4 +1,4 @@
-//! Docker Sandboxes (`sbx`) CLI wrapper (formerly slot's `sbx_ops.py`).
+//! Docker Sandboxes (`sbx`) CLI wrapper.
 //! `CROWMARK_SBX` overrides the binary (tests use a fake).
 
 use serde_json::Value;

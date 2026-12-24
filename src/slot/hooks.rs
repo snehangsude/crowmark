@@ -1,6 +1,8 @@
-//! Hooks (formerly slot's `hooks.py`): scripts in `hooks/<phase>/`, run in
-//! filename order. Safe mode strips the environment to an allowlist — no SSH
-//! agent, cloud credentials, git tokens or Docker access reach a hook.
+//! Hooks: scripts in the project folder's `hooks/<phase>/`, run in filename
+//! order with `CROW_*` variables set (and the same values as `SLOT_*`, so
+//! hooks imported from the slot tool keep working). Safe mode strips the
+//! environment to an allowlist — no SSH agent, cloud credentials, git tokens
+//! or Docker access reach a hook.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,7 +53,7 @@ pub fn parse_env_file(p: &Path) -> BTreeMap<String, String> {
 }
 
 /// The hook environment: safe mode = allowlist only; default = everything.
-/// `.env.agents` values layer on top; SLOT_* always win.
+/// `.env.agents` values layer on top; CROW_* (and SLOT_*) always win.
 pub fn build_env(safe: bool, extra: &BTreeMap<String, String>, file_values: &BTreeMap<String, String>, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if safe {
@@ -71,8 +73,8 @@ pub fn build_env(safe: bool, extra: &BTreeMap<String, String>, file_values: &BTr
 
 pub struct PhaseCtx<'a> {
     pub cfg: &'a SlotConfig,
-    pub slot: u32,
-    pub slot_dir: &'a Path,
+    pub crow: u32,
+    pub crow_dir: &'a Path,
     pub sandbox: Option<&'a str>,
     pub env_file: Option<&'a Path>,
     pub skills_allowlist: Option<String>,
@@ -85,16 +87,19 @@ pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String>
         return Ok(());
     }
     ui::step(&format!("Running {phase} hooks ({})", hooks.len()));
-    let mut extra = BTreeMap::new();
-    for (k, v) in [("SLOT_ROOT", root.display().to_string()), ("SLOT_NUM", ctx.slot.to_string()), ("SLOT_DIR", ctx.slot_dir.display().to_string()),
-                   ("SLOT_PREFIX", ctx.cfg.prefix.clone()), ("SLOT_MODE", ctx.cfg.mode.clone()), ("SLOT_PHASE", phase.to_string())] {
-        extra.insert(k.to_string(), v);
-    }
+    let mut vars = vec![("ROOT", root.display().to_string()), ("NUM", ctx.crow.to_string()), ("DIR", ctx.crow_dir.display().to_string()),
+                        ("PREFIX", ctx.cfg.prefix.clone()), ("MODE", ctx.cfg.mode.clone()), ("PHASE", phase.to_string())];
     if let Some(s) = ctx.sandbox {
-        extra.insert("SLOT_SANDBOX".into(), s.into());
+        vars.push(("SANDBOX", s.into()));
     }
     if let Some(a) = &ctx.skills_allowlist {
-        extra.insert("SLOT_SKILLS_ALLOWLIST".into(), a.clone());
+        vars.push(("SKILLS_ALLOWLIST", a.clone()));
+    }
+    let mut extra = BTreeMap::new();
+    for (k, v) in vars {
+        // SLOT_*: what hooks written for the slot tool read.
+        extra.insert(format!("SLOT_{k}"), v.clone());
+        extra.insert(format!("CROW_{k}"), v);
     }
     let file_values = ctx.env_file.filter(|p| p.is_file()).map(parse_env_file).unwrap_or_default();
     let base: BTreeMap<String, String> = std::env::vars().collect();
@@ -142,13 +147,13 @@ mod tests {
     #[test]
     fn env_rules() {
         let base = m(&[("PATH", "/home/me/bin"), ("HOME", "/h"), ("AWS_SECRET_ACCESS_KEY", "s"), ("SSH_AUTH_SOCK", "/s"), ("GITHUB_TOKEN", "g")]);
-        let extra = m(&[("SLOT_NUM", "1")]);
-        let file = m(&[("API_KEY", "redacted"), ("SLOT_NUM", "99")]);
+        let extra = m(&[("CROW_NUM", "1")]);
+        let file = m(&[("API_KEY", "redacted"), ("CROW_NUM", "99")]);
         let safe = build_env(true, &extra, &file, &base);
-        assert_eq!(safe, m(&[("PATH", SAFE_PATH), ("HOME", "/h"), ("API_KEY", "redacted"), ("SLOT_NUM", "1")]));
+        assert_eq!(safe, m(&[("PATH", SAFE_PATH), ("HOME", "/h"), ("API_KEY", "redacted"), ("CROW_NUM", "1")]));
         let open = build_env(false, &extra, &file, &base);
         assert_eq!(open["GITHUB_TOKEN"], "g");
-        assert_eq!(open["SLOT_NUM"], "1");
+        assert_eq!(open["CROW_NUM"], "1");
     }
 
     #[test]
@@ -169,16 +174,16 @@ mod tests {
         let out = root.join("out.txt");
         // Quoted, and with / so Git Bash on Windows reads it as a path too.
         let o = format!("'{}'", out.display().to_string().replace('\\', "/"));
-        std::fs::write(ph.join("02-b.sh"), format!("#!/bin/sh\necho \"b $SLOT_NUM $SLOT_PHASE ${{AWS_X:-none}} $K\" >> {o}\n")).unwrap();
+        std::fs::write(ph.join("02-b.sh"), format!("#!/bin/sh\necho \"b $CROW_NUM $CROW_PHASE $SLOT_NUM ${{AWS_X:-none}} $K\" >> {o}\n")).unwrap();
         std::fs::write(ph.join("01-a.sh"), format!("#!/bin/sh\necho a >> {o}\n")).unwrap();
         std::fs::write(ph.join("_off.sh"), "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::write(ph.join("03-noshebang"), "exit 1\n").unwrap();
         std::fs::write(root.join(".env.agents"), "K=fromfile\n").unwrap();
         let cfg = SlotConfig::parse("prefix='x'\n[[project]]\npath='/a'").unwrap();
-        let ctx = PhaseCtx { cfg: &cfg, slot: 3, slot_dir: root, sandbox: None, env_file: Some(&root.join(".env.agents")), skills_allowlist: None };
+        let ctx = PhaseCtx { cfg: &cfg, crow: 3, crow_dir: root, sandbox: None, env_file: Some(&root.join(".env.agents")), skills_allowlist: None };
         std::env::set_var("AWS_X", "leak");
         run_phase(root, "post-clone", &ctx).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nb 3 post-clone leak fromfile\n");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nb 3 post-clone 3 leak fromfile\n");
         std::fs::write(ph.join("04-fail.sh"), "#!/bin/sh\nexit 7\n").unwrap();
         assert!(run_phase(root, "post-clone", &ctx).unwrap_err().contains("04-fail.sh (exit 7)"));
         assert!(discover(root, "nope").is_err());

@@ -1,6 +1,7 @@
 //! Projects and their sandboxes: add a project (a new repo, a repo into an
-//! existing workspace, or an existing slot folder), update it from your repo,
-//! push a card's branch, show a card's changes, stop a slot's sandboxes.
+//! existing workspace, another crow of a project, or an import from the
+//! slot tool), update it from your repo, push a card's branch, show a card's
+//! changes, stop a crow's sandboxes.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,26 +14,26 @@ use crate::runner;
 use crate::slot::config::{ProjectSpec, SlotConfig};
 use crate::slot::{git, ops, paths, sbx};
 use crate::state::Status;
-use crate::workspaces;
+use crate::{import, workspaces};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct AddProject {
-    /// A git repo on this machine: a new project (its own sandbox), or one more
-    /// repo in `workspace`.
+    /// A git repo on this machine: a new project (its own folder and
+    /// sandbox), or one more repo in `workspace`.
     #[serde(default)]
     pub repo: Option<PathBuf>,
     /// Name (default: the repo folder's name).
     #[serde(default)]
     pub name: Option<String>,
-    /// Add `repo` to this existing workspace instead (same sandbox).
+    /// Add `repo` to this existing workspace instead (every crow of its project).
     #[serde(default)]
     pub workspace: Option<String>,
-    /// Or: an existing slot folder / sandbox.toml, used as it is.
+    /// With `workspace` (and no repo): add another crow to its project.
     #[serde(default)]
-    pub sandbox: Option<PathBuf>,
-    /// Which slot of an existing slot folder (default: its lowest).
+    pub new_crow: bool,
+    /// Or: a folder of the slot tool (or its sandbox.toml) to import. Only read.
     #[serde(default)]
-    pub slot: Option<u32>,
+    pub import: Option<PathBuf>,
     /// Sandbox memory for a new project, e.g. "4g".
     #[serde(default)]
     pub memory: Option<String>,
@@ -65,6 +66,34 @@ fn repo_path(p: &Path) -> Result<PathBuf, ApiError> {
     Ok(p)
 }
 
+/// A new project folder at `root` with crow 1 (clones, secrets, hooks,
+/// sandbox). `write` makes crow.toml (and anything else) first. On failure
+/// nothing is left that would block a retry: the folder goes if this made it,
+/// else crow 1 (and crow.toml, if this wrote it).
+async fn make_project(root: PathBuf, write: impl FnOnce(&mut dyn FnMut(String)) -> Result<(), String> + Send + 'static) -> Result<Vec<String>, ApiError> {
+    let existed = root.exists();
+    let had_config = root.join(paths::CONFIG_FILENAME).exists();
+    let root2 = root.clone();
+    let made = blocking(move || {
+        let mut lines = Vec::new();
+        write(&mut |l| lines.push(l))?;
+        let cfg = SlotConfig::load(&root2)?;
+        ops::create_crow(&root2, &cfg, 1, &mut |l| lines.push(l))?;
+        Ok(lines)
+    }).await;
+    if made.is_err() {
+        if existed {
+            if !had_config {
+                let _ = std::fs::remove_file(root.join(paths::CONFIG_FILENAME));
+            }
+            let _ = std::fs::remove_dir_all(paths::crow_dir(&root, 1));
+        } else {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+    made
+}
+
 impl App {
     /// Save the list (registry = everything not from crowmark.toml) and use it.
     fn commit_workspaces(&self, mut list: Vec<Workspace>) -> Result<Vec<String>, ApiError> {
@@ -77,26 +106,77 @@ impl App {
         Ok(log)
     }
 
+    /// The workspace an import of this slot folder made, if any.
+    pub fn imported_as(&self, src: &Path) -> Option<String> {
+        let src = import::read_source(src).ok()?.0;
+        self.workspaces().into_iter().find(|w| w.imported_from.as_deref() == Some(src.as_path())).map(|w| w.id)
+    }
+
     pub async fn add_project(self: &Arc<Self>, req: AddProject, actor: &str) -> Result<Value, ApiError> {
         let _guard = self.ws_edit.lock().await;
         let mut list = self.workspaces();
         let mut log: Vec<String> = Vec::new();
         let ws_id;
-        if let Some(sb) = &req.sandbox {
-            // An existing slot folder: use it as it is.
-            if req.repo.is_some() {
-                return Err(bad("give a repo or a sandbox.toml, not both"));
+        if let Some(from) = &req.import {
+            // The slot tool's folder: read it, make a project of our own.
+            if req.repo.is_some() || req.workspace.is_some() || req.new_crow {
+                return Err(bad("import: give only the slot folder"));
             }
-            let ws = workspaces::from_sandbox(sb, req.slot).map_err(ApiError::Bad)?;
-            if let Some(w) = list.iter().find(|w| workspaces::slot_root_of(&w.slot_root).canonicalize().ok().as_deref() == Some(ws.slot_root.as_path()) && w.slot == ws.slot) {
-                return Err(conflict(format!("that slot is already workspace {:?}", w.id)));
+            if !from.is_absolute() {
+                return Err(bad("import: give the full path (it's read on the machine Crowmark runs on)"));
             }
-            if list.iter().any(|w| w.id == ws.id) {
-                return Err(conflict(format!("a workspace named {:?} already exists", ws.id)));
+            let (src, cfg) = import::read_source(from).map_err(ApiError::Bad)?;
+            if let Some(w) = list.iter().find(|w| w.imported_from.as_deref() == Some(src.as_path())) {
+                return Err(conflict(format!("{} is already imported, as workspace {:?}", src.display(), w.id)));
             }
-            log.push(format!("using {} (slot {})", ws.slot_root.display(), ws.slot));
+            let id = workspaces::workspace_id(&cfg.prefix, 1);
+            if list.iter().any(|w| w.id == id) {
+                return Err(conflict(format!("a workspace named {id:?} already exists")));
+            }
+            let root = self.cfg.defaults.projects_dir.join(&id);
+            if root.exists() && !import::is_same_import(&root, &src) {
+                return Err(conflict(format!("{} already exists", root.display())));
+            }
+            if import::inside(&root, &src) {
+                return Err(bad(format!("{} is inside the slot folder {}: set another projects folder (CROWMARK_PROJECTS)", root.display(), src.display())));
+            }
+            let gb = workspaces::parse_memory_gb(&cfg.memory).unwrap_or(4.0);
+            let (root2, src2) = (root.clone(), src.clone());
+            log.extend(make_project(root.clone(), move |l| import::write_project(&root2, &src2, &cfg, l)).await?);
+            let mut ws = workspaces::from_project(&root, 1).map_err(ApiError::Internal)?;
+            ws.memory = workspaces::memory_for(gb);
+            ws.imported_from = Some(src);
             ws_id = ws.id.clone();
             list.push(ws);
+        } else if req.new_crow {
+            // Another crow of a project: its own clones and sandbox.
+            if req.repo.is_some() {
+                return Err(bad("new_crow: give the workspace only, not a repo"));
+            }
+            let wid = req.workspace.clone().ok_or_else(|| bad("new_crow: which workspace?"))?;
+            let ws = list.iter().find(|w| w.id == wid).cloned().ok_or_else(|| ApiError::NotFound(format!("no workspace {wid}")))?;
+            let n = workspaces::next_crow(&ws.root, &list);
+            let cfg = SlotConfig::load(&ws.root).map_err(ApiError::Internal)?;
+            let id = workspaces::workspace_id(&cfg.prefix, n);
+            if list.iter().any(|w| w.id == id) {
+                return Err(conflict(format!("a workspace named {id:?} already exists")));
+            }
+            let root = ws.root.clone();
+            let lines = blocking(move || {
+                let mut lines = Vec::new();
+                ops::create_crow(&root, &cfg, n, &mut |l| lines.push(l)).inspect_err(|_| {
+                    let _ = std::fs::remove_dir_all(paths::crow_dir(&root, n));
+                })?;
+                Ok(lines)
+            }).await?;
+            log.extend(lines);
+            let mut nw = workspaces::from_project(&ws.root, n).map_err(ApiError::Internal)?;
+            nw.memory = ws.memory.clone();
+            nw.mode_cap = ws.mode_cap.clone();
+            nw.base_ref = ws.base_ref.clone();
+            nw.count_external_sessions = ws.count_external_sessions;
+            ws_id = nw.id.clone();
+            list.push(nw);
         } else if let Some(repo) = &req.repo {
             let repo = repo_path(repo)?;
             let name = req.name.clone().filter(|n| !n.trim().is_empty())
@@ -105,21 +185,36 @@ impl App {
                 return Err(bad("name: letters, digits, - _ . (up to 60)"));
             }
             if let Some(wid) = &req.workspace {
-                // One more repo in an existing workspace (its sandbox sees it at once).
+                // One more repo in an existing project: cloned into each of its
+                // crows (their sandboxes see it at once).
                 let ws = list.iter().find(|w| &w.id == wid).cloned().ok_or_else(|| ApiError::NotFound(format!("no workspace {wid}")))?;
-                let existing = SlotConfig::load(&ws.slot_root).map_err(ApiError::Internal)?;
+                let existing = SlotConfig::load(&ws.root).map_err(ApiError::Internal)?;
                 if existing.project(&name).is_some() || existing.projects.iter().any(|p| p.path == repo) {
                     return Err(conflict(format!("{name:?} is already in workspace {wid}")));
                 }
-                let (root, slot, repo2, name2) = (ws.slot_root.clone(), ws.slot, repo.clone(), name.clone());
+                let mut crows = paths::crows(&ws.root);
+                crows.extend(list.iter().filter(|w| workspaces::same_root(&w.root, &ws.root)).map(|w| w.crow));
+                crows.sort();
+                crows.dedup();
+                let (root, repo2, name2) = (ws.root.clone(), repo.clone(), name.clone());
                 let lines = blocking(move || {
                     let mut cfg = SlotConfig::load(&root)?;
                     if cfg.project(&name2).is_some() {
-                        return Err(format!("{name2:?} is already in {}", root.join("sandbox.toml").display()));
+                        return Err(format!("{name2:?} is already in {}", root.join(paths::CONFIG_FILENAME).display()));
                     }
                     let spec = ProjectSpec { path: repo2, name: name2, branch: None, skills: None, secrets: vec![] };
                     let mut lines = Vec::new();
-                    ops::clone_project(&root, slot, &spec, &mut |l| lines.push(l))?;
+                    let mut made = Vec::new();
+                    for n in &crows {
+                        if let Err(e) = ops::clone_project(&root, *n, &spec, &mut |l| lines.push(l)) {
+                            // Don't leave clones behind that would block a retry.
+                            for d in made {
+                                let _ = std::fs::remove_dir_all(d);
+                            }
+                            return Err(e);
+                        }
+                        made.push(ops::repo(&root, *n, &spec.name));
+                    }
                     cfg.projects.push(spec);
                     cfg.save(&root)?;
                     Ok(lines)
@@ -127,7 +222,7 @@ impl App {
                 log.extend(lines);
                 ws_id = ws.id;
             } else {
-                // A new project: its own slot folder and sandbox.
+                // A new project: its own folder, crow 1 and sandbox.
                 let memory = req.memory.clone().unwrap_or_else(|| "4g".into());
                 let gb = workspaces::parse_memory_gb(&memory).filter(|g| (1.0..=64.0).contains(g)).ok_or_else(|| bad("memory: e.g. 4g (1–64 GB)"))?;
                 let id = paths::sanitize_prefix(&name);
@@ -136,36 +231,28 @@ impl App {
                 }
                 let root = self.cfg.defaults.projects_dir.join(&id);
                 if root.join(paths::CONFIG_FILENAME).exists() {
-                    return Err(conflict(format!("{} already exists: add it as an existing slot folder", root.join(paths::CONFIG_FILENAME).display())));
+                    return Err(conflict(format!("{} already exists: pick another name", root.join(paths::CONFIG_FILENAME).display())));
                 }
-                let (root2, repo2, name2, memory2) = (root.clone(), repo.clone(), name.clone(), memory.clone());
-                let lines = blocking(move || {
+                if root.join(paths::SLOT_CONFIG_FILENAME).exists() {
+                    return Err(conflict(format!("{} is a folder of the slot tool: import it (Import from slot), or pick another name", root.display())));
+                }
+                let (root2, repo2, name2) = (root.clone(), repo.clone(), name.clone());
+                log.extend(make_project(root.clone(), move |l| {
                     std::fs::create_dir_all(&root2).map_err(|e| format!("{}: {e}", root2.display()))?;
                     let q = |v: &str| toml::Value::String(v.to_string()).to_string();
                     let cfg = SlotConfig::parse(&format!("prefix = {}\nmemory = {}\n\n[[project]]\npath = {}\nname = {}\n",
-                        q(&id_of(&name2)), q(&memory2), q(&repo2.display().to_string()), q(&name2)))?;
+                        q(&paths::sanitize_prefix(&name2)), q(&memory), q(&repo2.display().to_string()), q(&name2)))?;
                     cfg.save(&root2)?;
-                    let mut lines = vec![format!("wrote {}", root2.join(paths::CONFIG_FILENAME).display())];
-                    ops::create_slot(&root2, &cfg, 1, &mut |l| lines.push(l))?;
-                    Ok(lines)
-                }).await;
-                let lines = match lines {
-                    Ok(l) => l,
-                    Err(e) => {
-                        // Leave nothing half-made behind that would block a retry.
-                        let _ = std::fs::remove_file(root.join(paths::CONFIG_FILENAME));
-                        let _ = std::fs::remove_dir_all(paths::workspace_dir(&root));
-                        return Err(e);
-                    }
-                };
-                log.extend(lines);
-                let mut ws = workspaces::from_sandbox(&root, Some(1)).map_err(ApiError::Internal)?;
+                    l(format!("wrote {}", root2.join(paths::CONFIG_FILENAME).display()));
+                    Ok(())
+                }).await?);
+                let mut ws = workspaces::from_project(&root, 1).map_err(ApiError::Internal)?;
                 ws.memory = workspaces::memory_for(gb);
                 ws_id = ws.id.clone();
                 list.push(ws);
             }
         } else {
-            return Err(bad("give repo (a git repository path) or sandbox (an existing sandbox.toml)"));
+            return Err(bad("give repo (a git repository path), workspace with new_crow, or import (a slot folder)"));
         }
         log.extend(self.commit_workspaces(list)?);
         self.refresh_agents(true).await;
@@ -189,15 +276,15 @@ impl App {
         Ok(())
     }
 
-    /// Update the slot's clones from your repos (fast-forward only).
+    /// Update the crow's clones from your repos (fast-forward only).
     pub async fn pull(&self, ws_id: &str, actor: &str) -> Result<Value, ApiError> {
         let ws = self.workspace(ws_id).ok_or_else(|| ApiError::NotFound(format!("no workspace {ws_id}")))?;
-        let (root, slot) = (ws.slot_root.clone(), ws.slot);
+        let (root, crow) = (ws.root.clone(), ws.crow);
         let sandbox = runner::agent1(&ws).map_err(ApiError::Internal)?;
         let results = blocking(move || {
             let cfg = SlotConfig::load(&root)?;
             let sh = ops::sandbox_shell(sandbox);
-            Ok(cfg.projects.iter().map(|p| match ops::pull(&root, &cfg, slot, &p.name, &sh) {
+            Ok(cfg.projects.iter().map(|p| match ops::pull(&root, &cfg, crow, &p.name, &sh) {
                 Ok(m) => json!({"project": p.name, "ok": true, "message": m}),
                 Err(e) => json!({"project": p.name, "ok": false, "message": e}),
             }).collect::<Vec<_>>())
@@ -248,10 +335,10 @@ impl App {
         }
         // Copy the branch into your repo under a holding ref, check every
         // commit of it there (not the sandbox's word), then land it.
-        let (root, slot, project2, branch2) = (ws.slot_root.clone(), ws.slot, project.clone(), branch.clone());
+        let (root, crow, project2, branch2) = (ws.root.clone(), ws.crow, project.clone(), branch.clone());
         let ops::Staged { sha, host, known } = blocking(move || {
             let cfg = SlotConfig::load(&root)?;
-            ops::stage_branch(&root, &cfg, slot, &project2, &branch2)
+            ops::stage_branch(&root, &cfg, crow, &project2, &branch2)
         }).await.map_err(|e| match e { ApiError::Internal(m) => conflict(format!("push failed: {m}")), e => e })?;
         // Everything the push brings that your repo didn't have before it,
         // not just base..head: commits planted on the branch before the card
@@ -294,7 +381,7 @@ impl App {
         Ok(data)
     }
 
-    /// Stop every agent sandbox of the workspace's slot. Refused while Crowmark runs something in it.
+    /// Stop every agent sandbox of the workspace's crow. Refused while Crowmark runs something in it.
     /// The workspace is held: nothing new starts in it (which would wake the
     /// sandbox) until you start it again (`start_sandboxes`).
     pub async fn stop_sandboxes(&self, ws_id: &str, actor: &str) -> Result<Value, ApiError> {
@@ -370,9 +457,9 @@ impl App {
             };
             let ws2 = ws.clone();
             let repos = tokio::task::spawn_blocking(move || {
-                let Ok(cfg) = SlotConfig::load(&ws2.slot_root) else { return vec![] };
+                let Ok(cfg) = SlotConfig::load(&ws2.root) else { return vec![] };
                 cfg.projects.iter().map(|p| {
-                    let clone = ops::repo(&ws2.slot_root, ws2.slot, &p.name);
+                    let clone = ops::repo(&ws2.root, ws2.crow, &p.name);
                     let board = ws2.projects.iter().find(|(_, n)| *n == &p.name).map(|(id, _)| id.clone());
                     json!({"name": p.name, "repo": p.path, "board_project": board, "cloned": git::is_git_repo(&clone),
                            "branch": git::current_branch(&clone).ok(), "base": runner::base_ref(&ws2, &cfg, &p.name)})
@@ -383,7 +470,7 @@ impl App {
                 (st.running_in(&ws.id), st.is_held(Some(&ws.id)))
             };
             out.push(json!({
-                "id": ws.id, "slot_root": ws.slot_root, "slot": ws.slot, "mode_cap": ws.mode_cap,
+                "id": ws.id, "root": ws.root, "crow": ws.crow, "mode_cap": ws.mode_cap, "imported_from": ws.imported_from,
                 "from_config": self.cfg.workspaces.iter().any(|w| w.id == ws.id),
                 "memory": ws.memory, "agents": agents, "projects": repos,
                 "running": running, "held": held,
@@ -391,8 +478,4 @@ impl App {
         }
         json!({"workspaces": out, "projects_dir": self.cfg.defaults.projects_dir})
     }
-}
-
-fn id_of(name: &str) -> String {
-    paths::sanitize_prefix(name)
 }

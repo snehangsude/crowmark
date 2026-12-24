@@ -80,16 +80,16 @@ impl App {
         if start == Start::New {
             claude.push(build_prompt(t, &binding, t.plan_session.is_some()));
         }
-        // Claude in the card's worktree, inside its sandbox (cwd: the slot folder the sandbox mounts).
+        // Claude in the card's worktree, inside its sandbox (cwd: the crow folder the sandbox mounts).
         // It records its pid inside the sandbox: stopping the local `sbx exec`
         // doesn't stop Claude there, so stopping the session kills that pid too.
         let session_run = crate::slot::headless::new_run_id("session");
         let pidfile = crate::slot::headless::pidfile_path(&session_run);
         let argv = crate::slot::sbx::subdir_argv(&sandbox, &format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)), &claude, Some(&pidfile));
-        let slot_dir = crate::slot::paths::slot_dir(&ws.slot_root, ws.slot);
+        let crow_dir = crate::slot::paths::crow_dir(&ws.root, ws.crow);
         let (sb, run) = (sandbox.clone(), session_run.clone());
         let cleanup: crate::term::Cleanup = Box::new(move || { crate::slot::headless::kill_in_sandbox(&sb, &run); });
-        let pane = self.term.open_with_cleanup(&slot_dir, &argv, Some(cleanup)).await?;
+        let pane = self.term.open_with_cleanup(&crow_dir, &argv, Some(cleanup)).await?;
         self.record(Some(&t.id), "build.started", "crowmark", json!({
             "mode": binding.mode, "pane": pane, "window": tree, "session_run": session_run, "reopen": reopen, "take_over": start == Start::TakeOver,
             "resumed_plan_session": !reopen && t.plan_session.is_some(), "model": binding.models.build, "sandbox": sandbox,

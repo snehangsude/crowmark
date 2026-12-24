@@ -89,7 +89,7 @@ async fn state(State(ctx): State<Ctx>) -> Json<Value> {
                 json!({"sandbox": a.sandbox, "status": a.status, "running": running, "external": app.external_cached(&a.sandbox),
                        "est_gb": w.memory.base_gb + w.memory.per_session_gb * (running + app.external_cached(&a.sandbox)) as f64})
             }).collect();
-            json!({"id": w.id, "slot": w.slot, "mode_cap": w.mode_cap, "running": st.running_in(&w.id), "max_sessions": w.memory.max_sessions, "held": st.is_held(Some(&w.id)),
+            json!({"id": w.id, "crow": w.crow, "mode_cap": w.mode_cap, "running": st.running_in(&w.id), "max_sessions": w.memory.max_sessions, "held": st.is_held(Some(&w.id)),
                    "limit_gb": w.memory.limit_gb, "agents": agents, "projects": w.projects})
         }).collect()
     };

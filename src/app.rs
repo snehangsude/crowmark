@@ -53,7 +53,7 @@ pub struct App {
     pub cfg: Config,
     /// Workspaces, including ones added while running.
     workspaces: RwLock<Vec<Workspace>>,
-    /// workspace → (when listed, its slot's agent sandboxes).
+    /// workspace → (when listed, its crow's agent sandboxes).
     agents: Mutex<HashMap<String, (Instant, Vec<Agent>)>>,
     /// Journal entries as they're written, for the UI's live stream.
     pub live: broadcast::Sender<Value>,
@@ -82,6 +82,15 @@ pub enum ApiError {
     Conflict(String, Value),
     Bad(String),
     Internal(String),
+}
+
+impl ApiError {
+    /// What went wrong, in words.
+    pub fn message(&self) -> &str {
+        match self {
+            ApiError::NotFound(m) | ApiError::Conflict(m, _) | ApiError::Bad(m) | ApiError::Internal(m) => m,
+        }
+    }
 }
 
 impl App {
@@ -123,7 +132,7 @@ impl App {
         self.workspaces.read().unwrap().iter().find(|w| w.id == id).cloned()
     }
 
-    /// board project id → (workspace, slot project name)
+    /// board project id → (workspace, project name in crow.toml)
     pub fn route(&self, project: &str) -> Option<(Workspace, String)> {
         self.workspaces.read().unwrap().iter().find_map(|w| w.projects.get(project).map(|p| (w.clone(), p.clone())))
     }
@@ -133,7 +142,7 @@ impl App {
         let _ = self.live.send(json!({"kind": "workspaces"}));
     }
 
-    /// The slot's agent sandboxes, as last listed (refreshed every 15 s). If
+    /// The crow's agent sandboxes, as last listed (refreshed every 15 s). If
     /// none were found, agent 1 (so runs fail with a clear sbx error).
     pub fn agents_of(&self, ws: &Workspace) -> Vec<Agent> {
         let cached = self.agents.lock().unwrap().get(&ws.id).map(|(_, a)| a.clone()).unwrap_or_default();
@@ -165,7 +174,7 @@ impl App {
     pub fn pick_sandbox(&self, ws: &Workspace) -> Result<String, String> {
         let mut agents = self.agents_of(ws);
         if agents.is_empty() {
-            return Err(format!("{}: no sandbox.toml", ws.slot_root.display()));
+            return Err(format!("{}: no crow.toml, or no sandbox for crow {}", ws.root.display(), ws.crow));
         }
         let st = self.state.lock().unwrap();
         agents.sort_by_key(|a| (!crate::slot::sbx::status_running(&a.status), st.running_on(&a.sandbox) + self.external_cached(&a.sandbox), a.n));

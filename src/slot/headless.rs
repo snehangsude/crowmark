@@ -1,4 +1,4 @@
-//! Headless Claude Code runs in a sandbox (formerly `slot run`).
+//! Headless Claude Code runs in a sandbox.
 //!
 //! - The prompt goes in on stdin, never argv.
 //! - The transcript is written on the host under `<root>/runs/<run_id>/`,

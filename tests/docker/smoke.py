@@ -13,6 +13,7 @@ Behind a proxy, http(s)_proxy from the environment are passed to the build.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -108,6 +109,24 @@ def main():
     t = M.status_is(man, "building", timeout=30)
     screen = M.wait_for(lambda: (s := M.call("GET", f"/api/cm/tasks/{man}/screen")[1]).get("text", "").find("FAKE CLAUDE") >= 0 and s, "session screen", 20)
     check("manual session runs in Crowmark's terminal inside the container", bool(screen))
+    code, r = M.call("POST", f"/api/cm/tasks/{man}/terminal")
+    cmd = r.get("command", "") if code == 200 else ""
+    check("Open in terminal in the container: the command to paste, through docker compose exec",
+          r.get("opened") is False and cmd.startswith(f"docker compose exec crowmark crowmark attach {man} ") and M.TOKEN not in cmd, r)
+    # That command, run in the container from a terminal here (docker exec -it, as compose exec does).
+    import shlex
+    p = M.Pty([shutil.which("docker"), "exec", "-it", NAME, *shlex.split(cmd)[4:]], dict(os.environ))
+    try:
+        p.expect("FAKE CLAUDE")
+        p.type("from the host terminal\r")
+        p.expect("you said: from the host terminal")
+        p.type("\x1d")
+        ok = p.wait() == 0 and b"detached from card" in p.out
+    except AssertionError as e:
+        ok, p.out = False, str(e).encode()
+    finally:
+        p.kill()
+    check("crowmark attach inside the container: live session, typing, Ctrl+] detaches", ok, p.out[-600:])
     M.call("POST", f"/api/cm/tasks/{man}/send", {"text": "/exit"})
     M.status_is(man, "ended", timeout=20)
     M.call("POST", f"/api/cm/tasks/{man}/finish", {"outcome": "failed"})

@@ -17,6 +17,7 @@ pub mod journal;
 pub mod master;
 pub mod private;
 pub mod model;
+pub mod opener;
 pub mod projects;
 pub mod runner;
 pub mod secrets;

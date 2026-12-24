@@ -34,6 +34,7 @@
     projects: [], ws: [], projectsDir: '', sy: { tasks: [], paused: false, workspaces: [] }, cards: [], pid: localStorage.getItem('cm-project') || '',
     sel: null, task: null, tab: 'card', sub: 'overview', runs: {}, runSel: null, follow: true, full: false, diff: null, screen: null,
     master: { history: [], model: '', watch_minutes: 0 }, models: null, draft: {}, busy: '', adding: null, newcard: null, feed: [],
+    termCmd: {},
   };
 
   async function call(method, path, body) {
@@ -300,9 +301,17 @@
       <div class="mute" style="font-size:12px;margin-top:4px">Sends this card's branch to your repo${p && p.to ? ` (<span class="mono">${E(p.to)}</span>)` : ''}. Only Crowmark pushes; agents can't.</div></div>`;
   }
 
+  function termCmdView() {
+    const c = S.termCmd[S.sel]; if (!c) return '';
+    return `<div class="box" id="term-cmd" style="margin-top:8px"><div class="mute">${E(c.why)}. Run this in a terminal instead:</div>
+      <div class="pre mono" id="term-cmd-text">${E(c.command)}</div><div class="row" style="margin-top:6px"><button class="btn" data-act="copy-cmd" id="copy-cmd">Copy</button><span class="mute">Ctrl+] detaches; the session keeps running.</span></div></div>`;
+  }
   function sessionView(t) {
     const sc = S.screen, alive = sc && sc.alive;
-    return `<div class="box" id="session"><div class="row"><b class="grow">Session ${alive ? '(live)' : t.status === 'ended' ? '(exited)' : ''}</b></div>
+    const attached = alive && sc.attached ? `<span class="chip t-run" title="crowmark attach">${E(sc.attached)} terminal${sc.attached > 1 ? 's' : ''}</span>` : '';
+    return `<div class="box" id="session"><div class="row"><b class="grow">Session ${alive ? '(live)' : t.status === 'ended' ? '(exited)' : ''}</b>${attached}
+      ${t.status === 'building' ? `<button class="btn" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''} title="Your terminal on this session (crowmark attach)">Open in terminal</button>` : ''}</div>
+      ${t.status === 'building' ? termCmdView() : ''}
       <div class="pre screen" id="screen">${E(sc ? sc.text : 'loading…')}</div>
       ${t.status === 'building' ? `<textarea class="ta" id="send" data-draft="send" placeholder="Type to the session; Send presses Enter">${E(draft('send'))}</textarea>
       <div class="row" style="margin-top:6px"><button class="btn pri" data-act="send" id="send-btn">Send</button><button class="btn bad" data-act="cancel">Cancel</button></div>`
@@ -463,6 +472,17 @@
     takeover: () => act('takeover', () => call('POST', `/api/cm/tasks/${id()}/takeover`), r => r.pending ? 'You take over when the current run finishes' : 'Session opened').catch(() => {}),
     finish: el => act('finish', () => call('POST', `/api/cm/tasks/${id()}/finish`, { outcome: el.dataset.outcome }), el.dataset.outcome === 'done' ? 'Done' : 'Marked failed').catch(() => {}),
     reopen: () => act('reopen', () => call('POST', `/api/cm/tasks/${id()}/reopen`), 'Session reopened').catch(() => {}),
+    'open-term': () => {
+      const card = S.sel;
+      act('term', () => call('POST', `/api/cm/tasks/${id()}/terminal`), r => r.opened ? `Opening ${r.terminal}` : 'Paste the command in a terminal')
+        .then(r => { if (r.opened) delete S.termCmd[card]; else S.termCmd[card] = r; renderRight(); }).catch(() => {});
+    },
+    'copy-cmd': () => {
+      const c = S.termCmd[S.sel]; if (!c) return;
+      const done = () => toast('Copied');
+      const fallback = () => { const r = document.createRange(); r.selectNodeContents($('#term-cmd-text')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); try { document.execCommand('copy'); done(); } catch { toast('Select the command and copy it'); } };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(c.command).then(done, fallback); else fallback();
+    },
     send: () => act('send', () => call('POST', `/api/cm/tasks/${id()}/send`, { text: $('#send').value }), 'Sent').then(clearDrafts('send')).catch(() => {}),
     push: () => act('push', () => call('POST', `/api/cm/tasks/${id()}/push`, {}), r => `Pushed ${r.branch}`).catch(e => {
       if (e.info && e.info.secrets && confirm(`${e.message}\n\n${e.info.secrets.map(f => `${f.kind} in ${f.file}:${f.line}`).join('\n')}\n\nPush anyway?`)) {

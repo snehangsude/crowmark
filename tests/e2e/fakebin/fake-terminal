@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Fake terminal app for the Open in terminal tests (the server's $TERMINAL).
+Records how it was started to $FAKE_TERMINAL_LOG (argv, the desktop variables
+it got, whether it got the admin token, whether it's in a process group of
+its own) and exits 0, as gnome-terminal does once it has handed the window
+over. If "<log>.fail" exists it exits 1 at once instead (no window)."""
+import json, os, sys
+
+log = os.environ["FAKE_TERMINAL_LOG"]
+if os.path.exists(log + ".fail"):
+    print("cannot open display", file=sys.stderr)
+    sys.exit(1)
+rec = {"argv": sys.argv, "own_group": os.getpgid(0) == os.getpid(),
+       "env": {k: os.environ.get(k) for k in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "CROWMARK_ADMIN_TOKEN")}}
+with open(log, "a") as f:
+    f.write(json.dumps(rec) + "\n")

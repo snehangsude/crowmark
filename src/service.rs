@@ -23,8 +23,9 @@ pub const TASK: &str = "Crowmark";
 pub const LOG: &str = "crowmark.log";
 
 /// Settings the service keeps if they're set when you install it. Not
-/// CROWMARK_ADMIN_TOKEN (secret) or CROWMARK_URL (the CLI's).
-pub const BAKED_ENV: &[&str] = &["CROWMARK_DATA", "CROWMARK_LISTEN", "CROWMARK_PROJECTS", "CROWMARK_ALLOWED_HOSTS", "CROWMARK_SBX"];
+/// CROWMARK_ADMIN_TOKEN (secret) or CROWMARK_URL (the CLI's). TERMINAL is
+/// the terminal app "Open in terminal" uses.
+pub const BAKED_ENV: &[&str] = &["CROWMARK_DATA", "CROWMARK_LISTEN", "CROWMARK_PROJECTS", "CROWMARK_ALLOWED_HOSTS", "CROWMARK_SBX", "TERMINAL"];
 
 /// What the service runs: `exe args…` in `home`, with `env`.
 #[derive(Debug, Clone)]
@@ -343,6 +344,15 @@ fn redirect_std(_f: std::fs::File) -> std::io::Result<()> {
     Err(std::io::Error::other("--log-file isn't supported here"))
 }
 
+/// Linux: a tip if this shell has a desktop the systemd user manager doesn't
+/// know about (so the service couldn't open terminal windows on it).
+pub fn desktop_tip(own: &std::collections::BTreeMap<String, String>, manager: &str) -> Option<String> {
+    let have: Vec<&str> = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].into_iter().filter(|k| own.get(*k).is_some_and(|v| !v.is_empty())).collect();
+    let known = crate::opener::desktop_env(&Default::default(), Some(manager)).is_some();
+    (!have.is_empty() && !known && have.iter().any(|k| *k != "XAUTHORITY")).then(|| format!(
+        "For Open in terminal, give the service your desktop: systemctl --user import-environment {} (your desktop may do this at login)", have.join(" ")))
+}
+
 // ---- the CLI ---------------------------------------------------------------
 
 /// Is a Crowmark answering at `url`?
@@ -560,6 +570,12 @@ mod os {
         let mut t = vec![format!("logs: {}", logs(log))];
         if !linger {
             t.push("It runs while you're logged in. To keep it running after you log out (and start at boot): loginctl enable-linger".into());
+        }
+        // Open in terminal reads the desktop's variables from the user manager
+        // when it needs them; some desktops don't put them there.
+        let manager = systemctl(&["show-environment"]).unwrap_or_default();
+        if let Some(t2) = desktop_tip(&std::env::vars().collect(), &manager) {
+            t.push(t2);
         }
         t
     }
@@ -806,6 +822,15 @@ mod tests {
         assert!(task_xml(&bad, "me", r"C:\Windows\System32\conhost.exe").unwrap_err().contains('%'));
         let b = utf16le("<a/>");
         assert_eq!(&b[..4], &[0xFF, 0xFE, b'<', 0]);
+    }
+
+    #[test]
+    fn desktop_tip_when_the_manager_lacks_it() {
+        let m = |p: &[(&str, &str)]| p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let tip = desktop_tip(&m(&[("DISPLAY", ":0"), ("XAUTHORITY", "/run/a")]), "HOME=/h\n").unwrap();
+        assert!(tip.ends_with("systemctl --user import-environment DISPLAY XAUTHORITY (your desktop may do this at login)"), "{tip}");
+        assert_eq!(desktop_tip(&m(&[("DISPLAY", ":0")]), "DISPLAY=:0\n"), None, "it knows");
+        assert_eq!(desktop_tip(&m(&[("HOME", "/h")]), ""), None, "no desktop here either (ssh)");
     }
 
     #[test]

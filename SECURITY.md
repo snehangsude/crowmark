@@ -72,6 +72,12 @@ pushed branch as code to review.
   (control keys included): the checks on the UI's message box (length,
   no control characters) don't apply to it. It takes the admin token, like
   every other route, and over plain `ws://` to this machine only.
+- Open in terminal starts your terminal app with the server's URL and the
+  path of the admin token's file on its command line, not the token. If
+  the token is set with CROWMARK_ADMIN_TOKEN instead, the terminal gets it
+  in its environment (as children of the server do anyway). On macOS the
+  command goes through a `.command` file (private to you, in the data
+  dir) that deletes itself when Terminal runs it.
 
 ## Not verified yet
 

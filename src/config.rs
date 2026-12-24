@@ -206,6 +206,16 @@ fn d_limit() -> f64 { 3.4 }
 fn d_max() -> usize { 5 }
 
 impl Config {
+    /// This server's own address, for clients on this machine: one that
+    /// listens on every interface (the Docker image) is reached on loopback.
+    pub fn local_url(&self) -> String {
+        match self.listen.parse::<std::net::SocketAddr>() {
+            Ok(a) if a.ip().is_unspecified() && a.is_ipv4() => format!("http://127.0.0.1:{}", a.port()),
+            Ok(a) if a.ip().is_unspecified() => format!("http://[::1]:{}", a.port()),
+            _ => format!("http://{}", self.listen),
+        }
+    }
+
     /// Load `path`; if it doesn't exist and `optional`, use the defaults (a
     /// board with no workspaces).
     pub fn load_or_default(path: &Path, optional: bool) -> Result<Config, String> {
@@ -318,6 +328,9 @@ projects = { io = "api" }
         assert_eq!(c.listen, "127.0.0.1:7878");
         assert_eq!(c.workspaces[1].mode_cap, "assisted");
         assert_eq!(c.defaults.budget, crate::model::Budget::default(), "no budget unless you set one");
+        let urls: Vec<String> = ["127.0.0.1:7878", "0.0.0.0:7878", "[::]:9", "[::1]:9"].iter()
+            .map(|l| Config { listen: l.to_string(), ..c.clone() }.local_url()).collect();
+        assert_eq!(urls, ["http://127.0.0.1:7878", "http://127.0.0.1:7878", "http://[::1]:9", "http://[::1]:9"]);
         let empty = Config::load_or_default(Path::new("/nonexistent/crowmark.toml"), true).unwrap();
         assert!(empty.workspaces.is_empty());
         assert!(Config::load_or_default(Path::new("/nonexistent/crowmark.toml"), false).is_err());

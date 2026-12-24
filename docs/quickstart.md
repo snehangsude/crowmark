@@ -84,7 +84,9 @@ answer in the card when it shows **Needs you**. When the build is done,
 the plan's checks run in the sandbox, then a reviewer agent reads the diff.
 
 Manual builds open a live Claude Code session in the card. Type into it at
-the bottom.
+the bottom, or press **Open in terminal** to drive the same session from
+your own terminal app (`crowmark attach <card>` does the same from any
+terminal; Ctrl+] detaches and the session keeps running).
 
 ![A manual session](images/3-session.png)
 

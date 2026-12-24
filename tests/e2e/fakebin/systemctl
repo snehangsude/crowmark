@@ -5,7 +5,7 @@ logged to calls.jsonl. `restart` really starts the unit's ExecStart, parsed
 with systemd's quoting rules, with only the unit's Environment= (plus HOME and
 the test's FAKE_*/CROWMARK_SKIP_KVM_CHECK, as a user manager would have), in
 its WorkingDirectory; output goes to service.log. `stop` and `disable --now`
-stop it."""
+stop it. `show-environment` prints $FAKE_SYSTEMCTL_STATE/environment."""
 import json, os, shlex, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -95,6 +95,10 @@ elif cmd == "stop":
 elif cmd == "is-enabled":
     print("enabled" if enabled.exists() else "disabled")
     sys.exit(0 if enabled.exists() else 1)
+elif cmd == "show-environment":
+    # The user manager's environment: what the test put there.
+    f = state / "environment"
+    print(f.read_text() if f.exists() else f"HOME={home}")
 elif cmd == "is-active":
     print("active" if alive() else "inactive")
     sys.exit(0 if alive() else 3)

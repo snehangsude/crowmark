@@ -123,8 +123,12 @@ memory = {{ max_sessions = 6 }}
 """)
 
 
+# What would let the server open real terminal windows on this machine's desktop.
+DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "TERMINAL", "DBUS_SESSION_BUS_ADDRESS")
+
+
 def env():
-    e = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_")}
+    e = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_") and k not in DESKTOP}
     e.update(FAKE_SBX_STATE=str(sbx_state), CROWMARK_SKIP_KVM_CHECK="1", NO_COLOR="1", CROWMARK_TEST_HOLD=str(tmp / "hold"),
              PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}")
     return e
@@ -1502,6 +1506,64 @@ def main():
         assert p.wait() == 2
         p.expect("has exited: reopen it first")
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+
+    @scenario
+    def open_in_terminal():  # noqa: C901
+        nonlocal sy
+        # No desktop (as for every other scenario): the command to paste, never the token.
+        tid = planned_and_approved("[m] Open my terminal", "manual")
+        status_is(tid, "building")
+        code, r = call("POST", f"/api/cm/tasks/{tid}/terminal")
+        assert code == 200 and r["opened"] is False and "no desktop" in r["why"], r
+        token_file = tmp / "sy-data" / "admin.token"
+        assert r["command"] == f"{BIN} attach {tid} --url {URL} --token-file {token_file}" and TOKEN not in r["command"], r
+        code, r = call("POST", "/api/cm/tasks/nope1234/terminal")
+        assert code == 404, r
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})  # (ends its session)
+        status_is(tid, "cancelled")
+        code, r = call("POST", f"/api/cm/tasks/{tid}/terminal")
+        assert code == 409, r
+
+        # A desktop with a terminal app ($TERMINAL): it opens, running `crowmark attach`.
+        fake, log = HERE / "fakebin" / "fake-terminal", tmp / "terminal.jsonl"
+        opened = lambda: [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        stop(sy)
+        desk = {"DISPLAY": ":99", "TERMINAL": str(fake), "FAKE_TERMINAL_LOG": str(log)}
+        sy = start(extra_env=desk)
+        tid = planned_and_approved("[m] Open my terminal 2", "manual")
+        status_is(tid, "building")
+        code, r = call("POST", f"/api/cm/tasks/{tid}/terminal")
+        assert code == 200 and r == {"opened": True, "terminal": str(fake)}, r
+        rec = opened()[-1]
+        assert rec["argv"][1:] == ["-e", str(BIN), "attach", tid, "--url", URL, "--token-file", str(token_file), "--pause-at-end"], rec
+        assert rec["env"]["DISPLAY"] == ":99" and rec["env"]["CROWMARK_ADMIN_TOKEN"] is None and TOKEN not in json.dumps(rec), rec
+        assert rec["own_group"], "not in Crowmark's process group (Ctrl+C on the server leaves your window be)"
+        assert "session.terminal_opened" in kinds(tid)
+        # What the window runs works: attach, type, and when the session ends it waits for Enter.
+        p = Pty(rec["argv"][2:], env())
+        try:
+            p.expect("FAKE CLAUDE")
+            p.type("via the window\r")
+            p.expect("you said: via the window")
+            p.type("/exit\r")
+            p.expect("Press Enter to close this window")
+            assert p.exited() is None, "it waits"
+            p.type("\r")
+            assert p.wait() == 0
+        finally:
+            p.kill()
+        status_is(tid, "ended")
+        # A terminal that can't open a window: the command to paste, and why.
+        (tmp / "terminal.jsonl.fail").write_text("")
+        assert call("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
+        status_is(tid, "building")
+        code, r = call("POST", f"/api/cm/tasks/{tid}/terminal")
+        assert code == 200 and r["opened"] is False and "exited with" in r["why"] and f"attach {tid}" in r["command"], r
+        (tmp / "terminal.jsonl.fail").unlink()
+
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        stop(sy)
+        sy = start()
 
     @scenario
     def import_from_slot():

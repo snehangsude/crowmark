@@ -291,11 +291,7 @@ fn base_url(cfg: &Config) -> String {
     if let Some(u) = std::env::var("CROWMARK_URL").ok().filter(|s| !s.is_empty()) {
         return u;
     }
-    match cfg.listen.parse::<std::net::SocketAddr>() {
-        Ok(a) if a.ip().is_unspecified() && a.is_ipv4() => format!("http://127.0.0.1:{}", a.port()),
-        Ok(a) if a.ip().is_unspecified() => format!("http://[::1]:{}", a.port()),
-        _ => format!("http://{}", cfg.listen),
-    }
+    cfg.local_url()
 }
 
 impl Client {

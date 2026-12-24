@@ -37,6 +37,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cm/tasks/{id}/send", post(send))
         .route("/api/cm/tasks/{id}/screen", get(screen))
         .route("/api/cm/tasks/{id}/attach", get(attach))
+        .route("/api/cm/tasks/{id}/terminal", post(open_terminal))
         .route("/api/cm/tasks/{id}/reopen", post(reopen))
         .route("/api/cm/tasks/{id}/finish", post(finish))
         .route("/api/cm/dispatch/pause", post(pause))
@@ -194,6 +195,11 @@ struct AttachQuery {
 async fn attach(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Query(q): Query<AttachQuery>,
                 ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
     crate::attach::handle(ctx.app, who.actor, id, q.rows, q.cols, ws.ok()).await
+}
+
+/// Open in terminal (see `opener`).
+async fn open_terminal(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    ctx.app.open_terminal(&id, &who.actor).await.map(Json)
 }
 
 async fn reopen(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

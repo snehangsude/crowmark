@@ -248,10 +248,26 @@ await step('manual session', async () => {
   await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: hello ui'), null, { timeout: 10000 });
   check('typing into the session from the UI', true);
   await page.screenshot({ path: SHOTS + '/3-session.png' });
+  check('Open in terminal is offered on a live manual session', await page.locator('#session #open-term').count() === 1);
+  await page.click('#open-term');
+  await page.waitForSelector('#term-cmd', { timeout: 10000 });
+  const cmd = await page.textContent('#term-cmd-text');
+  check('no desktop here: it shows the command to paste instead', cmd.includes(`attach ${IDS.manual} --url ${BASE}`) && cmd.includes('--token-file'), cmd);
+  check('the command never holds the token', !cmd.includes(TOKEN), cmd);
+  check('and says why', /no desktop/.test(await page.textContent('#term-cmd')));
+  await page.screenshot({ path: SHOTS + '/3b-terminal.png' });
+  await page.click('#copy-cmd');
+  await toastHas(/Copied|copy it/);
+  check('the command can be copied', true);
+  await page.evaluate(() => window.CM.refresh());
+  await page.waitForTimeout(300);
+  check('the command stays shown through a live update', await page.locator('#term-cmd').count() === 1);
 });
 
 await step('transcript', async () => {
   await open(IDS.ready);
+  await page.waitForSelector('#ready');
+  check('no Open in terminal without a live session', await page.locator('#open-term').count() === 0);
   await sub('Transcript');
   await page.waitForSelector('#chat .bub');
   const n = await page.locator('#chat .bub').count();

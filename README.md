@@ -133,7 +133,7 @@ refused.
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
 | Send a card's branch to your repo | Push branch (Ready cards) | `crowmark push <card>` |
 | Work in a sandbox yourself | Take over / Open session (in the browser) | `crowmark start <ws> [--card id] [--crow n] [--agent n]` (in your terminal) |
-| Drive a card's live session from your own terminal | — | `crowmark attach <card>` (Ctrl+] detaches) |
+| Drive a card's live session from your own terminal | Open in terminal (Session box) | `crowmark attach <card>` (Ctrl+] detaches) |
 | Stop a project's sandboxes (its cards wait) | Stop sandbox | `crowmark stop <ws>` |
 | Let its cards run again | Start sandbox | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |
@@ -160,6 +160,23 @@ attached or typed last, and goes back to its own when the last one
 detaches (the browser view follows). **Ctrl+]** detaches and leaves the
 session running; when the session ends, `attach` says so and exits.
 Attaching and detaching are journaled; what you type isn't.
+
+**Open in terminal** (on a live session) does that for you: Crowmark opens
+your terminal app running `crowmark attach <card>` (with the server's URL
+and the path of the admin token's file; never the token itself). Linux:
+`$TERMINAL`, else the first of x-terminal-emulator, gnome-terminal,
+konsole, kitty, alacritty, wezterm, xterm, on your desktop (DISPLAY or
+WAYLAND_DISPLAY). macOS: Terminal (or the app named in `$TERMINAL`, e.g.
+iTerm). Windows: Windows Terminal, else a console window. In the Docker
+image, or with no desktop, it shows the command to paste instead (`docker
+compose exec crowmark crowmark attach …` for the image).
+
+As a service, Crowmark opens windows on your desktop too: a LaunchAgent
+(macOS) and a logon task (Windows) run in your session. A systemd user
+unit (Linux) may start before your desktop does, so Crowmark reads DISPLAY
+and the rest from the user manager when it opens a window; if your desktop
+doesn't put them there, `crowmark service install` says so and gives the
+`systemctl --user import-environment …` line to run.
 
 **Approval** binds `(task, plan_hash, base_sha, mode, criteria_hash, budget,
 models)`. The server recomputes it, and any change is refused. The budget

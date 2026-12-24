@@ -177,6 +177,36 @@ impl App {
         }
     }
 
+    /// `crowmark attach <card>` against this server, for a terminal Crowmark opens.
+    fn attach_command(&self, card: &str) -> Result<crate::opener::Attach, String> {
+        if !crate::opener::valid_card(card) {
+            return Err(format!("{card:?} isn't a card id"));
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("can't find this program's path: {e}"))?;
+        let token_file = crate::auth::env_token("admin").is_none().then(|| crate::auth::token_path(&self.cfg.data_dir, "admin").to_string_lossy().to_string());
+        Ok(crate::opener::Attach { exe: exe.to_string_lossy().to_string(), card: card.into(), url: self.cfg.local_url(), token_file })
+    }
+
+    async fn open_terminal_for(&self, card: &str) -> Result<crate::opener::Opened, String> {
+        let a = self.attach_command(card)?;
+        let dir = self.cfg.data_dir.clone();
+        tokio::task::spawn_blocking(move || crate::opener::open(&a, &dir, crate::auth::env_token("admin").as_deref())).await.map_err(|e| e.to_string())
+    }
+
+    /// Open in terminal: your terminal app, attached to the card's live
+    /// session; or, where Crowmark can't open one (no desktop, the Docker
+    /// image), the command to paste.
+    pub async fn open_terminal(&self, id: &str, actor: &str) -> Result<Value, ApiError> {
+        let (t, _) = self.attachable(id).await?;
+        match self.open_terminal_for(&t.id).await.map_err(ApiError::Internal)? {
+            crate::opener::Opened::Yes { terminal } => {
+                self.record(Some(&t.id), "session.terminal_opened", actor, json!({"terminal": terminal})).map_err(ApiError::Internal)?;
+                Ok(json!({"opened": true, "terminal": terminal}))
+            }
+            crate::opener::Opened::Paste { command, why } => Ok(json!({"opened": false, "command": command, "why": why})),
+        }
+    }
+
     /// The session's screen, as text (also works after it exited).
     pub async fn screen(&self, id: &str, lines: u32) -> Result<Value, ApiError> {
         let t = self.task_in(id, &[Status::Building, Status::Ended])?;

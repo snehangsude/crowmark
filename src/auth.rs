@@ -21,7 +21,8 @@ pub struct Tokens {
     admin: String,
 }
 
-fn env_token(scope: &str) -> Option<String> {
+/// The token for a scope if the environment sets it (`CROWMARK_<SCOPE>_TOKEN`).
+pub fn env_token(scope: &str) -> Option<String> {
     std::env::var(format!("CROWMARK_{}_TOKEN", scope.to_uppercase())).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 16)
 }
 

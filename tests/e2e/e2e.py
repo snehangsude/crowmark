@@ -128,7 +128,8 @@ def _up(port):
 
 
 def start_sy():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_")}
+    # No desktop: nothing may open real terminal windows here.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_") and k not in ("DISPLAY", "WAYLAND_DISPLAY", "TERMINAL", "DBUS_SESSION_BUS_ADDRESS")}
     env.update(FAKE_SBX_STATE=str(sbx_state), CROWMARK_SKIP_KVM_CHECK="1", NO_COLOR="1",
                PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}")
     p = subprocess.Popen([str(BIN), "serve", "--config", str(tmp / "crowmark.toml")],

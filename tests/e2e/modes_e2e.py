@@ -1383,6 +1383,8 @@ def main():
         assert cfg.startswith(f"# Imported from the slot folder {slot}") and f'host = "{slot / ".env.agents"}"' in cfg, cfg
         assert (root / "crow-1" / "webapp" / ".git").exists() and (root / "crow-1" / "webapp" / ".env").read_text() == "API_KEY=redacted\n"
         assert (root / "hooks" / "post-clone" / "01-mark.sh").exists(), "hooks copied"
+        assert 'clone = ".env"' in cfg and "slot =" not in cfg, cfg
+        assert (root / ".env.agents").read_text() == "API_KEY=redacted\n" and ((root / ".env.agents").stat().st_mode & 0o777) == 0o600, "the redacted values come along, private"
         assert (root / "hooked").read_text() == "crow 1 of legacy, slot vars too: 1\n" and (root / "ran-here").exists(), "hooks ran in the new project"
         boxes = json.loads((sbx_state / "sandboxes.json").read_text())
         assert boxes["crow-legacy-1-1"]["workspace"] == str(root / "crow-1") and boxes["crow-legacy-1-1"]["memory"] == "6g", boxes

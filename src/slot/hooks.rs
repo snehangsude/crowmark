@@ -80,13 +80,9 @@ pub struct PhaseCtx<'a> {
     pub skills_allowlist: Option<String>,
 }
 
-pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String> {
-    let hooks = discover(root, phase)?;
-    if hooks.is_empty() {
-        ui::info(&format!("no hooks in {phase}/"));
-        return Ok(());
-    }
-    ui::step(&format!("Running {phase} hooks ({})", hooks.len()));
+/// The variables a hook gets: each `CROW_X`, and the same value as `SLOT_X`
+/// (what hooks written for the slot tool read).
+pub fn hook_vars(root: &Path, phase: &str, ctx: &PhaseCtx) -> BTreeMap<String, String> {
     let mut vars = vec![("ROOT", root.display().to_string()), ("NUM", ctx.crow.to_string()), ("DIR", ctx.crow_dir.display().to_string()),
                         ("PREFIX", ctx.cfg.prefix.clone()), ("MODE", ctx.cfg.mode.clone()), ("PHASE", phase.to_string())];
     if let Some(s) = ctx.sandbox {
@@ -97,10 +93,20 @@ pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String>
     }
     let mut extra = BTreeMap::new();
     for (k, v) in vars {
-        // SLOT_*: what hooks written for the slot tool read.
         extra.insert(format!("SLOT_{k}"), v.clone());
         extra.insert(format!("CROW_{k}"), v);
     }
+    extra
+}
+
+pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String> {
+    let hooks = discover(root, phase)?;
+    if hooks.is_empty() {
+        ui::info(&format!("no hooks in {phase}/"));
+        return Ok(());
+    }
+    ui::step(&format!("Running {phase} hooks ({})", hooks.len()));
+    let extra = hook_vars(root, phase, ctx);
     let file_values = ctx.env_file.filter(|p| p.is_file()).map(parse_env_file).unwrap_or_default();
     let base: BTreeMap<String, String> = std::env::vars().collect();
     let env = build_env(false, &extra, &file_values, &base);
@@ -154,6 +160,22 @@ mod tests {
         let open = build_env(false, &extra, &file, &base);
         assert_eq!(open["GITHUB_TOKEN"], "g");
         assert_eq!(open["CROW_NUM"], "1");
+    }
+
+    #[test]
+    fn crow_and_slot_variables() {
+        let cfg = SlotConfig::parse("prefix='x'\nmode='safe'\n[[project]]\npath='/a'").unwrap();
+        let (root, dir) = (Path::new("/p/x"), Path::new("/p/x/crow-2"));
+        let ctx = PhaseCtx { cfg: &cfg, crow: 2, crow_dir: dir, sandbox: Some("crow-x-2-1"), env_file: None, skills_allowlist: Some("a,b".into()) };
+        let v = hook_vars(root, "post-setup", &ctx);
+        let names = ["ROOT", "NUM", "DIR", "PREFIX", "MODE", "PHASE", "SANDBOX", "SKILLS_ALLOWLIST"];
+        assert_eq!(v.len(), names.len() * 2, "{v:?}");
+        for n in names {
+            assert_eq!(v[&format!("CROW_{n}")], v[&format!("SLOT_{n}")], "{n}");
+        }
+        assert_eq!((v["CROW_NUM"].as_str(), v["SLOT_SANDBOX"].as_str(), v["CROW_MODE"].as_str()), ("2", "crow-x-2-1", "safe"));
+        let ctx = PhaseCtx { sandbox: None, skills_allowlist: None, ..ctx };
+        assert!(!hook_vars(root, "post-clone", &ctx).contains_key("SLOT_SANDBOX"), "no sandbox yet: neither name");
     }
 
     #[test]

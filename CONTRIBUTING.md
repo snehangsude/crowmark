@@ -23,6 +23,10 @@ python3 tests/install/install_sh.py  # install.sh (macOS or Linux; shellcheck it
 CI runs all of these on Linux, and `cargo test` plus a start-up check on
 macOS and Windows.
 
+The screenshots in `docs/images` come from the UI with the fakes (a small
+web app repo and realistic cards): `PW_DIR=../pw python3 tests/ui/docs_shots.py`.
+Look at each one before committing it.
+
 ## Ground rules
 
 - **Your repo is only changed by Push branch.** Don't add code that writes to

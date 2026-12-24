@@ -7,7 +7,7 @@ From nothing to a reviewed branch in your repo, in about ten minutes.
 - **sbx** (Docker Sandboxes): https://docs.docker.com/sandboxes-cli/install/
   then `sbx login`. Runs on macOS 14+ (Apple silicon), Windows 11 (x64) and
   Linux with KVM. Docker Desktop isn't needed.
-- **git**.
+- **git**, and a **Claude account** for Claude Code in the sandboxes.
 - **Crowmark**. No Rust, Docker or admin rights needed:
 
   ```bash
@@ -20,15 +20,21 @@ From nothing to a reviewed branch in your repo, in about ten minutes.
   irm https://raw.githubusercontent.com/snehangsude/crowmark/main/install.ps1 | iex
   ```
 
-  It checks the download's SHA-256 and puts `crowmark` on your PATH. Or
-  download it from the [releases page](https://github.com/snehangsude/crowmark/releases),
-  or build it with `cargo build --release` (Rust stable).
+  It checks the download's SHA-256 and puts `crowmark` on your PATH. The
+  installers need a published release: if the
+  [releases page](https://github.com/snehangsude/crowmark/releases) is
+  empty, build it with `cargo build --release` (Rust stable) and use
+  `target/release/crowmark`, or on Linux run it in
+  [Docker](../README.md#docker).
 
 Check the machine:
 
 ```bash
 crowmark doctor
 ```
+
+Anything marked ✗ comes with what to do; [troubleshooting](troubleshooting.md)
+has more.
 
 ## 2. Start it and sign in
 
@@ -47,8 +53,8 @@ for 30 days.
 
 **Add project** (top right) → give the path to a git repo on your machine.
 Crowmark makes a project folder `~/crowmark/<name>/` with a `crow.toml`,
-clones your repo into its crow 1 (`crow-1/`) and creates a sandbox for it.
-Your repo itself isn't touched.
+clones your repo into its crow 1 (`crow-1/`) and creates a sandbox for it
+(that can take a minute). Your repo itself isn't touched.
 
 Coming from the slot tool? Choose **Import from slot** in Add project (or
 `crowmark add --import ~/my-slot`). Crowmark only reads that folder and
@@ -57,9 +63,10 @@ makes a project of its own from its `sandbox.toml`, hooks and `.env.agents`.
 ## 4. Make a card and plan it
 
 **+ Card** in Backlog, write what you want, then drag it to **To do**.
-Crowmark makes a branch and worktree for it (`cm-<id>`, from your repo's
-latest main) and a read-only agent writes a plan: what it will touch, which
-checks prove it works, the steps, and any questions.
+Crowmark makes a branch and worktree for it (`cm-<id>`, from the latest
+commit of your repo's branch) and a read-only agent writes a plan: what it
+will touch, which checks prove it works, the steps, and any questions. If
+the card stays in To do, the reason is written under it.
 
 ![The board](images/1-board.png)
 
@@ -87,7 +94,8 @@ Manual builds open a live Claude Code session in the card. Type into it at
 the bottom, or press **Open in terminal** to drive the same session from
 your own terminal app (`crowmark attach <card>` does the same from any
 terminal; Ctrl+] detaches and the session keeps running). Tick **Open
-manual sessions in my terminal** to have that happen every time.
+manual sessions in my terminal** to have that happen every time. You can
+also **Take over (manual)** an assisted or auto build.
 
 ![A manual session](images/3-session.png)
 
@@ -107,5 +115,7 @@ the branch stays.
 
 ## Next
 
-- [README](../README.md): the full feature list, the CLI, config.
+- [README](../README.md): projects and crows, the CLI, config, Docker.
+- [Troubleshooting](troubleshooting.md): stuck cards, failed plans,
+  refused pushes, logs, uninstalling.
 - [SECURITY.md](../SECURITY.md): what is and isn't protected.

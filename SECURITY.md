@@ -81,11 +81,20 @@ pushed branch as code to review.
 
 ## Not verified yet
 
-Crowmark is tested end to end against a fake `sbx`. Not yet run against a
-real one:
+Crowmark is tested end to end against a fake `sbx` and a fake Claude Code.
+Not yet run for real:
 
-- real `sbx exec`/`create` on macOS, Windows and Linux, and how each mounts
-  the crow folder (Crowmark expects the same relative layout inside);
+- a real `sbx` (`exec`/`create`) on macOS, Windows and Linux, and how each
+  mounts the crow folder (Crowmark expects the same relative layout inside);
 - Claude Code's `--tools ""`, `--disallowedTools` and
   `CLAUDE_CODE_SUBAGENT_MODEL` as used here;
-- the Docker image driving the host's `sbx`.
+- the Docker image driving the host's `sbx` (socket, login, mounts);
+- Open in terminal with real terminal apps and desktops (tested with a fake
+  terminal on Linux): the Linux terminals and Wayland/X11, macOS Terminal
+  and iTerm, Windows Terminal and the console;
+- `crowmark service` on macOS (LaunchAgent) and Windows (logon task): the
+  files it writes are tested on every OS, but launchctl and schtasks haven't
+  been run. The Linux unit is tested against a fake systemctl.
+- `install.ps1` beyond a parse check (`install.sh` is run against a local
+  copy of the releases on Linux and macOS), and both against the real
+  releases page, which has no release yet.

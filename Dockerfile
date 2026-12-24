@@ -1,7 +1,6 @@
 # Crowmark: one binary plus git.
 #
-#   docker build -t crowmark .
-#   docker compose up -d        (see compose.yaml for the mounts)
+#   docker compose up -d --build    (Linux hosts; see README "Docker" and compose.yaml)
 #
 # Stages: build → runtime (the image you run) → test (runtime + python3 and
 # the fake sbx/claude, used by tests/docker/smoke.py).

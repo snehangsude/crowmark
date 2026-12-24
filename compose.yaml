@@ -1,7 +1,16 @@
-# Crowmark in Docker. Sandboxes run on the host through the host's sbx, so:
-#  · the projects folder is mounted at the SAME path inside and out
-#    (sbx on the host mounts crow folders by path);
-#  · the sbx CLI and its socket come from the host (set SBX_BIN / SBX_SOCK).
+# Crowmark in Docker, Linux hosts only (README "Docker" has the steps).
+# Sandboxes run on the host through the host's sbx, so:
+#  · folders are mounted at the SAME path inside and out (sbx on the host
+#    mounts crow folders by path; crow.toml holds absolute paths): the
+#    projects folder (mkdir -p ~/crowmark first), your repos, any slot
+#    tool folder you import;
+#  · the sbx CLI and its socket come from the host: before `up`,
+#      export SBX_BIN=$(which sbx) SBX_SOCK=<socket from `sbx daemon status`> UID
+#    (UID: the container runs as you).
+# Driving a real sbx from the container is unverified: check
+#   docker compose exec crowmark sbx version
+#   docker compose exec crowmark crowmark doctor
+# Start: docker compose up -d --build  (builds Crowmark; no Rust needed here)
 # Open http://127.0.0.1:7878 and sign in with:
 #   docker compose exec crowmark crowmark token show
 services:
@@ -19,9 +28,12 @@ services:
     volumes:
       - crowmark-data:/data
       - ${HOME}/crowmark:${HOME}/crowmark
-      # A slot tool folder to import: mount it at its own path (read-only is fine), e.g.
-      # - ${HOME}/sandboxes/personal:${HOME}/sandboxes/personal:ro
-      # Host sbx (unverified: see README "Docker"):
+      # Your repos (the paths you give Add project), at their own path, e.g.
+      # - ${HOME}/code:${HOME}/code
+      # A slot tool folder to import, at its own path; read-only is fine
+      # unless the repos it lists are inside it (Push branch writes to them), e.g.
+      # - ${HOME}/my-slot:${HOME}/my-slot:ro
+      # Host sbx:
       - ${SBX_BIN:-/usr/local/bin/sbx}:/usr/local/bin/sbx:ro
       - ${SBX_SOCK:-/run/sbx}:${SBX_SOCK:-/run/sbx}
     restart: unless-stopped

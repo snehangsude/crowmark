@@ -439,7 +439,7 @@ impl App {
 
     async fn plan_job(self: &Arc<Self>, t: &Task, run_id: &str) -> Result<(), String> {
         let ws = self.workspace(t.workspace.as_deref().unwrap_or("")).ok_or("its workspace was removed")?;
-        let project = t.slot_project.clone().ok_or("no slot project")?;
+        let project = t.slot_project.clone().ok_or("the card has no project")?;
         let tree = t.tree.clone().unwrap_or_else(|| runner::tree_name(&t.id));
         let sandbox = self.sandbox_of(t).ok_or("no sandbox for this task")?;
         // A run stops as soon as it isn't the card's current one (cancelled,
@@ -601,7 +601,7 @@ impl App {
         validate_models(&asked.models)?;
 
         let tree = t.tree.clone().ok_or_else(|| ApiError::Internal("no worktree".into()))?;
-        let project = t.slot_project.clone().ok_or_else(|| ApiError::Internal("no slot project".into()))?;
+        let project = t.slot_project.clone().ok_or_else(|| ApiError::Internal("the card has no project".into()))?;
         let head = runner::branch_head(&ws, &project, &tree).await.map_err(ApiError::Internal)?;
         let planned_on = t.base_sha.clone().unwrap_or_default();
         if head != planned_on {

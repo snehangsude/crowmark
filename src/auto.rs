@@ -333,7 +333,7 @@ impl App {
         // From where the branch forks, not where it was at planning: commits
         // planted on it before then are checked too.
         let base = t.diff_base.clone().unwrap_or_else(|| b.base_sha.clone());
-        let project = t.slot_project.clone().ok_or("no slot project")?;
+        let project = t.slot_project.clone().ok_or("the card has no project")?;
         let changes = runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?;
         let files = changes.files.clone();
         let tf: Vec<&String> = files.iter().filter(|f| is_terraform_path(f)).collect();

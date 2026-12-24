@@ -21,7 +21,7 @@ What enforces that:
 | Sandbox ↔ your machine | `sbx` microVMs. The crow's folder (`<project>/crow-N/`: clones, worktrees) is shared with its sandboxes; nothing else of yours is. |
 | Sandbox → your repos | Only **Push branch**, which you click. Crowmark notes your repo's branch and tag tips, then your repo fetches the branch's commit from the clone into a holding ref (`refs/crowmark/incoming/…`): the clone never pushes, so its config (URL rewrites, remotes) isn't used. No tags are sent; if any other ref changes meanwhile, the push is refused. Everything new to your repo is scanned for credentials: each commit's changes (binary and UTF-16 files as text, merges against their first parent), file names, messages, authors and committers. Terraform files anywhere in it need a session you drove. Then your branch is created or fast-forwarded (never rewritten). |
 | Shared folder → host git | Agents can write the clones' `.git` (config, hooks, attributes). Crowmark never runs git on your machine in a way that reads those: checkouts, status and worktree diffs run inside the sandbox; on your machine git only reads commits and refs, with hooks, fsmonitor, external diff, textconv, pagers, submodules, replace refs (`GIT_NO_REPLACE_OBJECTS`) and non-file transports switched off. On the clone's side of a push only `git upload-pack` runs. Clones are made without hard links, so a sandbox can't edit your repo's object files. |
-| Browser/network → Crowmark | Listens on loopback only (inside the Docker image: published on the host's 127.0.0.1). Every `/api` route needs the admin token or a browser session (HMAC-signed, HttpOnly, SameSite=Strict, Origin-checked; cross-site requests refused). Agent text is escaped or sanitised (DOMPurify; no forms, images or styles). |
+| Browser/network → Crowmark | Listens on loopback only (inside the Docker image: published on the host's 127.0.0.1). Every `/api` route needs the admin token or a browser session (HMAC-signed, HttpOnly, SameSite=Strict, Origin-checked; cross-site requests refused). WebSocket handshakes (`crowmark attach`) count as state-changing: a browser session needs this host's Origin, so another site can't open one. Agent text is escaped or sanitised (DOMPurify; no forms, images or styles). |
 | Import from slot | The slot tool's folder is only read (its sandbox.toml, hooks, `.env.agents` and the secret files it lists), never written; its clones and sandboxes aren't used. A test hashes the folder before and after an import. |
 | Secrets you give agents | `[[project.secrets]]` files are copied into the clone private to you (0600), and never through a symlink the repo planted. |
 | Crowmark's own files | Token, journal and run logs are private to you (0600/0700 on macOS and Linux; your user profile's ACLs on Windows). |
@@ -68,6 +68,10 @@ pushed branch as code to review.
   branch. The push scan covers every commit your repo doesn't have yet;
   the two can differ.
 - `crowmark token rotate` takes effect after a restart.
+- `crowmark attach` sends your keystrokes to the session as they are
+  (control keys included): the checks on the UI's message box (length,
+  no control characters) don't apply to it. It takes the admin token, like
+  every other route, and over plain `ws://` to this machine only.
 
 ## Not verified yet
 

@@ -133,6 +133,7 @@ refused.
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
 | Send a card's branch to your repo | Push branch (Ready cards) | `crowmark push <card>` |
 | Work in a sandbox yourself | Take over / Open session (in the browser) | `crowmark start <ws> [--card id] [--crow n] [--agent n]` (in your terminal) |
+| Drive a card's live session from your own terminal | — | `crowmark attach <card>` (Ctrl+] detaches) |
 | Stop a project's sandboxes (its cards wait) | Stop sandbox | `crowmark stop <ws>` |
 | Let its cards run again | Start sandbox | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |
@@ -149,6 +150,16 @@ technical questions (logged), and needs at least one real check in the
 plan. Product calls always come to you. Any terraform → manual. In auto,
 the checks and the review run code the build can change, so read the
 changes before you push.
+
+**Your terminal.** `crowmark attach <card>` puts your terminal on a manual
+card's live session (or a build you took over): the same session the
+browser shows, a second window onto it. Typing in either goes to the same
+Claude; colours, keys and Ctrl+C work as in any terminal. Several terminals
+can attach at once. The session takes the size of the terminal that
+attached or typed last, and goes back to its own when the last one
+detaches (the browser view follows). **Ctrl+]** detaches and leaves the
+session running; when the session ends, `attach` says so and exits.
+Attaching and detaching are journaled; what you type isn't.
 
 **Approval** binds `(task, plan_hash, base_sha, mode, criteria_hash, budget,
 models)`. The server recomputes it, and any change is refused. The budget

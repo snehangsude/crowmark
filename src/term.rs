@@ -348,16 +348,12 @@ impl Viewer {
     /// Type into the session. The session takes this viewer's size if it
     /// didn't have it (it's the one in use now).
     pub fn input(&self, bytes: &[u8]) -> Result<(), String> {
-        let mine = {
-            let mut z = self.session.sizes.lock().unwrap();
-            let changed = z.active != Some(self.id);
-            z.active = Some(self.id);
-            z.viewers.get(&self.id).copied().filter(|_| changed)
-        };
-        if let Some(size) = mine {
-            self.apply(size);
-        }
-        Terminals::write(&self.session, bytes)
+        self.input_handle().input(bytes)
+    }
+
+    /// Something to type with from another thread (writes can block).
+    pub fn input_handle(&self) -> Input {
+        Input { session: self.session.clone(), id: self.id }
     }
 
     /// This viewer's terminal changed size.
@@ -375,6 +371,31 @@ impl Viewer {
 
     fn apply(&self, (rows, cols): (u16, u16)) {
         resize(&self.session, rows, cols);
+    }
+}
+
+/// Types into a session as one viewer (see [`Viewer::input`]).
+pub struct Input {
+    session: Arc<Session>,
+    id: u64,
+}
+
+impl Input {
+    pub fn input(&self, bytes: &[u8]) -> Result<(), String> {
+        let mine = {
+            let mut z = self.session.sizes.lock().unwrap();
+            match z.viewers.get(&self.id).copied() {
+                Some(size) if z.active != Some(self.id) => {
+                    z.active = Some(self.id);
+                    Some(size)
+                }
+                _ => None,
+            }
+        };
+        if let Some((r, c)) = mine {
+            resize(&self.session, r, c);
+        }
+        Terminals::write(&self.session, bytes)
     }
 }
 

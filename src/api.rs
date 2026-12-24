@@ -2,6 +2,8 @@
 //! token or browser session); the master agent runs inside Crowmark and
 //! never calls it.
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -34,6 +36,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cm/tasks/{id}/cancel", post(cancel))
         .route("/api/cm/tasks/{id}/send", post(send))
         .route("/api/cm/tasks/{id}/screen", get(screen))
+        .route("/api/cm/tasks/{id}/attach", get(attach))
         .route("/api/cm/tasks/{id}/reopen", post(reopen))
         .route("/api/cm/tasks/{id}/finish", post(finish))
         .route("/api/cm/dispatch/pause", post(pause))
@@ -177,6 +180,20 @@ fn default_screen() -> u32 { 200 }
 
 async fn screen(State(ctx): State<Ctx>, Path(id): Path<String>, Query(q): Query<ScreenQuery>) -> Result<Json<Value>, ApiError> {
     ctx.app.screen(&id, q.lines).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct AttachQuery {
+    #[serde(default)]
+    rows: u16,
+    #[serde(default)]
+    cols: u16,
+}
+
+/// Your terminal on the card's live session (a WebSocket; see `attach`).
+async fn attach(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Query(q): Query<AttachQuery>,
+                ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
+    crate::attach::handle(ctx.app, who.actor, id, q.rows, q.cols, ws.ok()).await
 }
 
 async fn reopen(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

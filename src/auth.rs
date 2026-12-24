@@ -145,6 +145,10 @@ pub struct Req<'a> {
     pub origin: Option<&'a str>,
     pub host: Option<&'a str>,
     pub sec_fetch_site: Option<&'a str>,
+    /// A WebSocket handshake. It's a GET, but it opens a channel that acts
+    /// (`crowmark attach` types into a session), so a browser session needs
+    /// the Origin check of a state-changing request.
+    pub websocket: bool,
 }
 
 fn is_safe(method: &str) -> bool {
@@ -225,7 +229,7 @@ pub fn authenticate(tokens: &Tokens, r: &Req) -> AuthOutcome {
             if r.sec_fetch_site == Some("cross-site") {
                 return AuthOutcome::Forbidden("Cross-site request refused");
             }
-            if !is_safe(r.method) {
+            if !is_safe(r.method) || r.websocket {
                 let host = r.host.unwrap_or("");
                 let ok = r.origin.map(|o| o == format!("http://{host}") || o == format!("https://{host}")).unwrap_or(false);
                 if !ok {
@@ -256,7 +260,7 @@ mod tests {
     use super::*;
 
     fn req<'a>(method: &'a str, path: &'a str) -> Req<'a> {
-        Req { method, path, authorization: None, actor_header: None, cookie: None, origin: None, host: Some("127.0.0.1:7878"), sec_fetch_site: None }
+        Req { method, path, authorization: None, actor_header: None, cookie: None, origin: None, host: Some("127.0.0.1:7878"), sec_fetch_site: None, websocket: false }
     }
 
     #[test]
@@ -318,6 +322,26 @@ mod tests {
         assert!(matches!(authenticate(&t, &w), AuthOutcome::Forbidden(_)));
         w.origin = Some("http://127.0.0.1:7878");
         assert!(matches!(authenticate(&t, &w), AuthOutcome::Ok(_)));
+
+        // A WebSocket (attach) is a GET that acts: Origin checked like a POST.
+        let mut ws = req("GET", "/api/cm/tasks/a/attach");
+        ws.cookie = Some(&c);
+        ws.websocket = true;
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Forbidden(_)), "no Origin");
+        ws.origin = Some("http://evil.example");
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Forbidden(_)), "cross-site WebSocket hijacking");
+        ws.origin = Some("http://127.0.0.1:7878");
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Ok(_)));
+        ws.sec_fetch_site = Some("cross-site");
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Forbidden(_)));
+        let mut ws = req("GET", "/api/cm/tasks/a/attach");
+        ws.websocket = true;
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Unauthenticated), "no token, no cookie");
+        let bearer = format!("Bearer {}", t.admin);
+        ws.authorization = Some(&bearer);
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Ok(_)), "the CLI: bearer token, no Origin");
+        ws.host = Some("evil.example:7878");
+        assert!(matches!(authenticate(&t, &ws), AuthOutcome::Forbidden(_)), "Host allowlist");
 
         let rotated = rotate_token(dir.path(), "admin").unwrap();
         let t2 = Tokens::load(dir.path()).unwrap();

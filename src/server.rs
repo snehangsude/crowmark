@@ -101,6 +101,12 @@ fn deny(code: StatusCode, detail: &str) -> Response {
     r
 }
 
+/// A WebSocket handshake (by either header, so neither can be left out to dodge the check).
+fn is_websocket(h: &HeaderMap) -> bool {
+    h.contains_key(header::SEC_WEBSOCKET_KEY)
+        || h.get_all(header::UPGRADE).iter().any(|v| v.to_str().map(|s| s.to_ascii_lowercase().contains("websocket")).unwrap_or(true))
+}
+
 /// Every request passes here: who is it, and may they do this?
 async fn gate(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
@@ -113,6 +119,7 @@ async fn gate(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response 
         origin: header_str(h, header::ORIGIN),
         host: host_header(h),
         sec_fetch_site: h.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+        websocket: is_websocket(h),
     };
     match auth::authenticate(&ctx.tokens, &r) {
         AuthOutcome::Public => next.run(req).await,

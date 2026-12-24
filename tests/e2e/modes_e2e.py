@@ -229,6 +229,90 @@ def started_in(tree):
     return wait_for(find, f"session in {tree}")
 
 
+class Pty:
+    """A program in a pseudo-terminal of its own (as in a terminal window): the
+    test types into it and reads what it draws."""
+
+    def __init__(self, argv, env, rows=24, cols=80):
+        import pty
+        pid, fd = pty.fork()
+        if pid == 0:  # the child: its terminal's size first, as a window has one
+            try:
+                self._winsz(0, rows, cols)
+                os.execve(argv[0], argv, env)
+            finally:
+                os._exit(127)
+        self.pid, self.fd, self.out, self.code = pid, fd, b"", None
+
+    @staticmethod
+    def _winsz(fd, rows, cols):
+        import fcntl, struct, termios
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def resize(self, rows, cols):
+        self._winsz(self.fd, rows, cols)
+
+    def _pump(self, wait=0.1):
+        import select
+        r, _, _ = select.select([self.fd], [], [], wait)
+        if r:
+            try:
+                d = os.read(self.fd, 65536)
+            except OSError:
+                d = b""
+            self.out += d
+            return bool(d)
+        return True
+
+    def expect(self, what, timeout=20.0):
+        what = what.encode() if isinstance(what, str) else what
+        end = time.time() + timeout
+        while what not in self.out and time.time() < end:
+            if not self._pump() and self.exited() is not None:
+                break
+        assert what in self.out, f"{what!r} never showed; got {self.out[-1500:]!r}"
+
+    def type(self, b):
+        os.write(self.fd, b.encode() if isinstance(b, str) else b)
+
+    def exited(self):
+        if self.code is None:
+            pid, st = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.code = os.waitstatus_to_exitcode(st)
+        return self.code
+
+    def wait(self, timeout=20.0):
+        end = time.time() + timeout
+        while self.exited() is None and time.time() < end:
+            self._pump(0.05)
+        while self._pump(0.05) and self.out and time.time() < end + 2:
+            if not os.path.exists(f"/proc/{self.pid}"):
+                break
+        assert self.code is not None, f"still running; got {self.out[-1500:]!r}"
+        return self.code
+
+    def kill(self):
+        if self.exited() is None:
+            os.kill(self.pid, signal.SIGKILL)
+            self.wait(5)
+
+
+def handshake(path, headers):
+    """A raw WebSocket handshake: the HTTP status it gets."""
+    import base64, http.client
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.putrequest("GET", path)
+        for k, v in {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+                     "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(), **headers}.items():
+            c.putheader(k, v)
+        c.endheaders()
+        return c.getresponse().status
+    finally:
+        c.close()
+
+
 results = []
 
 
@@ -1322,6 +1406,102 @@ def main():
         assert call("GET", "/api/cm/stream", token="nope")[0] == 401
         status_is(tid, "awaiting_approval")
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def terminal_attach():  # noqa: C901
+        cfg = ["--config", str(tmp / "crowmark.toml")]
+        e = {**env(), "TERM": "xterm-256color"}
+        attach = lambda card, *a, rows=24, cols=80: Pty([str(BIN), "attach", card, *a, *cfg], e, rows, cols)
+        screen = lambda tid: call("GET", f"/api/cm/tasks/{tid}/screen")[1]
+        tid = planned_and_approved("[m] Attach me", "manual")
+        status_is(tid, "building")
+        wait_for(lambda: "FAKE CLAUDE" in screen(tid).get("text", ""), "session up")
+        path = f"/api/cm/tasks/{tid}/attach?rows=24&cols=80"
+
+        # Who may attach: the admin token, or this host's browser session from this host's page.
+        assert handshake(path, {}) == 401, "no token"
+        assert handshake(path, {"Authorization": "Bearer nope-not-the-token"}) == 401
+        assert handshake(path, {"Authorization": f"Bearer {TOKEN}", "Host": "evil.example"}) == 403, "Host allowlist"
+        req = urllib.request.Request(URL + "/api/session", data=json.dumps({"token": TOKEN}).encode(), method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            cookie = r.headers["Set-Cookie"].split(";")[0]
+        assert handshake(path, {"Cookie": cookie}) == 403, "browser session without an Origin"
+        assert handshake(path, {"Cookie": cookie, "Origin": "http://evil.example"}) == 403, "cross-site WebSocket hijacking"
+        assert handshake(path, {"Cookie": cookie, "Origin": URL, "Sec-Fetch-Site": "cross-site"}) == 403
+        assert handshake(path, {"Cookie": cookie, "Origin": URL}) == 101, "this host's own page may"
+        assert call("GET", path)[0] == 422, "not a WebSocket: refused"
+        bad = tmp / "bad.token"
+        bad.write_text("x" * 64)
+        p = attach(tid, "--token-file", str(bad))
+        assert p.wait() == 2, p.out
+        p.expect("refused the token")
+
+        # Cards without a live terminal session say why.
+        auto = planned_and_approved("[m] Not attachable", "auto")
+        status_is(auto, "ready")
+        p = attach(auto)
+        assert p.wait() == 2
+        p.expect("only a live manual session can be attached")
+        p = attach("nope1234")
+        assert p.wait() == 2
+        p.expect("no task nope1234")
+        r = subprocess.run([str(BIN), "attach", tid, *cfg], env=e, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 2 and "needs a terminal" in r.stderr, r.stderr
+
+        # Attach: the screen as it is, then live; typing goes to the same Claude the browser shows.
+        a = attach(tid, rows=30, cols=100)
+        try:
+            a.expect("FAKE CLAUDE")
+            a.expect("Ctrl+] detaches")
+            wait_for(lambda: (lambda s: s["attached"] == 1 and (s["rows"], s["cols"]) == (30, 100))(screen(tid)), "the session takes the terminal's size")
+            a.type("hello from my terminal\r")
+            a.expect("you said: hello from my terminal")
+            wait_for(lambda: "you said: hello from my terminal" in screen(tid)["text"], "the browser shows it too")
+            assert call("POST", f"/api/cm/tasks/{tid}/send", {"text": "from the browser"})[0] == 200
+            a.expect("you said: from the browser")
+            a.resize(40, 120)
+            wait_for(lambda: (screen(tid)["rows"], screen(tid)["cols"]) == (40, 120), "resize follows the terminal")
+            # Escape sequences (an arrow key) reach the session as typed, not filtered.
+            a.type("\x1b[Aarrow\r")
+            a.expect("you said: \x1b[Aarrow")
+            a.type("\x1d")  # Ctrl+]
+            assert a.wait() == 0, a.out
+            a.expect("detached from card")
+            a.expect("session keeps running")
+        finally:
+            a.kill()
+        t = task(tid)
+        assert t["status"] == "building" and screen(tid)["alive"], t["status"]
+        wait_for(lambda: (lambda s: s["attached"] == 0 and (s["rows"], s["cols"]) == (50, 220))(screen(tid)), "nobody attached: back to the default size")
+        j = journal(tid)
+        ks = [x["kind"] for x in j]
+        assert "session.attached" in ks and "session.detached" in ks, ks
+        att = [(x["actor"], x["data"]["rows"], x["data"]["cols"]) for x in j if x["kind"] == "session.attached"]
+        assert att == [("you", 24, 80), ("cli", 30, 100)], att  # the browser-session handshake above, then the CLI
+        assert [x["data"]["why"] for x in j if x["kind"] == "session.detached"][-1] == "detached", j[-3:]
+        assert not any("hello from my terminal" in json.dumps(x) for x in j), "keystrokes aren't journaled"
+
+        # Again, two at once: both see the same session, and its end.
+        b = attach(tid, rows=24, cols=80)
+        c = attach(tid, rows=24, cols=80)
+        try:
+            b.expect("you said: hello from my terminal")  # the redraw: the screen as it was left
+            c.expect("you said: from the browser")
+            wait_for(lambda: screen(tid)["attached"] == 2, "two attached")
+            b.type("both see this\r")
+            c.expect("you said: both see this")
+            c.type("/exit\r")
+            assert b.wait() == 0 and c.wait() == 0, (b.out[-500:], c.out[-500:])
+            b.expect("Reopen it in Crowmark")
+            c.expect("the session exited")
+        finally:
+            b.kill()
+            c.kill()
+        status_is(tid, "ended")
+        p = attach(tid)
+        assert p.wait() == 2
+        p.expect("has exited: reopen it first")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
 
     @scenario
     def import_from_slot():

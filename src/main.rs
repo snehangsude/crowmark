@@ -1,7 +1,8 @@
 //! crowmark: the board, the sandboxes and the dispatcher between them, in one process.
 //! `serve` runs it; the other commands talk to the running server (same
-//! actions as the UI), except `start` (attaches your terminal), `doctor` and
-//! `service` (runs `serve` in the background at login).
+//! actions as the UI), except `start` (Claude Code in a sandbox, in your
+//! terminal), `doctor` and `service` (runs `serve` in the background at
+//! login). `attach` puts your terminal on a card's live session.
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -88,6 +89,22 @@ enum Cmd {
         /// Which agent sandbox of the crow (default 1, or the card's).
         #[arg(long)]
         agent: Option<u32>,
+    },
+    /// Your terminal on a card's live session (manual, or taken over): the
+    /// same session the browser shows, typing included. Ctrl+] detaches.
+    Attach {
+        card: String,
+        /// The server (default: CROWMARK_URL, else the listen address).
+        #[arg(long)]
+        url: Option<String>,
+        /// Read the admin token from this file (default: CROWMARK_ADMIN_TOKEN,
+        /// else admin.token in the data dir).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Wait for Enter before exiting when the session ends (for a window
+        /// Crowmark opened, which would otherwise close at once).
+        #[arg(long, hide = true)]
+        pause_at_end: bool,
     },
     /// Stop a workspace's sandboxes. Its cards wait until you start it again.
     Stop { workspace: String },
@@ -213,6 +230,17 @@ fn main() {
             }
         }
         Cmd::Start { workspace, card, crow, agent } => start(&Client::new(&cfg), workspace, card, crow, agent),
+        Cmd::Attach { card, url, token_file, pause_at_end } => {
+            let base = url.unwrap_or_else(|| base_url(&cfg));
+            safe_url(&base).unwrap_or_else(|e| die(&e));
+            let token = match token_file {
+                Some(f) => std::fs::read_to_string(&f).map(|s| s.trim().to_string()).ok().filter(|s| s.len() >= 16)
+                    .unwrap_or_else(|| die(&format!("no admin token in {}", f.display()))),
+                None => auth::load_token(&cfg.data_dir, "admin").unwrap_or_else(|e| die(&e)),
+            };
+            let o = crowmark::attach::client::Options { base: base.trim_end_matches('/').to_string(), token, card, pause_at_end };
+            std::process::exit(crowmark::attach::client::run(&o));
+        }
         Cmd::Stop { workspace } => {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/workspaces/{}/stop", enc(&workspace)), None);
             println!("stopped {}", r["stopped"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default());
@@ -257,9 +285,22 @@ struct Client {
     token: String,
 }
 
+/// Where the CLI finds the server: CROWMARK_URL, else the listen address
+/// (one on every interface, as in the Docker image, is reached on loopback).
+fn base_url(cfg: &Config) -> String {
+    if let Some(u) = std::env::var("CROWMARK_URL").ok().filter(|s| !s.is_empty()) {
+        return u;
+    }
+    match cfg.listen.parse::<std::net::SocketAddr>() {
+        Ok(a) if a.ip().is_unspecified() && a.is_ipv4() => format!("http://127.0.0.1:{}", a.port()),
+        Ok(a) if a.ip().is_unspecified() => format!("http://[::1]:{}", a.port()),
+        _ => format!("http://{}", cfg.listen),
+    }
+}
+
 impl Client {
     fn new(cfg: &Config) -> Client {
-        let base = std::env::var("CROWMARK_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("http://{}", cfg.listen));
+        let base = base_url(cfg);
         if let Err(e) = safe_url(&base) {
             die(&e);
         }

@@ -156,6 +156,27 @@ impl App {
         Ok(())
     }
 
+    /// A card's live session that a terminal can attach to (`crowmark
+    /// attach`, Open in terminal): the card and its session id. Anything
+    /// else is refused, saying why.
+    pub async fn attachable(&self, id: &str) -> Result<(Task, String), ApiError> {
+        let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+        let status = format!("{:?}", t.status).to_lowercase();
+        let pane = match (t.status, t.pane.clone()) {
+            (Status::Building, Some(p)) => p,
+            (Status::Building, None) => return Err(ApiError::Conflict(
+                "this card builds on its own (assisted or auto): it has no terminal session. Take over to drive it yourself, then attach".into(), json!({}))),
+            (Status::Ended, _) => return Err(ApiError::Conflict("the card's session has exited: reopen it first (Reopen session)".into(), json!({}))),
+            _ => return Err(ApiError::Conflict(format!(
+                "card is {status}: only a live manual session can be attached (approve it in manual mode, or take over a build)"), json!({}))),
+        };
+        match self.term.pane(&pane).await {
+            Pane::Alive => Ok((t, pane)),
+            Pane::Dead { .. } => Err(ApiError::Conflict("the card's session has exited: reopen it first (Reopen session)".into(), json!({}))),
+            Pane::Gone => Err(ApiError::Conflict("the card's session is gone (Crowmark restarted): reopen it first".into(), json!({}))),
+        }
+    }
+
     /// The session's screen, as text (also works after it exited).
     pub async fn screen(&self, id: &str, lines: u32) -> Result<Value, ApiError> {
         let t = self.task_in(id, &[Status::Building, Status::Ended])?;
@@ -165,7 +186,9 @@ impl App {
             return Err(ApiError::NotFound("the session is gone (Crowmark restarted): reopen to continue it".into()));
         }
         let text = self.term.capture(&pane, lines.clamp(10, 5000)).await.map_err(ApiError::Internal)?;
-        Ok(json!({"text": text, "alive": state == Pane::Alive, "status": t.status}))
+        let (rows, cols) = self.term.size(&pane).unwrap_or((crate::term::ROWS, crate::term::COLS));
+        // Terminals attached (`crowmark attach`) and the size they gave it.
+        Ok(json!({"text": text, "alive": state == Pane::Alive, "status": t.status, "rows": rows, "cols": cols, "attached": self.term.viewers(&pane)}))
     }
 
     pub async fn reopen(self: &Arc<Self>, id: &str) -> Result<Value, ApiError> {

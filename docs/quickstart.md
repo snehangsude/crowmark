@@ -52,7 +52,7 @@ Your repo itself isn't touched.
 
 Coming from the slot tool? Choose **Import from slot** in Add project (or
 `crowmark add --import ~/my-slot`). Crowmark only reads that folder and
-makes a project of its own from its `sandbox.toml` and hooks.
+makes a project of its own from its `sandbox.toml`, hooks and `.env.agents`.
 
 ## 4. Make a card and plan it
 

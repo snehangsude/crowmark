@@ -80,7 +80,23 @@ own board projects (`<name>-c<N>/<repo>`).
 Crow N's sandboxes are `crow-<prefix>-<N>-<agent>`. Crowmark creates agent 1;
 any `crow-<prefix>-<N>-<n>` you create yourself (`sbx create`) is used too.
 Hooks get `CROW_ROOT`, `CROW_NUM`, `CROW_DIR`, `CROW_PREFIX`, `CROW_MODE`,
-`CROW_PHASE` and, after the sandbox exists, `CROW_SANDBOX`.
+`CROW_PHASE` and, after the sandbox exists, `CROW_SANDBOX`; each also as
+`SLOT_*` with the same value (`SLOT_ROOT`, `SLOT_NUM`, …), for hooks written
+for the slot tool. Values in the project folder's `.env.agents` are set too
+(the variables above win).
+
+Secret files go into each crow's clones (private to you, 0600) when the crow
+is made:
+
+```toml
+[[project.secrets]]
+host = ".env.agents"   # on your machine: relative to the project folder, or absolute
+clone = ".env"         # where it goes in the clone (relative)
+```
+
+`slot = ".env"` (the slot tool's name for `clone`) is read the same way;
+Crowmark writes `clone`. By convention the host file is a redacted copy
+(`*.agents`): agents can read everything in their clone.
 
 ### Coming from the slot tool
 
@@ -96,9 +112,10 @@ crowmark serve --import ~/my-slot          # the same, on the way up (skipped on
 Crowmark only **reads** the slot folder: it never writes, creates, renames or
 deletes anything in it. It makes `~/crowmark/<prefix>/` with a `crow.toml`
 from the sandbox.toml (repo and secret paths made absolute, so they still
-point where they did) and a copy of its `hooks/`, then crow 1 like a new
-project (clones, secrets, hooks, sandbox). Imported hooks still get the
-`SLOT_*` variables they were written for. The slot folder's clones, worktrees
+point where they did; `slot =` becomes `clone =`), a copy of its `hooks/`
+and of its root `.env.agents` (the redacted values, private to you), then
+crow 1 like a new project (clones, secrets, hooks, sandbox). Imported hooks
+still get the `SLOT_*` variables they were written for. The slot folder's clones, worktrees
 and sandboxes stay as they are and aren't used. Crowmark remembers the import
 (`workspaces.json` in the data dir); importing the same folder again is
 refused.

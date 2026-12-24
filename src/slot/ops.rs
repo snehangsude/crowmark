@@ -267,7 +267,7 @@ pub fn clone_project(root: &Path, crow: u32, p: &ProjectSpec, log: &mut dyn FnMu
     })?;
     for (secret, copied) in copied {
         if copied {
-            log(format!("copied secret {} → {}/{}", secret.host.display(), p.name, secret.slot.display()));
+            log(format!("copied secret {} → {}/{}", secret.host.display(), p.name, secret.dest.display()));
         } else {
             log(format!("secret file missing, skipped: {}", secret.host.display()));
         }

@@ -15,9 +15,9 @@ pub const MODE_SAFE: &str = "safe";
 pub struct Secret {
     /// On the host, relative to the root or absolute.
     pub host: PathBuf,
-    /// Inside the crow's clone; always relative. (The TOML key is `slot`,
-    /// as in the slot tool's sandbox.toml.)
-    pub slot: PathBuf,
+    /// Where it goes inside the crow's clone; always relative. The TOML key
+    /// is `clone`; `slot` (the slot tool's name for it) is read as the same.
+    pub dest: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +60,7 @@ fn vstr(v: &Value) -> String {
 impl ProjectSpec {
     pub fn env_secret(&self) -> Option<&Secret> {
         self.secrets.iter().find(|s| {
-            let n = s.slot.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let n = s.dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
             n == ".env" || n.starts_with(".env.")
         })
     }
@@ -83,24 +83,32 @@ impl ProjectSpec {
         };
         let mut secrets = Vec::new();
         if let Some(e) = t.get("env").map(vstr).filter(|s| !s.is_empty()) {
-            secrets.push(Secret { host: expand_user(&e), slot: PathBuf::from(".env") });
+            secrets.push(Secret { host: expand_user(&e), dest: PathBuf::from(".env") });
         }
         if let Some(arr) = t.get("secrets").and_then(Value::as_array) {
             for (si, s) in arr.iter().enumerate() {
                 let st = s.as_table().ok_or_else(|| format!("project[{idx}].secrets[{si}] must be a table"))?;
-                let host = st.get("host").map(vstr).ok_or_else(|| format!("project[{idx}].secrets[{si}] missing 'host'"))?;
-                let slot = st.get("slot").map(vstr).ok_or_else(|| format!("project[{idx}].secrets[{si}] missing 'slot'"))?;
-                let (host, slot) = (host.trim().to_string(), slot.trim().to_string());
-                if host.is_empty() || slot.is_empty() {
+                let host = st.get("host").map(vstr).ok_or_else(|| format!("project[{idx}].secrets[{si}] missing 'host' (the file on your machine)"))?;
+                // `clone` (the path in the crow's clone); `slot` is the slot tool's name for it.
+                let dest = match (st.get("clone").map(vstr), st.get("slot").map(vstr)) {
+                    (Some(c), Some(s)) if c.trim() != s.trim() => {
+                        return Err(format!("project[{idx}].secrets[{si}] has both 'clone' and 'slot' (an older name for it), and they differ: keep 'clone'"));
+                    }
+                    (Some(c), _) => c,
+                    (None, Some(s)) => s,
+                    (None, None) => return Err(format!("project[{idx}].secrets[{si}] missing 'clone' (where the file goes in the clone, e.g. clone = \".env\")")),
+                };
+                let (host, dest) = (host.trim().to_string(), dest.trim().to_string());
+                if host.is_empty() || dest.is_empty() {
                     return Err(format!("project[{idx}].secrets[{si}] has empty path(s)"));
                 }
                 // Relative to the clone on every OS: no root (`/x`, `\\x`), no drive (`C:x`).
-                let rooted = slot.starts_with('/') || slot.starts_with('\\') || slot.as_bytes().get(1) == Some(&b':');
-                let slot = PathBuf::from(slot);
-                if rooted || slot.is_absolute() {
-                    return Err(format!("project[{idx}].secrets[{si}].slot must be relative (got {})", slot.display()));
+                let rooted = dest.starts_with('/') || dest.starts_with('\\') || dest.as_bytes().get(1) == Some(&b':');
+                let dest = PathBuf::from(dest);
+                if rooted || dest.is_absolute() {
+                    return Err(format!("project[{idx}].secrets[{si}].clone must be a path inside the clone, relative (got {})", dest.display()));
                 }
-                secrets.push(Secret { host: expand_user(&host), slot });
+                secrets.push(Secret { host: expand_user(&host), dest });
             }
         }
         Ok(ProjectSpec { path, name, branch, skills, secrets })
@@ -121,7 +129,7 @@ impl ProjectSpec {
             l.push(String::new());
             l.push("[[project.secrets]]".into());
             l.push(format!("host = {}", q(&s.host.display().to_string())));
-            l.push(format!("slot = {}", q(&s.slot.display().to_string())));
+            l.push(format!("clone = {}", q(&s.dest.display().to_string())));
         }
         l
     }
@@ -220,7 +228,7 @@ branch = "main"
 skills = ["a", " ", "b"]
 [[project.secrets]]
 host = ".env.agents"
-slot = ".env"
+clone = ".env"
 [[project.secrets]]
 host = ".keys/sa.agents.json"
 slot = ".keys/sa.json"
@@ -241,10 +249,13 @@ env = ".env.agents"
         assert_eq!(web.skills.as_deref(), Some(&["a".to_string(), "b".to_string()][..]));
         assert_eq!(web.env_secret().unwrap().host, PathBuf::from(".env.agents"));
         let api = c.project("backend").unwrap();
-        assert_eq!(api.secrets, vec![Secret { host: ".env.agents".into(), slot: ".env".into() }]);
+        assert_eq!(api.secrets, vec![Secret { host: ".env.agents".into(), dest: ".env".into() }]);
+        assert_eq!(web.secrets[1].dest, PathBuf::from(".keys/sa.json"), "`slot =` (the slot tool's key) reads as `clone =`");
         assert!(c.has_legacy_env);
         // render → parse gives the same model (legacy env becomes an explicit secret).
-        let again = SlotConfig::parse(&c.render()).unwrap();
+        let text = c.render();
+        assert!(text.contains("clone = \".keys/sa.json\"") && !text.contains("slot ="), "written as `clone =`: {text}");
+        let again = SlotConfig::parse(&text).unwrap();
         assert_eq!(again.projects, c.projects);
         assert!(!again.has_legacy_env);
     }
@@ -260,9 +271,14 @@ env = ".env.agents"
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\nskills='all'").contains("skills"));
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nslot='/etc/x'").contains("relative"));
         assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nslot='x'").contains("'host'"));
-        for slot in ["/etc/x", "\\\\x", "C:/x", "C:x"] {
-            let t = format!("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nslot='{slot}'");
-            assert!(bad(&t).contains("relative"), "{slot}");
+        assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'").contains("missing 'clone'"));
+        assert!(bad("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nclone='.env'\nslot='.env2'").contains("both 'clone' and 'slot'"));
+        assert!(SlotConfig::parse("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\nclone='.env'\nslot='.env'").is_ok(), "both, the same: fine");
+        for key in ["clone", "slot"] {
+            for dest in ["/etc/x", "\\\\x", "C:/x", "C:x"] {
+                let t = format!("prefix = 'x'\n[[project]]\npath='/a'\n[[project.secrets]]\nhost='h.agents'\n{key}='{dest}'");
+                assert!(bad(&t).contains("relative"), "{key} {dest}");
+            }
         }
         assert!(bad("prefix = [").contains("Could not parse"));
     }

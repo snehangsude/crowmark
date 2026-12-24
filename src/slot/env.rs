@@ -28,7 +28,7 @@ pub fn copy_secrets(p: &ProjectSpec, root: &Path, clone: &Path) -> Result<Vec<(S
             out.push((s.clone(), false));
             continue;
         }
-        let dest = clone.join(&s.slot);
+        let dest = clone.join(&s.dest);
         // The clone's files come from the repo: a committed symlink at
         // `.env` must not make us write your secret somewhere else.
         crate::private::no_symlinks(clone, &dest)?;
@@ -77,8 +77,8 @@ mod tests {
         let clone = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".env.agents"), "K=v\n").unwrap();
         let spec = ProjectSpec { path: "/a".into(), name: "a".into(), branch: None, skills: None, secrets: vec![
-            Secret { host: ".env.agents".into(), slot: ".env".into() },
-            Secret { host: "missing.agents".into(), slot: "deep/x".into() },
+            Secret { host: ".env.agents".into(), dest: ".env".into() },
+            Secret { host: "missing.agents".into(), dest: "deep/x".into() },
         ] };
         let r = copy_secrets(&spec, root.path(), clone.path()).unwrap();
         assert_eq!(r.iter().map(|x| x.1).collect::<Vec<_>>(), vec![true, false]);

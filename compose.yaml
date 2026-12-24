@@ -1,6 +1,6 @@
 # Crowmark in Docker. Sandboxes run on the host through the host's sbx, so:
 #  · the projects folder is mounted at the SAME path inside and out
-#    (sbx on the host mounts slot folders by path);
+#    (sbx on the host mounts crow folders by path);
 #  · the sbx CLI and its socket come from the host (set SBX_BIN / SBX_SOCK).
 # Open http://127.0.0.1:7878 and sign in with:
 #   docker compose exec crowmark crowmark token show
@@ -19,8 +19,8 @@ services:
     volumes:
       - crowmark-data:/data
       - ${HOME}/crowmark:${HOME}/crowmark
-      # Existing slot folders: mount each at its own path, e.g.
-      # - ${HOME}/sandboxes/personal:${HOME}/sandboxes/personal
+      # A slot tool folder to import: mount it at its own path (read-only is fine), e.g.
+      # - ${HOME}/sandboxes/personal:${HOME}/sandboxes/personal:ro
       # Host sbx (unverified: see README "Docker"):
       - ${SBX_BIN:-/usr/local/bin/sbx}:/usr/local/bin/sbx:ro
       - ${SBX_SOCK:-/run/sbx}:${SBX_SOCK:-/run/sbx}

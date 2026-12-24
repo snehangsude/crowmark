@@ -1,13 +1,13 @@
 # Optional. Copy to crowmark.toml and edit; `crowmark check` validates it.
-# Without it, `crowmark serve` uses the defaults below, the projects you add
-# in the UI, and any sandbox.toml it's run next to (or given with --sandbox).
+# Without it, `crowmark serve` uses the defaults below and the projects you
+# add in the UI or with `crowmark add`.
 
 listen = "127.0.0.1:7878"        # loopback only; env CROWMARK_LISTEN
 data_dir = "/home/me/.local/share/crowmark"   # board, journal, token; env CROWMARK_DATA
 poll_ms = 2000                   # fallback tick; board changes wake the dispatcher at once
 
 [defaults]
-projects_dir = "/home/me/crowmark"   # where "Add project" puts new repos; env CROWMARK_PROJECTS
+projects_dir = "/home/me/crowmark"   # where "Add project" (and imports) put project folders; env CROWMARK_PROJECTS
 mode = "assisted"                # offered first on the approval card: manual | assisted | auto
 plan_dollars = 1.0               # cap for the read-only planning run
 plan_minutes = 15
@@ -22,11 +22,13 @@ dollars = 0.25                   # cap per look
 
 # Workspaces here are fixed (their mode cap can't be changed in the UI).
 # Ones added in the UI live in workspaces.json in the data dir.
+# Each is one crow of a Crowmark project folder (made by Add project or
+# `crowmark add`; a folder of the slot tool needs importing first).
 [[workspace]]
 id = "personal"
-slot_root = "/home/me/slots/personal"   # folder with sandbox.toml, or the file itself
-slot = 1
+root = "/home/me/crowmark/personal"   # project folder with crow.toml, or the file itself
+crow = 1                         # which crow (crow-1/, sandboxes crow-<prefix>-1-<n>); default 1
 mode_cap = "auto"                # highest mode allowed; terraform always drops to manual
-# base_ref = "main"              # default: the project's branch in sandbox.toml, else the clone's
+# base_ref = "main"              # default: the project's branch in crow.toml, else the clone's
 memory = { total_gb = 4.0, base_gb = 0.8, per_session_gb = 0.6, limit_gb = 3.4, max_sessions = 4 }
-# projects = { "<board project id>" = "<sandbox.toml project name>" }   # default: matched by name
+# projects = { "<board project id>" = "<crow.toml project name>" }   # default: matched by name

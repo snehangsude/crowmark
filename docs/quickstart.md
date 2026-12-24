@@ -46,11 +46,13 @@ for 30 days.
 ## 3. Add a project
 
 **Add project** (top right) → give the path to a git repo on your machine.
-Crowmark clones it into `~/crowmark/<name>/`, writes a `sandbox.toml` there
-and creates a sandbox for it. Your repo itself isn't touched.
+Crowmark makes a project folder `~/crowmark/<name>/` with a `crow.toml`,
+clones your repo into its crow 1 (`crow-1/`) and creates a sandbox for it.
+Your repo itself isn't touched.
 
-Already have a slot folder with a `sandbox.toml`? Run `crowmark serve` in
-that folder instead, or choose **Existing slot folder** in Add project.
+Coming from the slot tool? Choose **Import from slot** in Add project (or
+`crowmark add --import ~/my-slot`). Crowmark only reads that folder and
+makes a project of its own from its `sandbox.toml` and hooks.
 
 ## 4. Make a card and plan it
 

@@ -28,12 +28,15 @@ macOS and Windows.
 - **Your repo is only changed by Push branch.** Don't add code that writes to
   the user's repositories any other way.
 - **Host git never reads a worktree.** Anything that checks out files or
-  reads uncommitted changes in a slot runs inside the sandbox
-  (`slot::ops::Shell`). On the host, use `slot::git` (hardened) for commits
+  reads uncommitted changes in a crow runs inside the sandbox
+  (`slot::ops::Shell`; the module keeps the name of the tool Crowmark grew
+  out of). On the host, use `slot::git` (hardened) for commits
   and refs only.
 - Agent output is untrusted: escape it in the UI (`E()`/`A()`, or `MD()` for
   markdown), quote it for shells (`sbx::shell_quote`), validate names before
   passing them to git (`git::valid_branch`).
+- **Never write in a slot folder.** Import from slot only reads it (see
+  `import.rs` and its test).
 - New behaviour comes with a test: a unit test, or a scenario in
   `tests/e2e/modes_e2e.py` (the fake `claude` is steered by tags in card
   titles, see its docstring).

@@ -22,15 +22,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run Crowmark (board, dispatcher, web UI). Run it in an existing slot
-    /// folder (or pass --sandbox) to use that sandbox.toml as it is.
+    /// Run Crowmark (board, dispatcher, web UI).
     Serve {
-        /// An existing slot folder or its sandbox.toml. Repeatable.
+        /// Import a folder of the slot tool (or its sandbox.toml) on the way:
+        /// read only, made into a project of Crowmark's own. Repeatable;
+        /// skipped if it's already imported.
         #[arg(long)]
-        sandbox: Vec<PathBuf>,
-        /// Which slot of it (default: its lowest).
-        #[arg(long)]
-        slot: Option<u32>,
+        import: Vec<PathBuf>,
         /// Append output to this file instead (the Windows service uses it).
         #[arg(long)]
         log_file: Option<PathBuf>,
@@ -40,23 +38,26 @@ enum Cmd {
         #[command(subcommand)]
         op: ServiceOp,
     },
-    /// Add a project: a git repo (creates its sandbox), or --sandbox for an existing slot folder.
+    /// Add a project: a git repo (its own folder and sandbox), a repo into a
+    /// workspace (--to), another crow (--to ws --new-crow), or --import a
+    /// folder of the slot tool.
     Add {
         /// Path to a git repository.
         repo: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
-        /// Add the repo to this existing workspace (same sandbox) instead.
+        /// Add the repo to this existing workspace (every crow of its project) instead.
         #[arg(long = "to")]
         workspace: Option<String>,
+        /// With --to and no repo: add another crow (its own clones and sandbox) to that project.
+        #[arg(long, requires = "workspace", conflicts_with_all = ["repo", "import"])]
+        new_crow: bool,
         /// Sandbox memory for a new project.
         #[arg(long)]
         memory: Option<String>,
-        /// An existing slot folder or sandbox.toml.
-        #[arg(long)]
-        sandbox: Option<PathBuf>,
-        #[arg(long)]
-        slot: Option<u32>,
+        /// A folder of the slot tool (or its sandbox.toml) to import. Only read.
+        #[arg(long, conflicts_with_all = ["repo", "workspace", "name", "memory"])]
+        import: Option<PathBuf>,
     },
     /// Projects, sandboxes and cards in flight.
     Status,
@@ -81,7 +82,10 @@ enum Cmd {
         workspace: Option<String>,
         #[arg(long)]
         card: Option<String>,
-        /// Which agent sandbox of the slot (default 1, or the card's).
+        /// Which crow of the workspace's project (default: the workspace's own).
+        #[arg(long, conflicts_with = "card")]
+        crow: Option<u32>,
+        /// Which agent sandbox of the crow (default 1, or the card's).
         #[arg(long)]
         agent: Option<u32>,
     },
@@ -104,14 +108,7 @@ enum Cmd {
 enum ServiceOp {
     /// Start it now and at every login (again: updates it). Linux: systemd
     /// user unit; macOS: LaunchAgent; Windows: Task Scheduler.
-    Install {
-        /// An existing slot folder or its sandbox.toml, as for serve. Repeatable.
-        #[arg(long)]
-        sandbox: Vec<PathBuf>,
-        /// Which slot of it, as for serve.
-        #[arg(long)]
-        slot: Option<u32>,
-    },
+    Install,
     /// Stop it and remove it.
     Uninstall,
     /// Is it installed and running, and where.
@@ -139,13 +136,13 @@ fn main() {
     let explicit = std::env::var_os("CROWMARK_CONFIG").is_some() || std::env::args().any(|a| a == "--config" || a == "-c" || a.starts_with("--config="));
     let cfg = Config::load_or_default(&cli.config, !explicit).unwrap_or_else(|e| die(&e));
     match cli.cmd {
-        Cmd::Serve { sandbox, slot: slot_n, .. } => serve(cfg, sandbox, slot_n),
+        Cmd::Serve { import, .. } => serve(cfg, import),
         Cmd::Service { op } => {
             let r = match op {
-                ServiceOp::Install { sandbox, slot } => {
+                ServiceOp::Install => {
                     // The settings file in use, if any, goes with it (the service doesn't start in this folder).
                     let config = cli.config.exists().then(|| cli.config.clone());
-                    service::install(&cfg, &service::Install { config, sandboxes: sandbox, slot })
+                    service::install(&cfg, &service::Install { config })
                 }
                 ServiceOp::Uninstall => service::uninstall(&cfg),
                 ServiceOp::Status => service::status(&cfg),
@@ -163,14 +160,23 @@ fn main() {
                 eprintln!("crowmark: rotated; restart the server to use it");
             }
         }
-        Cmd::Add { repo, name, workspace, memory, sandbox, slot } => {
+        Cmd::Add { repo, name, workspace, new_crow, memory, import } => {
             let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
-            let body = json!({"repo": repo.map(abs), "name": name, "workspace": workspace, "memory": memory, "sandbox": sandbox.map(abs), "slot": slot});
-            if body["repo"].is_null() && body["sandbox"].is_null() {
-                die("give a repo path, or --sandbox <slot folder>");
+            if repo.is_none() && import.is_none() && !new_crow {
+                die("give a repo path, --to <workspace> --new-crow, or --import <slot folder>");
             }
+            let c = Client::new(&cfg);
+            if let Some(i) = &import {
+                // Said plainly rather than as a 409 after the fact.
+                let (src, _) = crowmark::import::read_source(&abs(i.clone())).unwrap_or_else(|e| die(&e));
+                let p = c.call("GET", "/api/cm/projects", None);
+                if let Some(w) = p["workspaces"].as_array().into_iter().flatten().find(|w| w["imported_from"].as_str() == src.to_str()) {
+                    die(&format!("{} is already imported, as workspace {}", src.display(), w["id"].as_str().unwrap_or("?")));
+                }
+            }
+            let body = json!({"repo": repo.map(abs), "name": name, "workspace": workspace, "new_crow": new_crow, "memory": memory, "import": import.map(abs)});
             eprintln!("crowmark: adding (creating a sandbox can take a minute)…");
-            let r = Client::new(&cfg).call("POST", "/api/cm/projects", Some(body));
+            let r = c.call("POST", "/api/cm/projects", Some(body));
             for l in r["log"].as_array().into_iter().flatten() {
                 println!("  {}", l.as_str().unwrap_or(""));
             }
@@ -206,7 +212,7 @@ fn main() {
                 print!("{}", r["diff"].as_str().unwrap_or(""));
             }
         }
-        Cmd::Start { workspace, card, agent } => start(&Client::new(&cfg), workspace, card, agent),
+        Cmd::Start { workspace, card, crow, agent } => start(&Client::new(&cfg), workspace, card, crow, agent),
         Cmd::Stop { workspace } => {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/workspaces/{}/stop", enc(&workspace)), None);
             println!("stopped {}", r["stopped"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default());
@@ -289,7 +295,7 @@ fn status(c: &Client) {
         println!("No projects yet: `crowmark add <repo>` (or Add project in the UI).");
     }
     for w in p["workspaces"].as_array().into_iter().flatten() {
-        println!("{}  (slot {}, cap {}, {}){}", w["id"].as_str().unwrap_or(""), w["slot"], w["mode_cap"].as_str().unwrap_or(""), w["slot_root"].as_str().unwrap_or(""),
+        println!("{}  (crow {}, cap {}, {}){}", w["id"].as_str().unwrap_or(""), w["crow"], w["mode_cap"].as_str().unwrap_or(""), w["root"].as_str().unwrap_or(""),
             if w["held"] == true { "  sandbox stopped: `crowmark start-sandbox` to continue" } else { "" });
         for a in w["agents"].as_array().into_iter().flatten() {
             println!("  sandbox {:<24} {:<10} {} of ours, {} others", a["sandbox"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""), a["running"], a["external"]);
@@ -311,7 +317,7 @@ fn status(c: &Client) {
     }
 }
 
-fn start(c: &Client, workspace: Option<String>, card: Option<String>, agent: Option<u32>) {
+fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Option<u32>, agent: Option<u32>) {
     let p = c.call("GET", "/api/cm/projects", None);
     let (ws_id, tree, card_sandbox) = match &card {
         Some(id) => {
@@ -321,15 +327,21 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, agent: Opt
         }
         None => (workspace.clone().unwrap_or_else(|| die("which workspace? (see `crowmark status`)")), None, None),
     };
-    let w = p["workspaces"].as_array().into_iter().flatten().find(|w| w["id"] == ws_id.as_str()).unwrap_or_else(|| die(&format!("no workspace {ws_id}")));
-    let root = PathBuf::from(w["slot_root"].as_str().unwrap_or(""));
-    let slot_n = w["slot"].as_u64().unwrap_or(1) as u32;
+    let all: Vec<&Value> = p["workspaces"].as_array().into_iter().flatten().collect();
+    let mut w = *all.iter().find(|w| w["id"] == ws_id.as_str()).unwrap_or_else(|| die(&format!("no workspace {ws_id}")));
+    if let Some(n) = crow {
+        // Another crow of the same project.
+        let root = w["root"].clone();
+        w = *all.iter().find(|x| x["root"] == root && x["crow"] == n).unwrap_or_else(|| die(&format!("{ws_id}'s project has no crow {n} (see `crowmark status`)")));
+    }
+    let root = PathBuf::from(w["root"].as_str().unwrap_or(""));
+    let crow_n = w["crow"].as_u64().unwrap_or(1) as u32;
     let sc = slot::config::SlotConfig::load(&root).unwrap_or_else(|e| die(&e));
     let sandbox = match agent {
-        Some(n) => slot::paths::sandbox_name(&sc.prefix, slot_n, n),
-        None => card_sandbox.unwrap_or_else(|| slot::paths::sandbox_name(&sc.prefix, slot_n, 1)),
+        Some(n) => slot::paths::sandbox_name(&sc.prefix, crow_n, n),
+        None => card_sandbox.unwrap_or_else(|| slot::paths::sandbox_name(&sc.prefix, crow_n, 1)),
     };
-    let dir = slot::paths::slot_dir(&root, slot_n);
+    let dir = slot::paths::crow_dir(&root, crow_n);
     std::env::set_current_dir(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
     eprintln!("crowmark: opening {sandbox}{}", tree.as_ref().map(|t| format!(" in trees/{t}")).unwrap_or_default());
     // Agents don't push; Crowmark does.
@@ -363,22 +375,25 @@ fn doctor(cfg: &Config) -> i32 {
     list.extend(workspaces::load_registry(&cfg.data_dir).unwrap_or_default().into_iter().filter(|w| !from_toml.contains(&w.id)));
     let names: Vec<String> = slot::sbx::list().into_iter().filter_map(|s| s.get("sandbox").cloned()).collect();
     for w in &list {
-        let root = workspaces::slot_root_of(&w.slot_root);
-        match slot::config::SlotConfig::load(&root) {
-            Err(e) => check(false, &format!("{}: sandbox.toml", w.id), &e),
+        let root = workspaces::project_root_of(&w.root);
+        match workspaces::load_project(&root) {
+            Err(e) => check(false, &format!("{}: crow.toml", w.id), &e),
             Ok(sc) => {
-                let agent1 = slot::paths::sandbox_name(&sc.prefix, w.slot, 1);
-                check(names.contains(&agent1), &format!("{}: sandbox {agent1}", w.id), "it doesn't exist: re-add the project, or create it with the slot tool");
+                let agent1 = slot::paths::sandbox_name(&sc.prefix, w.crow, 1);
+                check(names.contains(&agent1), &format!("{}: sandbox {agent1}", w.id), "it doesn't exist: add the project again (or remove crow-N and add the crow again)");
                 for p in &sc.projects {
-                    let clone = slot::ops::repo(&root, w.slot, &p.name);
+                    let clone = slot::ops::repo(&root, w.crow, &p.name);
                     check(slot::git::is_git_repo(&clone), &format!("{}: clone of {}", w.id, p.name), &format!("missing {}", clone.display()));
-                    check(slot::git::is_git_repo(&p.path), &format!("{}: your repo {}", w.id, p.path.display()), "pull and push use it: check the path in sandbox.toml");
+                    check(slot::git::is_git_repo(&p.path), &format!("{}: your repo {}", w.id, p.path.display()), "pull and push use it: check the path in crow.toml");
                 }
             }
         }
     }
     if list.is_empty() {
         println!("· no projects yet: `crowmark add <repo>` once the server runs");
+        if let Some(f) = std::env::current_dir().ok().and_then(|d| slot::paths::find_slot_folder(&d)) {
+            println!("· {} is a folder of the slot tool: `crowmark add --import {}` to make a project of it", f.display(), f.display());
+        }
     }
     if bad == 0 { 0 } else { 1 }
 }
@@ -391,16 +406,16 @@ fn can_write(dir: &Path) -> bool {
 }
 
 #[tokio::main]
-async fn serve(mut cfg: Config, sandboxes: Vec<PathBuf>, slot_n: Option<u32>) {
+async fn serve(mut cfg: Config, imports: Vec<PathBuf>) {
     let listen = cfg.listen.clone();
     std::fs::create_dir_all(&cfg.data_dir).unwrap_or_else(|e| die(&format!("{}: {e}", cfg.data_dir.display())));
     let tokens = Arc::new(auth::Tokens::load(&cfg.data_dir).unwrap_or_else(|e| die(&e)));
     let store = board::store::Store::open(&cfg.data_dir.join("board.db")).unwrap_or_else(|e| die(&e.to_string()));
 
-    // Workspaces: crowmark.toml, then ones added before (workspaces.json), then
-    // --sandbox (or the slot folder we're started in). New ones are remembered.
+    // Workspaces: crowmark.toml, then ones added before (workspaces.json).
+    // --import adds one below, once the server is set up.
     for w in cfg.workspaces.iter_mut() {
-        w.slot_root = workspaces::slot_root_of(&w.slot_root);
+        w.root = workspaces::project_root_of(&w.root);
     }
     let mut list = cfg.workspaces.clone();
     for w in workspaces::load_registry(&cfg.data_dir).unwrap_or_else(|e| die(&e)) {
@@ -408,42 +423,11 @@ async fn serve(mut cfg: Config, sandboxes: Vec<PathBuf>, slot_n: Option<u32>) {
             list.push(w);
         }
     }
-    let mut sources = sandboxes;
-    if sources.is_empty() && list.is_empty() {
-        if let Some(root) = std::env::current_dir().ok().and_then(|d| slot::paths::find_project_root(&d).ok()) {
-            sources.push(root);
+    if imports.is_empty() && list.is_empty() {
+        if let Some(f) = std::env::current_dir().ok().and_then(|d| slot::paths::find_slot_folder(&d)) {
+            eprintln!("crowmark: {} is a folder of the slot tool. Crowmark doesn't use it as it is: import it (read only) with `crowmark serve --import {}`, or Add project → Import from slot",
+                f.display(), f.display());
         }
-    }
-    for s in &sources {
-        // Already have a slot in this folder and none was named: keep using it
-        // (a restart mustn't make a new slot each time).
-        if slot_n.is_none() {
-            if let Some(w) = workspaces::for_root(&list, s) {
-                eprintln!("crowmark: {} is workspace {:?} (slot {})", workspaces::slot_root_of(s).display(), w.id, w.slot);
-                continue;
-            }
-        }
-        let ws = workspaces::from_sandbox(s, slot_n).unwrap_or_else(|e| die(&e));
-        let same = list.iter().find(|w| w.slot_root.canonicalize().ok().as_deref() == Some(ws.slot_root.as_path()) && w.slot == ws.slot);
-        if let Some(w) = same {
-            eprintln!("crowmark: {} is already workspace {:?}", ws.slot_root.join("sandbox.toml").display(), w.id);
-            continue;
-        }
-        if list.iter().any(|w| w.id == ws.id) {
-            die(&format!("workspace {:?} is already defined", ws.id));
-        }
-        let sd = slot::paths::slot_dir(&ws.slot_root, ws.slot);
-        if !sd.exists() {
-            // A slot that doesn't exist yet: make it (clones, secrets, hooks, sandbox).
-            eprintln!("crowmark: slot {} doesn't exist yet in {}: creating it", ws.slot, ws.slot_root.display());
-            let sc = slot::config::SlotConfig::load(&ws.slot_root).unwrap_or_else(|e| die(&e));
-            if let Err(e) = slot::ops::create_slot(&ws.slot_root, &sc, ws.slot, &mut |l| eprintln!("crowmark: {l}")) {
-                let _ = std::fs::remove_dir_all(&sd);
-                die(&format!("couldn't create slot {}: {e}", ws.slot));
-            }
-        }
-        eprintln!("crowmark: using {} as workspace {:?} (slot {})", ws.slot_root.join("sandbox.toml").display(), ws.id, ws.slot);
-        list.push(ws);
     }
     for line in workspaces::map_projects(&mut list, &store).unwrap_or_else(|e| die(&e)) {
         eprintln!("crowmark: {line}");
@@ -454,6 +438,25 @@ async fn serve(mut cfg: Config, sandboxes: Vec<PathBuf>, slot_n: Option<u32>) {
 
     let board = Arc::new(board::Board::new(store));
     let app = App::new(cfg, board.clone(), list).unwrap_or_else(|e| die(&e));
+    // Before listening: once it answers, the import is done.
+    for i in &imports {
+        let i = std::path::absolute(i).unwrap_or_else(|_| i.clone());
+        if let Some(id) = app.imported_as(&i) {
+            eprintln!("crowmark: {} is already imported, as workspace {id:?}", i.display());
+            continue;
+        }
+        eprintln!("crowmark: importing {} (creating a sandbox can take a minute)…", i.display());
+        let req = crowmark::projects::AddProject { import: Some(i.clone()), ..Default::default() };
+        match app.add_project(req, "cli").await {
+            Ok(r) => {
+                for l in r["log"].as_array().into_iter().flatten() {
+                    eprintln!("crowmark: {}", l.as_str().unwrap_or(""));
+                }
+                eprintln!("crowmark: imported {} as workspace {:?}", i.display(), r["workspace"].as_str().unwrap_or("?"));
+            }
+            Err(e) => die(&format!("import {}: {}", i.display(), e.message())),
+        }
+    }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(&format!("bind {listen}: {e}")));
     eprintln!("crowmark: listening on http://{listen}  (sign in with `crowmark token show`)");
     app.refresh_agents(true).await;

@@ -56,7 +56,7 @@ await step('login', async () => {
 await step('top bar', async () => {
   const top = await page.textContent('#top');
   check('project picker shows the project', (await page.locator('#proj option:checked').textContent()).includes('webapp'));
-  check('the slot\'s sandboxes are shown', top.includes('e2e-1-1'), top);
+  check('the crow\'s sandboxes are shown', top.includes('crow-e2e-1-1'), top);
   check('Update and Stop sandbox are there', await page.locator('#top [data-act=pull]').count() === 1 && await page.locator('#top [data-act=stop]').count() === 1);
   check('mode cap from crowmark.toml is read-only', top.includes('cap auto') && await page.locator('#top select[data-act=cap]').count() === 0, top);
   await page.click('#top [data-act=pull]');
@@ -306,7 +306,8 @@ await step('master agent does not cover the card', async () => {
 await step('add project', async () => {
   await page.click('#add-btn');
   await page.waitForSelector('dialog#add[open]');
-  await page.click('[data-act=add-kind][data-kind=slot]');
+  await page.click('[data-act=add-kind][data-kind=import]');
+  check('Import from slot says the slot folder is only read', (await page.textContent('dialog#add')).includes('Crowmark only reads it'));
   await page.click('#add-go');
   await page.waitForSelector('dialog#add .warn');
   check('empty path refused in the dialog', (await page.textContent('dialog#add .warn')).length > 3);
@@ -314,7 +315,7 @@ await step('add project', async () => {
   await page.fill('#ap-repo', IDS.newrepo);
   await page.click('#add-go');
   await page.waitForSelector('dialog#add .pre', { timeout: 30000 });
-  check('sandbox created, log shown', (await page.textContent('dialog#add .pre')).includes('creating sandbox uishop-1-1'));
+  check('sandbox created, log shown', (await page.textContent('dialog#add .pre')).includes('creating sandbox crow-uishop-1-1'));
   await page.click('[data-act=add-close]');
   await page.waitForFunction(() => [...document.querySelectorAll('#proj option')].some(o => o.textContent.startsWith('uishop')), null, { timeout: 10000 });
   check('new project in the picker', true);

@@ -1,4 +1,4 @@
-//! Headless Claude Code runs in a sandbox (formerly `slot run`).
+//! Headless Claude Code runs in a sandbox.
 //!
 //! - The prompt goes in on stdin, never argv.
 //! - The transcript is written on the host under `<root>/runs/<run_id>/`,
@@ -69,7 +69,7 @@ pub fn read_line_capped(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> 
 
 /// The transcript entry standing in for a dropped overlong line.
 pub fn oversize_placeholder(bytes: usize, max: usize) -> Value {
-    json!({"type": "slot.raw", "text": format!("[crowmark: a {bytes}-byte line was dropped (over the {} MB limit)]", max >> 20)})
+    json!({"type": "crowmark.raw", "text": format!("[crowmark: a {bytes}-byte line was dropped (over the {} MB limit)]", max >> 20)})
 }
 
 pub fn new_run_id(prefix: &str) -> String {
@@ -84,7 +84,7 @@ pub fn valid_run_id(id: &str) -> bool {
 }
 
 pub fn pidfile_path(run_id: &str) -> String {
-    format!("/tmp/slot-run-{run_id}.pid")
+    format!("/tmp/crowmark-run-{run_id}.pid")
 }
 
 pub fn claude_args_for(resume: Option<&str>, extra: &[String]) -> Vec<String> {
@@ -136,7 +136,7 @@ pub struct RunResult {
 pub fn normalise(line: &str) -> Value {
     match serde_json::from_str::<Value>(line) {
         Ok(v) if v.is_object() => v,
-        _ => json!({"type": "slot.raw", "text": line}),
+        _ => json!({"type": "crowmark.raw", "text": line}),
     }
 }
 
@@ -351,7 +351,7 @@ pub fn summarise_event(obj: &Value) -> Option<String> {
             }
             Some(format!("■ {}", bits.join(" · ")))
         }
-        "slot.raw" => obj.get("text").and_then(Value::as_str).map(str::to_string),
+        "crowmark.raw" => obj.get("text").and_then(Value::as_str).map(str::to_string),
         _ => None,
     }
 }
@@ -370,10 +370,10 @@ mod tests {
         let args = claude_args_for(Some("sess"), &["--model".into(), "claude-opus-5-5".into()]);
         assert_eq!(args, ["-p", "--output-format", "stream-json", "--verbose", "--resume", "sess", "--model", "claude-opus-5-5"]);
         let cmd = build_inner_command("r1", Some("trees/a b"), Some(60), &["-p".into()], &[]);
-        assert_eq!(cmd, "set -euo pipefail; cd 'trees/a b'; echo $$ > /tmp/slot-run-r1.pid; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=10 60 claude -p; else exec claude -p; fi");
-        assert_eq!(build_inner_command("r1", None, None, &[], &[]), "set -euo pipefail; echo $$ > /tmp/slot-run-r1.pid; exec claude");
+        assert_eq!(cmd, "set -euo pipefail; cd 'trees/a b'; echo $$ > /tmp/crowmark-run-r1.pid; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=10 60 claude -p; else exec claude -p; fi");
+        assert_eq!(build_inner_command("r1", None, None, &[], &[]), "set -euo pipefail; echo $$ > /tmp/crowmark-run-r1.pid; exec claude");
         let pre = [export_env("A", "x y"), export_env_from_file("T", ".crowmark/r1.token")];
-        assert_eq!(build_inner_command("r1", None, None, &[], &pre), "set -euo pipefail; export A='x y'; export T=\"$(cat .crowmark/r1.token)\"; echo $$ > /tmp/slot-run-r1.pid; exec claude");
+        assert_eq!(build_inner_command("r1", None, None, &[], &pre), "set -euo pipefail; export A='x y'; export T=\"$(cat .crowmark/r1.token)\"; echo $$ > /tmp/crowmark-run-r1.pid; exec claude");
     }
 
     #[test]
@@ -381,11 +381,11 @@ mod tests {
         let a = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": " hi "}, {"type": "tool_use", "name": "Read"}, {"type": "text", "text": "  "}]}});
         assert_eq!(summarise_event(&a).unwrap(), "● hi\n  ↳ Read");
         assert_eq!(summarise_event(&json!({"type": "result", "subtype": "success", "num_turns": 3, "total_cost_usd": 0.123})).unwrap(), "■ success · 3 turns · $0.12");
-        assert_eq!(summarise_event(&json!({"type": "slot.raw", "text": "x"})).unwrap(), "x");
+        assert_eq!(summarise_event(&json!({"type": "crowmark.raw", "text": "x"})).unwrap(), "x");
         assert!(summarise_event(&json!({"type": "system"})).is_none());
         assert!(summarise_event(&json!({"type": "assistant", "message": {"content": []}})).is_none());
-        assert_eq!(normalise("oops"), json!({"type": "slot.raw", "text": "oops"}));
-        assert_eq!(normalise("[1]"), json!({"type": "slot.raw", "text": "[1]"}));
+        assert_eq!(normalise("oops"), json!({"type": "crowmark.raw", "text": "oops"}));
+        assert_eq!(normalise("[1]"), json!({"type": "crowmark.raw", "text": "[1]"}));
     }
 
     #[test]

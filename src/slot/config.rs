@@ -1,6 +1,7 @@
-//! `sandbox.toml` (formerly slot's `config.py`): the workspace's prefix,
-//! mode, memory and projects. Written by hand (small predictable subset);
-//! every rewrite keeps the previous file as `sandbox.toml.bak`.
+//! `crow.toml`: a Crowmark project's prefix, mode, memory and repos. The
+//! same schema as the slot tool's `sandbox.toml` (which `load_file` reads
+//! on import). Written by hand (small predictable subset); every rewrite
+//! keeps the previous file as `crow.toml.bak`.
 
 use std::path::{Path, PathBuf};
 use toml::Value;
@@ -14,7 +15,8 @@ pub const MODE_SAFE: &str = "safe";
 pub struct Secret {
     /// On the host, relative to the root or absolute.
     pub host: PathBuf,
-    /// Inside the slot's clone; always relative.
+    /// Inside the crow's clone; always relative. (The TOML key is `slot`,
+    /// as in the slot tool's sandbox.toml.)
     pub slot: PathBuf,
 }
 
@@ -139,17 +141,22 @@ impl SlotConfig {
         self.projects.iter().find(|p| p.name == name)
     }
 
+    /// The project folder's crow.toml.
     pub fn load(root: &Path) -> Result<SlotConfig, String> {
-        let path = root.join(CONFIG_FILENAME);
+        Self::load_file(&root.join(CONFIG_FILENAME))
+    }
+
+    /// A config file by path (crow.toml, or a slot folder's sandbox.toml on import). Only reads it.
+    pub fn load_file(path: &Path) -> Result<SlotConfig, String> {
         if !path.is_file() {
-            return Err(format!("No {CONFIG_FILENAME} at {}", path.display()));
+            return Err(format!("No {} at {}", path.file_name().and_then(|n| n.to_str()).unwrap_or(CONFIG_FILENAME), path.display()));
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::parse(&text).map_err(|e| if e.starts_with("Could not parse") { format!("{e} ({})", path.display()) } else { e })
     }
 
     pub fn parse(text: &str) -> Result<SlotConfig, String> {
-        let data: toml::Table = text.parse().map_err(|e| format!("Could not parse {CONFIG_FILENAME}: {e}"))?;
+        let data: toml::Table = text.parse().map_err(|e| format!("Could not parse the config: {e}"))?;
         let prefix = data.get("prefix").map(vstr).unwrap_or_default().trim().to_string();
         if prefix.is_empty() {
             return Err("'prefix' is required at the top level".into());
@@ -176,8 +183,8 @@ impl SlotConfig {
 
     pub fn render(&self) -> String {
         let mut l = vec![
-            "# Slot project config (written by Crowmark), safe to edit by hand.".to_string(),
-            "# The previous version is kept as sandbox.toml.bak on every rewrite.".into(),
+            format!("# Crowmark project config ({CONFIG_FILENAME}), safe to edit by hand."),
+            format!("# The previous version is kept as {CONFIG_FILENAME}.bak on every rewrite."),
             String::new(),
             format!("prefix = {}", q(&self.prefix)),
             format!("mode = {}", q(&self.mode)),
@@ -265,10 +272,14 @@ env = ".env.agents"
         let d = tempfile::tempdir().unwrap();
         let c = SlotConfig::parse(OK).unwrap();
         c.save(d.path()).unwrap();
-        assert!(!d.path().join("sandbox.toml.bak").exists());
-        std::fs::write(d.path().join("sandbox.toml"), "# hand edit\n".to_string() + &c.render()).unwrap();
+        assert!(!d.path().join("crow.toml.bak").exists());
+        std::fs::write(d.path().join("crow.toml"), "# hand edit\n".to_string() + &c.render()).unwrap();
         c.save(d.path()).unwrap();
-        assert!(std::fs::read_to_string(d.path().join("sandbox.toml.bak")).unwrap().starts_with("# hand edit"));
+        assert!(std::fs::read_to_string(d.path().join("crow.toml.bak")).unwrap().starts_with("# hand edit"));
         assert_eq!(SlotConfig::load(d.path()).unwrap().projects, c.projects);
+        // A slot folder's sandbox.toml reads the same way.
+        std::fs::write(d.path().join("sandbox.toml"), OK).unwrap();
+        assert_eq!(SlotConfig::load_file(&d.path().join("sandbox.toml")).unwrap().projects, c.projects);
+        assert!(SlotConfig::load_file(&d.path().join("nope.toml")).unwrap_err().contains("No nope.toml"));
     }
 }

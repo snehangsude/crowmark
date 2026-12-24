@@ -52,40 +52,70 @@ Linux, a LaunchAgent on macOS, a Task Scheduler task on Windows.
 **From source** (Rust stable): `cargo build --release`, then use
 `target/release/crowmark` the same way.
 
-Then **Add project** (top right) with a path to a git repo. Crowmark clones it
-into `~/crowmark/<name>/`, writes a `sandbox.toml` and creates the sandbox.
+Then **Add project** (top right) with a path to a git repo. Crowmark makes a
+project folder `~/crowmark/<name>/` with a `crow.toml` and crow 1: a clone of
+your repo and its own sandbox.
 
-**Already have a slot folder** (a `sandbox.toml` with `workspace/slot-N/`)?
-Run Crowmark next to it, or point at it:
+### Projects and crows
 
-```bash
-cd ~/my-slot && crowmark serve
-crowmark serve --sandbox ~/my-slot/sandbox.toml --slot 2
-crowmark service install --sandbox ~/my-slot/sandbox.toml --slot 2   # the same, in the background
+A **crow** is one sandbox's worth of working copies: a clone of each of the
+project's repos, the cards' worktrees, and the sandboxes that work in them.
+A project starts with crow 1; add more for more room (`crowmark add --to
+<workspace> --new-crow`, numbered 2, 3, …). Each crow is a workspace: crow 1's
+is named after the project, crow N's `<name>-c<N>`, and its repos get their
+own board projects (`<name>-c<N>/<repo>`).
+
+```text
+~/crowmark/<name>/        (CROWMARK_PROJECTS)
+  crow.toml               prefix, memory, [[project]] repos, branches, skills, secrets
+  hooks/<phase>/          post-clone, post-setup: scripts run when a crow is made
+  runs/                   transcripts of headless runs (outside the sandboxes)
+  crow-1/                 crow 1: mounted into its sandboxes
+    <repo>/               the clone
+    trees/cm-<id>/        one worktree per card
+    tasks/
+  crow-2/ …
 ```
 
-Each project in the sandbox.toml gets a board project of the same name.
-Sandboxes, clones and agent sandboxes (`<prefix>-<slot>-<n>`) are used as they
-are. Crowmark remembers it (`workspaces.json` in the data dir), so later a
-plain `crowmark serve` is enough.
+Crow N's sandboxes are `crow-<prefix>-<N>-<agent>`. Crowmark creates agent 1;
+any `crow-<prefix>-<N>-<n>` you create yourself (`sbx create`) is used too.
+Hooks get `CROW_ROOT`, `CROW_NUM`, `CROW_DIR`, `CROW_PREFIX`, `CROW_MODE`,
+`CROW_PHASE` and, after the sandbox exists, `CROW_SANDBOX`.
 
-A slot number that doesn't exist yet is created for you (its projects
-cloned, secrets copied, hooks run, sandbox made), and the other slots are
-left alone. That's the easy way to keep using slot by hand on slot 1 while
-Crowmark works on slot 2. Don't run slot commands that change a slot
-(stop, rm, pull, push) on the slot Crowmark uses while it's running.
+### Coming from the slot tool
+
+Crowmark grew out of a CLI called `slot`, and keeps to its own folders and
+sandbox names, so the two don't clash. To bring a slot folder over, import
+it: **Add project → Import from slot**, or
+
+```bash
+crowmark add --import ~/my-slot            # the folder, or its sandbox.toml
+crowmark serve --import ~/my-slot          # the same, on the way up (skipped once imported)
+```
+
+Crowmark only **reads** the slot folder: it never writes, creates, renames or
+deletes anything in it. It makes `~/crowmark/<prefix>/` with a `crow.toml`
+from the sandbox.toml (repo and secret paths made absolute, so they still
+point where they did) and a copy of its `hooks/`, then crow 1 like a new
+project (clones, secrets, hooks, sandbox). Imported hooks still get the
+`SLOT_*` variables they were written for. The slot folder's clones, worktrees
+and sandboxes stay as they are and aren't used. Crowmark remembers the import
+(`workspaces.json` in the data dir); importing the same folder again is
+refused.
 
 ## Using it
 
 | You want to | UI | CLI |
 |---|---|---|
-| Add a project (new repo, repo into an existing sandbox, or a slot folder) | Add project | `crowmark add <repo> [--to ws] [--memory 6g]`, `crowmark add --sandbox <dir>` |
+| Add a project (a new repo, or a repo into a workspace: every crow of its project) | Add project | `crowmark add <repo> [--to ws] [--memory 6g]` |
+| Give a project another crow (its own clones and sandbox) | — | `crowmark add --to <ws> --new-crow` |
+| Import a folder of the slot tool | Add project → Import from slot | `crowmark add --import <dir>` |
 | See projects, sandboxes, cards in flight | top bar | `crowmark status` |
 | Bring clones up to date with your repos | Update | `crowmark pull <ws>` (also runs before each plan) |
 | Plan a card | move it to To do | — |
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
 | Send a card's branch to your repo | Push branch (Ready cards) | `crowmark push <card>` |
-| Work in a sandbox yourself | Take over / Open session (in the browser) | `crowmark start <ws> [--card id] [--agent n]` (in your terminal) |
+| Work in a sandbox yourself | Take over / Open session (in the browser) | `crowmark start <ws> [--card id] [--crow n] [--agent n]` (in your terminal) |
 | Stop a project's sandboxes (its cards wait) | Stop sandbox | `crowmark stop <ws>` |
 | Let its cards run again | Start sandbox | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |
@@ -110,7 +140,7 @@ set any part on the approval card. With no time limit, one run still stops
 after 12 hours. Pick a model per step (balloons explain each step).
 The ± figure is a rough estimate against the defaults.
 
-**Agents** of a slot: every `<prefix>-<slot>-<n>` sandbox is used. A card
+**Agents** of a crow: every `crow-<prefix>-<crow>-<n>` sandbox is used. A card
 goes to the one with room and stays there. Sessions you open by hand count
 against the memory limit.
 
@@ -176,8 +206,9 @@ docker compose exec crowmark crowmark token show
 The image holds the binary and git. Sandboxes still run on the
 **host** through the host's `sbx`:
 
-- Mount the projects folder (and any existing slot folders) at the **same
-  path** inside the container. sbx mounts slot folders by path.
+- Mount the projects folder (and any slot folder you import, read-only if
+  you like) at the **same path** inside the container. sbx mounts crow
+  folders by path.
 - Mount the host's `sbx` binary and its socket (`SBX_BIN`, `SBX_SOCK` in
   `compose.yaml`).
 - The port is published on the host's 127.0.0.1 only.
@@ -201,7 +232,7 @@ Optional. `crowmark.example.toml` documents every field.
 | `CROWMARK_CONFIG` | `crowmark.toml` |
 | `CROWMARK_DATA` | Linux `~/.local/share/crowmark`, macOS `~/Library/Application Support/crowmark`, Windows `%APPDATA%\crowmark` (Docker: `/data`) |
 | `CROWMARK_LISTEN` | `127.0.0.1:7878` |
-| `CROWMARK_PROJECTS` | `~/crowmark` (where Add project puts new repos) |
+| `CROWMARK_PROJECTS` | `~/crowmark` (where Add project and imports put project folders) |
 | `CROWMARK_ADMIN_TOKEN` | `admin.token` in the data dir (private to you) |
 | `CROWMARK_URL` | for the CLI: the server's address (https, or http to localhost only) |
 | `CROWMARK_ALLOWED_HOSTS` | none: extra `Host` names to accept, comma-separated (for a reverse proxy) |

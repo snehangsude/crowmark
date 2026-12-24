@@ -48,7 +48,7 @@ pub struct Left {
 }
 
 /// With no time budget, a single run still ends after this long (a hung
-/// process otherwise holds its sandbox slot forever).
+/// process otherwise holds its place in the sandbox forever).
 pub const NO_LIMIT_RUN_SECONDS: u64 = 12 * 3600;
 
 impl Left {

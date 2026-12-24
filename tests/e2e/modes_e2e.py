@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end: assisted and auto builds, push/pull/diff, the credential scan,
-agents per slot, the master agent, adding projects, the CLI, live events, and
-coming from slot.
+agents per crow, the master agent, adding projects and crows, the CLI, live
+events, and importing from the slot tool.
 
 The real crowmark binary + the fake `sbx` and `claude`
 (tests/e2e/fakebin). Card titles steer the fake agent (see fakebin/claude).
@@ -42,10 +42,10 @@ def free_port() -> int:
 
 port = free_port()
 URL = f"http://127.0.0.1:{port}"
-slot_root = tmp / "slot-root"
+proj_root = tmp / "proj-root"      # a Crowmark project folder
 host = tmp / "host" / "webapp"
-slot_dir = slot_root / "workspace" / "slot-1"
-repo = slot_dir / "webapp"
+crow_dir = proj_root / "crow-1"
+repo = crow_dir / "webapp"
 sbx_state = tmp / "sbx-state"
 TOKEN = ""
 
@@ -99,13 +99,13 @@ def setup_repo():
     git("clone", "-q", str(host), str(repo), cwd=tmp)
     git("config", "user.email", "e2e@example.invalid")
     git("config", "user.name", "e2e")
-    (slot_root / "sandbox.toml").write_text(f'prefix = "e2e"\nmemory = "4g"\n\n[[project]]\npath = "{host}"\n')
+    (proj_root / "crow.toml").write_text(f'prefix = "e2e"\nmemory = "4g"\n\n[[project]]\npath = "{host}"\n')
     sbx_state.mkdir()
-    (sbx_state / "sandboxes.json").write_text(json.dumps({"e2e-1-1": {"status": "running", "workspace": str(slot_dir)}}))
+    (sbx_state / "sandboxes.json").write_text(json.dumps({"crow-e2e-1-1": {"status": "running", "workspace": str(crow_dir)}}))
 
 
 def write_config(data="sy-data", watch=0):
-    # slot_root given as the sandbox.toml file and no `projects`: mapped by name.
+    # root given as the crow.toml file and no `projects`: mapped by name.
     (tmp / "crowmark.toml").write_text(f"""
 listen = "127.0.0.1:{port}"
 data_dir = "{tmp / data}"
@@ -116,8 +116,8 @@ projects_dir = "{tmp / 'projects'}"
 watch_minutes = {watch}
 [[workspace]]
 id = "builds"
-slot_root = "{slot_root / 'sandbox.toml'}"
-slot = 1
+root = "{proj_root / 'crow.toml'}"
+crow = 1
 mode_cap = "auto"
 memory = {{ max_sessions = 6 }}
 """)
@@ -266,7 +266,7 @@ def main():
         PROJECT = web[0]["id"]
         _, st = call("GET", "/api/cm/state")
         w = st["workspaces"][0]
-        assert (w["id"], w["slot"], w["mode_cap"]) == ("builds", 1, "auto"), w
+        assert (w["id"], w["crow"], w["mode_cap"]) == ("builds", 1, "auto"), w
         assert "board project \"webapp\"" in (tmp / "sy.log").read_text()
 
     @scenario
@@ -294,7 +294,7 @@ def main():
         assert "Task" in flag(a, "--allowedTools").split(",")
         assert b["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-sonnet-5-5"
         assert b["env"]["CROWMARK_URL"] is None and b["env"]["CROWMARK_RUN_TOKEN"] is None, "agents get no token or URL"
-        assert b["sandbox"] == t["sandbox"] == "e2e-1-1", b
+        assert b["sandbox"] == t["sandbox"] == "crow-e2e-1-1", b
         assert b["cwd"].endswith("/trees/" + t["tree"])
         r = runs_log("Add", "review")[-1]
         assert r["cwd"].endswith("/trees/" + t["tree"] + "-review"), "reviewer has its own worktree"
@@ -306,7 +306,7 @@ def main():
         for want in ("step.started", "run.finished", "checks.finished", "review.finished", "task.ready"):
             assert want in k, (want, k)
         assert "question.asked" not in k
-        prompt = (slot_root / "runs" / b["rid"] / "prompt.md").read_text()
+        prompt = (proj_root / "runs" / b["rid"] / "prompt.md").read_text()
         assert prompt.startswith("Your plan was approved") and "QUESTION [product]" in prompt and "bash check.sh" in prompt
         assert "Don't push" in prompt
         assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "x"})[0] == 409, "nothing to answer"
@@ -329,7 +329,7 @@ def main():
         t = status_is(tid, "ready")
         b = runs_log("Recolour", "build")
         assert len(b) == 2 and flag(b[1]["argv"], "--resume") == flag(b[0]["argv"], "--resume")
-        p2 = (slot_root / "runs" / b[1]["rid"] / "prompt.md").read_text()
+        p2 = (proj_root / "runs" / b[1]["rid"] / "prompt.md").read_text()
         assert "The user answered" in p2 and "Green, the brand one." in p2
         assert not runs_log("Recolour", "auto_answer"), "assisted never auto-answers"
         ans = [e for e in journal(tid) if e["kind"] == "question.answered"][0]
@@ -344,7 +344,7 @@ def main():
         assert "question.asked" not in kinds(tid)
         a = runs_log("Wire", "auto_answer")[-1]
         assert flag(a["argv"], "--model") == "claude-haiku-5-5" and flag(a["argv"], "--tools") == "Read,Grep,Glob"
-        p2 = (slot_root / "runs" / runs_log("Wire", "build")[-1]["rid"] / "prompt.md").read_text()
+        p2 = (proj_root / "runs" / runs_log("Wire", "build")[-1]["rid"] / "prompt.md").read_text()
         assert "Answers to your questions" in p2 and "src/handler.py" in p2
 
     @scenario
@@ -376,7 +376,7 @@ def main():
         assert t["fix_attempts"] == 1, t["fix_attempts"]
         fins = [e for e in journal(tid) if e["kind"] == "checks.finished"]
         assert [e["data"]["passed"] for e in fins] == [False, True]
-        p2 = (slot_root / "runs" / runs_log("Fix", "build")[-1]["rid"] / "prompt.md").read_text()
+        p2 = (proj_root / "runs" / runs_log("Fix", "build")[-1]["rid"] / "prompt.md").read_text()
         assert "These checks failed" in p2 and "FAILED test_empty" in p2
 
     @scenario
@@ -570,7 +570,7 @@ def main():
         call("PUT", f"/api/tasks/{t['id']}", {"column": "todo"})
         x = status_is(t["id"], "awaiting_approval")
         assert x["plan_model"] == "claude-fable-5-2" and x["proposal"]["planned_by"] == "claude-fable-5-2", x["plan_model"]
-        init = json.loads((slot_root / "runs" / x["runs"][-1] / "transcript.jsonl").read_text().splitlines()[0])
+        init = json.loads((proj_root / "runs" / x["runs"][-1] / "transcript.jsonl").read_text().splitlines()[0])
         assert flag(init["args"], "--model") == "claude-fable-5-2"
         # Changing it and replanning uses the new model; the default is used when it's cleared.
         call("PUT", f"/api/tasks/{t['id']}", {"plan_model": None})
@@ -626,17 +626,17 @@ def main():
         assert "src/feature.txt" in d["files"] and "+[m] Ship it run 1" in d["diff"] and d["base"] == t["base_sha"], d["files"]
         code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
         assert code == 200, body
-        assert body["to"] == str(host) and git("rev-parse", t["tree"], cwd=host) == body["sha"] == git("rev-parse", "HEAD", cwd=slot_dir / "trees" / t["tree"])
+        assert body["to"] == str(host) and git("rev-parse", t["tree"], cwd=host) == body["sha"] == git("rev-parse", "HEAD", cwd=crow_dir / "trees" / t["tree"])
         assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=host) == "main", "your checkout isn't touched"
         assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200, "pushing again is fine"
         assert task(tid)["pushed"]["sha"] == body["sha"]
         # Uncommitted work blocks a push (it wouldn't be in the branch).
-        (slot_dir / "trees" / t["tree"] / "wip.txt").write_text("wip")
+        (crow_dir / "trees" / t["tree"] / "wip.txt").write_text("wip")
         code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
         assert code == 409 and "uncommitted" in body["detail"], body
-        os.remove(slot_dir / "trees" / t["tree"] / "wip.txt")
+        os.remove(crow_dir / "trees" / t["tree"] / "wip.txt")
         # A key committed and then deleted is still in what a push sends: refused.
-        wt = slot_dir / "trees" / t["tree"]
+        wt = crow_dir / "trees" / t["tree"]
         (wt / "k.txt").write_text("key = " + "AKIA" + "QWERTYUIOPASDFGH" + "\n")
         git("add", "k.txt", cwd=wt); git("commit", "-qm", "oops", cwd=wt)
         git("rm", "-q", "k.txt", cwd=wt); git("commit", "-qm", "remove it", cwd=wt)
@@ -653,7 +653,7 @@ def main():
         assert code == 409 and "not overwriting" in body["detail"], body
         git("branch", "-f", t["tree"], git("rev-parse", "HEAD", cwd=wt), cwd=host)
         assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})[0] == 200
-        assert not (slot_dir / "trees" / t["tree"]).exists() and not (slot_dir / "trees" / (t["tree"] + "-review")).exists()
+        assert not (crow_dir / "trees" / t["tree"]).exists() and not (crow_dir / "trees" / (t["tree"] + "-review")).exists()
         d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
         assert "src/feature.txt" in d["files"], "changes still viewable from the branch after done"
         assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200, "and still pushable"
@@ -683,13 +683,13 @@ def main():
         assert code == 409 and any(f.get("file") == "deploy.cfg" for f in body["info"]["secrets"]), body
         assert git("branch", "--list", branch, cwd=host) == "", "nothing landed"
         # A key in a commit message; a file renamed to .env.
-        wt = slot_dir / "trees" / t["tree"]
+        wt = crow_dir / "trees" / t["tree"]
         git("rm", "-q", "deploy.cfg", cwd=wt); git("commit", "-qm", "drop it", cwd=wt)
         assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 409, "still in the history"
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
         tid = planned_and_approved("[m] Message key", "auto")
         t = status_is(tid, "ready")
-        wt = slot_dir / "trees" / t["tree"]
+        wt = crow_dir / "trees" / t["tree"]
         (wt / "notes.txt").write_text("n\n"); git("add", "notes.txt", cwd=wt)
         git("commit", "-qm", f"use {key}", cwd=wt)
         code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
@@ -765,7 +765,7 @@ def main():
         # Terraform committed after the build's checks (Ready): refused at push.
         tid = planned_and_approved("[m] Late infra", "auto")
         t = status_is(tid, "ready")
-        wt = slot_dir / "trees" / t["tree"]
+        wt = crow_dir / "trees" / t["tree"]
         plant(wt, "deploy/terraform/x.tf", "late")
         code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
         assert code == 409 and "terraform" in body["detail"] and body["info"]["files"] == ["deploy/terraform/x.tf"], body
@@ -777,7 +777,7 @@ def main():
         started_in(t["tree"])
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
         status_is(tid, "ended")
-        plant(slot_dir / "trees" / t["tree"], "infra/net.tf", "net")
+        plant(crow_dir / "trees" / t["tree"], "infra/net.tf", "net")
         code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
         assert code == 200, body
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
@@ -803,7 +803,7 @@ def main():
         assert call("PUT", f"/api/tasks/{tid}", {"column": "done"})[0] == 200
         t = status_is(tid, "done")
         assert t["note"] == "moved to done on the board"
-        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed")
+        wait_for(lambda: not (crow_dir / "trees" / t["tree"]).exists(), "worktree removed")
         assert git("branch", "--list", t["tree"]) != ""
         # Terraform waiting for you: the drag is refused and the card goes back.
         tid = planned_and_approved("[m][tfbuild] Infra drag", "auto")
@@ -815,15 +815,15 @@ def main():
         # Cancelling a card that was only planned removes its worktree.
         tid = card("[m] Planned then dropped")
         t = status_is(tid, "awaiting_approval")
-        assert (slot_dir / "trees" / t["tree"]).exists()
+        assert (crow_dir / "trees" / t["tree"]).exists()
         assert call("POST", f"/api/cm/tasks/{tid}/cancel", {})[0] == 200
-        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed on cancel")
+        wait_for(lambda: not (crow_dir / "trees" / t["tree"]).exists(), "worktree removed on cancel")
         # Deleting a card on the board removes its worktree too.
         tid = card("[m] Deleted card")
         t = status_is(tid, "awaiting_approval")
         assert call("DELETE", f"/api/tasks/{tid}")[0] in (200, 204)
         wait_for(lambda: task(tid)["status"] == "cancelled", "cancelled on delete")
-        wait_for(lambda: not (slot_dir / "trees" / t["tree"]).exists(), "worktree removed on delete")
+        wait_for(lambda: not (crow_dir / "trees" / t["tree"]).exists(), "worktree removed on delete")
 
     @scenario
     def concurrent_approvals():
@@ -904,7 +904,7 @@ def main():
         last = [e["data"]["run_id"] for e in j if e["kind"] == "plan.started"][-1]
         ready = [e["data"]["run_id"] for e in j if e["kind"] == "plan.ready"]
         assert ready == [last], (ready, last)
-        assert (slot_dir / "trees" / t["tree"]).is_dir()
+        assert (crow_dir / "trees" / t["tree"]).is_dir()
         time.sleep(1.5)
         assert task(tid)["status"] == "awaiting_approval"
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
@@ -942,18 +942,18 @@ def main():
         assert call("POST", "/api/cm/workspaces/builds/pull")[1]["results"][0]["ok"]
 
     @scenario
-    def every_agent_of_the_slot_is_used():
+    def every_agent_of_the_crow_is_used():
         boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        boxes["e2e-1-2"] = {"status": "running", "workspace": str(slot_dir)}
+        boxes["crow-e2e-1-2"] = {"status": "running", "workspace": str(crow_dir)}
         (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
         wait_for(lambda: len(call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"]) == 2, "second agent found", 25)
-        (sbx_state / "claude_count-e2e-1-1").write_text("6")   # agent 1 is full of your own sessions
+        (sbx_state / "claude_count-crow-e2e-1-1").write_text("6")   # agent 1 is full of your own sessions
         wait_for(lambda: call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"][0]["external"] >= 5, "agent 1 counted", 25)
         tid = planned_and_approved("[m] Goes to agent two", "auto")
         t = status_is(tid, "ready")
-        assert t["sandbox"] == "e2e-1-2", t["sandbox"]
-        assert {r["sandbox"] for r in runs_log("two")} == {"e2e-1-2"}, "every run of the card stays in its sandbox"
-        (sbx_state / "claude_count-e2e-1-1").unlink()
+        assert t["sandbox"] == "crow-e2e-1-2", t["sandbox"]
+        assert {r["sandbox"] for r in runs_log("two")} == {"crow-e2e-1-2"}, "every run of the card stays in its sandbox"
+        (sbx_state / "claude_count-crow-e2e-1-1").unlink()
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
@@ -1014,14 +1014,18 @@ def main():
         write_config()
         sy = start()
 
+    def new_repo(name, f="a.txt"):
+        h = tmp / "host" / name
+        h.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=h)
+        (h / f).write_text(f"{name}\n")
+        git("add", ".", cwd=h)
+        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=h)
+        return h
+
     @scenario
     def add_projects():
-        host2 = tmp / "host" / "shop"
-        host2.mkdir(parents=True)
-        git("init", "-q", "-b", "main", cwd=host2)
-        (host2 / "a.txt").write_text("a\n")
-        git("add", ".", cwd=host2)
-        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host2)
+        host2 = new_repo("shop")
         assert call("POST", "/api/cm/projects", {"repo": "relative/path"})[0] == 422
         assert call("POST", "/api/cm/projects", {"repo": str(tmp)})[0] == 422, "not a git repo"
         assert call("POST", "/api/cm/projects", {})[0] == 422
@@ -1029,29 +1033,26 @@ def main():
         code, body = call("POST", "/api/cm/projects", {"repo": str(host2), "memory": "6g"}, timeout=60)
         assert code == 200 and body["workspace"] == "shop", body
         root = tmp / "projects" / "shop"
-        assert (root / "sandbox.toml").exists() and (root / "workspace" / "slot-1" / "shop" / ".git").exists()
+        assert (root / "crow.toml").exists() and (root / "crow-1" / "shop" / ".git").exists()
+        assert not (root / "workspace").exists() and not (root / "sandbox.toml").exists(), "Crowmark's own layout"
         boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        assert boxes["shop-1-1"]["memory"] == "6g" and boxes["shop-1-1"]["workspace"] == str(root / "workspace" / "slot-1")
+        assert boxes["crow-shop-1-1"]["memory"] == "6g" and boxes["crow-shop-1-1"]["workspace"] == str(root / "crow-1")
         assert call("POST", "/api/cm/projects", {"repo": str(host2)})[0] == 409, "already added"
-        assert call("POST", "/api/cm/projects", {"sandbox": str(root)})[0] == 409, "same slot folder"
+        code, body = call("POST", "/api/cm/projects", {"import": str(root)})
+        assert code == 422 and "no sandbox.toml" in body["detail"], ("a Crowmark project isn't a slot folder", body)
         _, projects = call("GET", "/api/projects")
         shop = [p for p in projects if p["name"] == "shop"][0]["id"]
         # A card there plans in the new sandbox right away (no restart).
         code, c = call("POST", "/api/tasks", {"title": "[m] First shop card", "project_id": shop, "column": "todo"})
         t = status_is(c["id"], "awaiting_approval")
-        assert t["sandbox"] == "shop-1-1" and t["workspace"] == "shop"
+        assert t["sandbox"] == "crow-shop-1-1" and t["workspace"] == "shop"
         call("POST", f"/api/cm/tasks/{c['id']}/cancel", {})
         # One more repo into an existing workspace: same sandbox.
-        host3 = tmp / "host" / "docs"
-        host3.mkdir(parents=True)
-        git("init", "-q", "-b", "main", cwd=host3)
-        (host3 / "d.md").write_text("d\n")
-        git("add", ".", cwd=host3)
-        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host3)
+        host3 = new_repo("docs", "d.md")
         code, body = call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "shop"}, timeout=60)
         assert code == 200, body
-        assert "name = " not in (root / "sandbox.toml").read_text() or "docs" in (root / "sandbox.toml").read_text()
-        assert (root / "workspace" / "slot-1" / "docs" / ".git").exists()
+        assert "name = " not in (root / "crow.toml").read_text() or "docs" in (root / "crow.toml").read_text()
+        assert (root / "crow-1" / "docs" / ".git").exists()
         assert call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "shop"})[0] == 409
         assert call("POST", "/api/cm/projects", {"repo": str(host3), "workspace": "nope"})[0] == 404
         ps = call("GET", "/api/cm/projects")[1]["workspaces"]
@@ -1061,25 +1062,42 @@ def main():
         assert call("POST", "/api/cm/workspaces/shop/mode_cap", {"mode_cap": "auto"})[0] == 200
         assert call("POST", "/api/cm/workspaces/shop/mode_cap", {"mode_cap": "yolo"})[0] == 422
         assert call("POST", "/api/cm/workspaces/builds/mode_cap", {"mode_cap": "manual"})[0] == 409
-        # A failed create leaves nothing behind.
-        host4 = tmp / "host" / "boom"
-        host4.mkdir(parents=True)
-        git("init", "-q", "-b", "main", cwd=host4)
-        (host4 / "x").write_text("x")
-        git("add", ".", cwd=host4)
-        git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host4)
+        # Another crow of the project: its own clones (every repo) and sandbox.
+        assert call("POST", "/api/cm/projects", {"new_crow": True})[0] == 422
+        assert call("POST", "/api/cm/projects", {"new_crow": True, "workspace": "nope"})[0] == 404
+        code, body = call("POST", "/api/cm/projects", {"new_crow": True, "workspace": "shop"}, timeout=60)
+        assert code == 200 and body["workspace"] == "shop-c2", body
+        assert (root / "crow-2" / "shop" / ".git").exists() and (root / "crow-2" / "docs" / ".git").exists()
         boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        boxes["boom-1-1"] = {"status": "running", "workspace": "/elsewhere"}
+        assert boxes["crow-shop-2-1"]["workspace"] == str(root / "crow-2") and boxes["crow-shop-2-1"]["memory"] == "6g", boxes
+        c2 = [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == "shop-c2"][0]
+        assert (c2["crow"], c2["root"], [a["sandbox"] for a in c2["agents"]]) == (2, str(root), ["crow-shop-2-1"]), c2
+        # A repo added to either crow's workspace goes to every crow of the project.
+        host5 = new_repo("notes")
+        code, body = call("POST", "/api/cm/projects", {"repo": str(host5), "workspace": "shop-c2"}, timeout=60)
+        assert code == 200, body
+        assert (root / "crow-1" / "notes" / ".git").exists() and (root / "crow-2" / "notes" / ".git").exists()
+        # A failed create leaves nothing behind.
+        host4 = new_repo("boom", "x")
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        boxes["crow-boom-1-1"] = {"status": "running", "workspace": "/elsewhere"}
         (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
         code, body = call("POST", "/api/cm/projects", {"repo": str(host4)}, timeout=60)
         assert code == 500 and "already exists" in body["detail"], body
-        assert not (tmp / "projects" / "boom" / "sandbox.toml").exists()
+        assert not (tmp / "projects" / "boom").exists()
+        # So does a failed new crow (its sandbox's name is taken).
+        boxes["crow-shop-3-1"] = {"status": "running", "workspace": "/elsewhere"}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+        code, body = call("POST", "/api/cm/projects", {"new_crow": True, "workspace": "shop"}, timeout=60)
+        assert code == 500 and "already exists" in body["detail"] and not (root / "crow-3").exists(), body
+        del boxes["crow-shop-3-1"]
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
         # Survives a restart.
         nonlocal sy
         stop(sy)
         sy = start()
         ws_ids = [w["id"] for w in call("GET", "/api/cm/state")[1]["workspaces"]]
-        assert ws_ids == ["builds", "shop"], ws_ids
+        assert ws_ids == ["builds", "shop", "shop-c2"], ws_ids
         assert [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == "shop"][0]["mode_cap"] == "auto"
 
     @scenario
@@ -1098,7 +1116,7 @@ def main():
             call("POST", "/api/cm/dispatch/resume")
         t = status_is(q, "awaiting_approval")
         assert t["plan"]["title"] == "m Edited while queued", t["plan"]["title"]
-        prompt = (slot_root / "runs" / t["runs"][-1] / "prompt.md").read_text()
+        prompt = (proj_root / "runs" / t["runs"][-1] / "prompt.md").read_text()
         assert "the new details" in prompt and "Edit while queued" not in prompt
         # Waiting for approval: the old plan can't be approved; it plans again with the new text.
         old = t
@@ -1148,8 +1166,8 @@ def main():
         status_is(tid, "cancelled")
         code, body = call("POST", "/api/cm/workspaces/builds/stop", timeout=90)
         (sbx_state / "kill_delay").unlink()
-        mine = {n for n in json.loads((sbx_state / "sandboxes.json").read_text()) if n.startswith("e2e-1-")}
-        assert code == 200 and set(body["stopped"]) == mine and "e2e-1-1" in mine, body
+        mine = {n for n in json.loads((sbx_state / "sandboxes.json").read_text()) if n.startswith("crow-e2e-1-")}
+        assert code == 200 and set(body["stopped"]) == mine and "crow-e2e-1-1" in mine, body
         all_stopped = lambda: all(json.loads((sbx_state / "sandboxes.json").read_text())[n]["status"] == "stopped" for n in mine)
         assert all_stopped(), json.loads((sbx_state / "sandboxes.json").read_text())
         assert "sandbox.stopped" in [e["kind"] for e in call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]]
@@ -1181,7 +1199,7 @@ def main():
         cfg = ["--config", str(tmp / "crowmark.toml")]
         run = lambda *a, **k: subprocess.run([str(BIN), *a, *cfg], env=env(), capture_output=True, text=True, timeout=60, **k)
         r = run("status")
-        assert r.returncode == 0 and "builds" in r.stdout and "e2e-1-1" in r.stdout and "shop" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and "builds" in r.stdout and "crow-e2e-1-1" in r.stdout and "shop" in r.stdout, r.stdout + r.stderr
         r = run("pull", "builds")
         assert r.returncode == 0 and "webapp" in r.stdout, r.stdout + r.stderr
         tid = planned_and_approved("[m] From the CLI", "auto")
@@ -1197,8 +1215,18 @@ def main():
         assert r.returncode == 0, r.stderr
         st = started_in(t["tree"])
         assert st["claude"] == ["--disallowedTools", "Bash(git push:*)"], st
+        # Another crow from the CLI, and a session in it.
+        r = run("add", "--to", "shop", "--new-crow")
+        assert r.returncode == 0 and "added workspace shop-c3" in r.stdout, r.stdout + r.stderr
+        r = run("start", "shop", "--crow", "3", stdin=subprocess.DEVNULL)
+        assert r.returncode == 0 and "opening crow-shop-3-1" in r.stderr, r.stdout + r.stderr
+        assert started_in("crow-3")
+        r = run("start", "shop", "--crow", "9")
+        assert r.returncode != 0 and "no crow 9" in r.stderr, r.stderr
+        r = run("add")
+        assert r.returncode != 0 and "--import" in r.stderr, r.stderr
         r = run("doctor")
-        assert "✓ sbx" in r.stdout and "✓ builds: sandbox e2e-1-1" in r.stdout and "✓ builds: clone of webapp" in r.stdout, r.stdout
+        assert "✓ sbx" in r.stdout and "✓ builds: sandbox crow-e2e-1-1" in r.stdout and "✓ builds: clone of webapp" in r.stdout, r.stdout
         r = subprocess.run([str(BIN), "status", "--config", str(tmp / "crowmark.toml")], env={**env(), "CROWMARK_URL": "http://127.0.0.1:1"}, capture_output=True, text=True, timeout=30)
         assert r.returncode != 0 and "Is `crowmark serve` running?" in r.stderr, r.stderr
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
@@ -1209,11 +1237,9 @@ def main():
         # unit it writes really starts crowmark. Odd characters in every path.
         state = tmp / "systemctl"
         home = tmp / "svc home"
-        here = tmp / "svc cwd"
-        slot = tmp / "my slots" / """it's "100%" $HOME"""
-        for d in (home, here, slot / "workspace" / "slot-2"):
+        here = tmp / "svc cwd" / """it's "100%" $HOME"""
+        for d in (home, here):
             d.mkdir(parents=True)
-        shutil.copy(slot_root / "sandbox.toml", slot / "sandbox.toml")
         port2 = free_port()
         e = {**env(), "HOME": str(home), "FAKE_SYSTEMCTL_STATE": str(state), "CROWMARK_PROJECTS": "projects-rel",
              "CROWMARK_ADMIN_TOKEN": "s3cret-token-not-for-units"}
@@ -1229,27 +1255,26 @@ def main():
             assert r.returncode != 0 and "already answers" in r.stderr and not unit.exists(), r.stdout + r.stderr
 
             (here / "crowmark.toml").write_text(f'listen = "127.0.0.1:{port2}"\ndata_dir = "{tmp / "svc-data"}"\n')
-            r = svc("install", "--sandbox", str(slot), "--slot", "2")
+            r = svc("install")
             assert r.returncode == 0 and f"running at {url2}" in r.stdout, r.stdout + r.stderr
             assert "loginctl enable-linger" in r.stdout and "journalctl --user -u crowmark" in r.stdout, r.stdout
             u = unit.read_text()
             q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
-            assert f'ExecStart={q(str(BIN))} "serve" "--config" {q(str(here / "crowmark.toml"))} "--sandbox" {q(str(slot))} "--slot" "2"\n' in u, u
-            assert f'Environment="CROWMARK_PROJECTS={here / "projects-rel"}"' in u and 'Environment="PATH=' in u, u
+            assert f'ExecStart={q(str(BIN))} "serve" "--config" {q(str(here / "crowmark.toml"))}\n' in u, u
+            esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+            assert f'Environment="CROWMARK_PROJECTS={esc(str(here / "projects-rel"))}"' in u and 'Environment="PATH=' in u, u
             assert "s3cret" not in u and "ADMIN_TOKEN" not in u, "no secrets in the unit"
             assert "Restart=on-failure" in u and "WantedBy=default.target" in u
             calls = [json.loads(l) for l in (state / "calls.jsonl").read_text().splitlines()]
             for c in (["--user", "daemon-reload"], ["--user", "enable", "crowmark.service"], ["--user", "restart", "crowmark.service"]):
                 assert c in calls, calls
+            # The service read that settings file (its path whole: quotes, %, $ and all): it listens where it says.
             assert answers(url2)
-            # The service got the slot folder whole (quotes, %, $ and all).
-            log = (state / "service.log").read_text()
-            assert "as workspace \"e2e-s2\" (slot 2)" in log and "it's \"100%\" $HOME" in log, log
 
             r = svc("status")
             assert r.returncode == 0 and f"installed  {unit} (starts at login)" in r.stdout and f"running    yes, at {url2}" in r.stdout, r.stdout + r.stderr
             # Again: updated in place and restarted.
-            r = svc("install", "--sandbox", str(slot), "--slot", "2")
+            r = svc("install")
             assert r.returncode == 0 and f"running at {url2}" in r.stdout, r.stdout + r.stderr
             assert ["--user", "stop", "crowmark.service"] in [json.loads(l) for l in (state / "calls.jsonl").read_text().splitlines()]
 
@@ -1299,61 +1324,105 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
     @scenario
-    def coming_from_slot():
+    def import_from_slot():
+        global TOKEN, PROJECT
         nonlocal sy
         stop(sy)
         home = tmp / "home"
         home.mkdir()
-        e = {"HOME": str(home), "CROWMARK_LISTEN": f"127.0.0.1:{port}", "CROWMARK_DATA": str(tmp / "fresh-data")}
-        # Inside a slot folder, no crowmark.toml: just run it. Crowmark makes
-        # its own slot (the next number) and leaves slot 1 to you.
-        slot1_before = sorted(os.listdir(slot_dir))
-        p = start(args=[], cwd=str(slot_dir / "webapp"), extra_env=e, log="slot.log")
+        imported = tmp / "imported"
+        e = {"HOME": str(home), "CROWMARK_LISTEN": f"127.0.0.1:{port}", "CROWMARK_DATA": str(tmp / "fresh-data"), "CROWMARK_PROJECTS": str(imported)}
+        # A folder of the slot tool, as it leaves it: its sandbox.toml (a
+        # relative secret), hooks, its own clone and its own sandbox.
+        slot = tmp / "old tools" / "legacy slot"
+        (slot / "workspace" / "slot-1").mkdir(parents=True)
+        git("clone", "-q", str(host), str(slot / "workspace" / "slot-1" / "webapp"), cwd=tmp)
+        (slot / "sandbox.toml").write_text(f'prefix = "Legacy"\nmemory = "6g"\n\n[[project]]\npath = "{host}"\n\n[[project.secrets]]\nhost = ".env.agents"\nslot = ".env"\n')
+        (slot / ".env.agents").write_text("API_KEY=redacted\n")
+        (slot / "hooks" / "post-clone").mkdir(parents=True)
+        hook = slot / "hooks" / "post-clone" / "01-mark.sh"
+        hook.write_text('#!/bin/sh\necho "crow $CROW_NUM of $CROW_PREFIX, slot vars too: $SLOT_NUM" > "$SLOT_ROOT/hooked"\ntouch ran-here\n')
+        hook.chmod(0o755)
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        boxes["legacy-1-1"] = {"status": "stopped", "workspace": str(slot / "workspace" / "slot-1")}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
+
+        def tree_hash(root):
+            import hashlib
+            h = hashlib.sha256()
+            for d, dirs, files in sorted(os.walk(root)):
+                dirs.sort()
+                for n in sorted(dirs + files):
+                    p = Path(d) / n
+                    st = os.lstat(p)
+                    h.update(f"{p.relative_to(root)}|{st.st_mode:o}|{st.st_mtime_ns}|".encode())
+                    if p.is_symlink():
+                        h.update(os.readlink(p).encode())
+                    elif p.is_file():
+                        h.update(p.read_bytes())
+            return h.hexdigest()
+        before = tree_hash(slot)
+
+        # Run inside it, no crowmark.toml: it isn't used as it is, just pointed out.
+        p = start(args=[], cwd=str(slot / "workspace" / "slot-1" / "webapp"), extra_env=e, log="slot.log")
         log = (tmp / "slot.log").read_text()
-        assert "creating it" in log and "as workspace \"e2e-s2\" (slot 2)" in log, log
-        assert (slot_root / "workspace" / "slot-2" / "webapp" / ".git").exists() and sorted(os.listdir(slot_dir)) == slot1_before
+        assert "is a folder of the slot tool" in log and "crowmark serve --import" in log, log
         tok = subprocess.run([str(BIN), "token", "show"], env={**env(), **e}, capture_output=True, text=True, check=True).stdout.strip()
         code, st = call("GET", "/api/cm/state", token=tok)
-        assert code == 200 and st["workspaces"][0]["id"] == "e2e-s2" and st["workspaces"][0]["max_sessions"] >= 1, st
-        assert json.loads((tmp / "fresh-data" / "workspaces.json").read_text())[0]["id"] == "e2e-s2", "remembered"
+        assert code == 200 and st["workspaces"] == [], st
+        r = subprocess.run([str(BIN), "doctor"], env={**env(), **e}, cwd=slot, capture_output=True, text=True, timeout=60)
+        assert f"crowmark add --import {slot}" in r.stdout, r.stdout
         stop(p)
-        # A restart pointing at the same folder keeps that slot: no slot-3.
-        p = start(args=["--sandbox", str(slot_root)], cwd=str(home), extra_env=e, log="slot-again.log")
-        assert "is workspace \"e2e-s2\" (slot 2)" in (tmp / "slot-again.log").read_text()
-        assert not (slot_root / "workspace" / "slot-3").exists()
-        assert call("POST", "/api/cm/projects", {"sandbox": str(slot_root)}, token=tok)[0] == 409, "already added: name a slot to add another"
+
+        # serve --import: a project of Crowmark's own, crow 1, made like a new one.
+        p = start(args=["--import", str(slot / "sandbox.toml")], cwd=str(home), extra_env=e, log="slot2.log")
+        log = (tmp / "slot2.log").read_text()
+        assert f"imported {slot / 'sandbox.toml'} as workspace \"legacy\"" in log, log
+        root = imported / "legacy"
+        cfg = (root / "crow.toml").read_text()
+        assert cfg.startswith(f"# Imported from the slot folder {slot}") and f'host = "{slot / ".env.agents"}"' in cfg, cfg
+        assert (root / "crow-1" / "webapp" / ".git").exists() and (root / "crow-1" / "webapp" / ".env").read_text() == "API_KEY=redacted\n"
+        assert (root / "hooks" / "post-clone" / "01-mark.sh").exists(), "hooks copied"
+        assert (root / "hooked").read_text() == "crow 1 of legacy, slot vars too: 1\n" and (root / "ran-here").exists(), "hooks ran in the new project"
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["crow-legacy-1-1"]["workspace"] == str(root / "crow-1") and boxes["crow-legacy-1-1"]["memory"] == "6g", boxes
+        assert boxes["legacy-1-1"] == {"status": "stopped", "workspace": str(slot / "workspace" / "slot-1")}, "the slot tool's sandbox isn't touched"
+        reg = json.loads((tmp / "fresh-data" / "workspaces.json").read_text())
+        assert [(w["id"], w["crow"], w["imported_from"]) for w in reg] == [("legacy", 1, str(slot))], reg
+        code, st = call("GET", "/api/cm/state", token=tok)
+        assert [w["id"] for w in st["workspaces"]] == ["legacy"] and [a["sandbox"] for a in st["workspaces"][0]["agents"]] == ["crow-legacy-1-1"], st
+        # A card plans in it.
         _, projects = call("GET", "/api/projects", token=tok)
-        assert "webapp" in [x["name"] for x in projects]
+        saved = (TOKEN, PROJECT)
+        TOKEN, PROJECT = tok, [x for x in projects if x["name"] == "webapp"][0]["id"]
+        try:
+            t = status_is(card("[m] In the imported project"), "awaiting_approval")
+            assert t["sandbox"] == "crow-legacy-1-1" and t["workspace"] == "legacy", t
+            call("POST", f"/api/cm/tasks/{t['id']}/cancel", {})
+        finally:
+            TOKEN, PROJECT = saved
+        # Importing it again is refused, from the API and the CLI.
+        code, body = call("POST", "/api/cm/projects", {"import": str(slot)}, token=tok)
+        assert code == 409 and "already imported, as workspace \"legacy\"" in body["detail"], body
+        r = subprocess.run([str(BIN), "add", "--import", str(slot)], env={**env(), **e}, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and "already imported, as workspace legacy" in r.stderr, r.stderr
+        # Another slot folder whose project folder is taken: refused.
+        other = tmp / "old tools" / "taken"
+        other.mkdir(parents=True)
+        (other / "sandbox.toml").write_text(f'prefix = "taken"\n[[project]]\npath = "{host}"\n')
+        (imported / "taken").mkdir()
+        code, body = call("POST", "/api/cm/projects", {"import": str(other)}, token=tok)
+        assert code == 409 and "already exists" in body["detail"], body
         stop(p)
-        # Pointing at it from anywhere: --sandbox.
-        p = start(args=["--sandbox", str(slot_root / "sandbox.toml"), "--slot", "1"], cwd=str(home), extra_env=e, log="slot2.log")
+        # Restarts reuse it; --import again just says so.
+        p = start(args=["--import", str(slot)], cwd=str(home), extra_env=e, log="slot3.log")
+        assert "is already imported, as workspace \"legacy\"" in (tmp / "slot3.log").read_text()
         _, projects2 = call("GET", "/api/projects", token=tok)
         assert [x["name"] for x in projects2].count("webapp") == 1, "restarts reuse the mapping"
         stop(p)
-        bad = subprocess.run([str(BIN), "serve", "--sandbox", str(tmp / "nope")], env={**env(), **e}, capture_output=True, text=True, timeout=20)
+        bad = subprocess.run([str(BIN), "serve", "--import", str(tmp / "nope")], env={**env(), **e}, capture_output=True, text=True, timeout=20)
         assert bad.returncode != 0 and "nope" in bad.stderr, bad.stderr
-        sy = start()
-        # A slot that doesn't exist yet is created, from the UI/API…
-        code, body = call("POST", "/api/cm/projects", {"sandbox": str(slot_root), "slot": 3}, timeout=120)
-        assert code == 200 and any("creating slot 3" in l for l in body["log"]), body
-        s3 = slot_root / "workspace" / "slot-3"
-        assert (s3 / "webapp" / ".git").exists(), "its projects are cloned"
-        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
-        assert boxes["e2e-3-1"]["workspace"] == str(s3), boxes.get("e2e-3-1")
-        assert sorted(os.listdir(slot_dir)) == slot1_before, "slot 1 untouched"
-        # …and a failed create leaves no half-made slot behind.
-        boxes["e2e-4-1"] = {"status": "running", "workspace": "/elsewhere"}
-        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
-        code, body = call("POST", "/api/cm/projects", {"sandbox": str(slot_root), "slot": 4}, timeout=120)
-        assert code >= 400 and not (slot_root / "workspace" / "slot-4").exists(), (code, body)
-        del boxes["e2e-4-1"]
-        (sbx_state / "sandboxes.json").write_text(json.dumps(boxes))
-        # …and from the command line.
-        stop(sy)
-        p = start(args=["--sandbox", str(slot_root), "--slot", "5"], cwd=str(home), extra_env=e, log="slot5.log")
-        assert "creating it" in (tmp / "slot5.log").read_text() and (slot_root / "workspace" / "slot-5" / "webapp" / ".git").exists()
-        assert "e2e-5-1" in json.loads((sbx_state / "sandboxes.json").read_text())
-        stop(p)
+        assert tree_hash(slot) == before, "the slot folder is exactly as it was"
         sy = start()
 
     stop(sy)

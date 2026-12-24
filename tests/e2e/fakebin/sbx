@@ -2,7 +2,7 @@
 """Fake `sbx` for end-to-end tests: sandboxes are records in $FAKE_SBX_STATE,
 `exec` runs bash locally in the sandbox's workspace with a fake `claude` first
 on PATH. Every call is logged to calls.jsonl."""
-import json, os, signal, subprocess, sys
+import json, os, shlex, signal, subprocess, sys
 from pathlib import Path
 
 state = Path(os.environ["FAKE_SBX_STATE"])
@@ -71,7 +71,7 @@ if cmd in ("stop", "rm"):
 if cmd == "run":
     name = args[1]
     extra = args[args.index("--") + 1:] if "--" in args else []
-    shell(name, "claude " + " ".join(extra) + " </dev/null", False)
+    shell(name, " ".join(shlex.quote(a) for a in ["claude", *extra]) + " </dev/null", False)
 if cmd == "exec":
     rest = args[1:]
     stdin_ok = tty = False

@@ -10,7 +10,7 @@ use crate::model::{Binding, Plan};
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Caught from the board's todo column; waiting for a session slot.
+    /// Caught from the board's todo column; waiting for room for a session.
     Queued,
     /// Can't run: no workspace for this project, or setup failed.
     Blocked,

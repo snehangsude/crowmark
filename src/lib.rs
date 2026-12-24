@@ -11,6 +11,7 @@ pub mod auto;
 pub mod board;
 pub mod build;
 pub mod config;
+pub mod import;
 pub mod journal;
 pub mod master;
 pub mod private;

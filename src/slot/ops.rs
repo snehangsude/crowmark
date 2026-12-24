@@ -1,24 +1,24 @@
-//! What Crowmark does in a slot: create it (clones + sandbox), add a
-//! project to it, worktrees per card, pull, and push a card's branch.
+//! What Crowmark does in a crow: create it (clones + sandbox), add a
+//! repo to it, worktrees per card, pull, and push a card's branch.
 //! Plain functions (blocking); the server calls them from worker threads.
 
 use std::path::{Path, PathBuf};
 
 use super::config::{ProjectSpec, SlotConfig};
-use super::paths::{sandbox_name, sanitize_ref, slot_dir, tasks_dir, worktree_dir};
+use super::paths::{crow_dir, sandbox_name, sanitize_ref, tasks_dir, worktree_dir, CONFIG_FILENAME};
 use super::{env, git, hooks, sbx};
 
 fn project<'a>(cfg: &'a SlotConfig, root: &Path, name: &str) -> Result<&'a ProjectSpec, String> {
-    cfg.project(name).ok_or_else(|| format!("project {name:?} not found in {}", root.join("sandbox.toml").display()))
+    cfg.project(name).ok_or_else(|| format!("project {name:?} not found in {}", root.join(CONFIG_FILENAME).display()))
 }
 
-/// The slot's clone of a project.
-pub fn repo(root: &Path, slot: u32, project: &str) -> PathBuf {
-    slot_dir(root, slot).join(project)
+/// The crow's clone of a project.
+pub fn repo(root: &Path, crow: u32, project: &str) -> PathBuf {
+    crow_dir(root, crow).join(project)
 }
 
-/// Runs a shell script in the slot's folder and returns its stdout. In real
-/// use that's inside a sandbox of the slot (`sandbox_shell`): anything that
+/// Runs a shell script in the crow's folder and returns its stdout. In real
+/// use that's inside a sandbox of the crow (`sandbox_shell`): anything that
 /// checks files out or reads a worktree runs there, never on your machine.
 pub type Shell<'a> = &'a dyn Fn(&str) -> Result<String, String>;
 
@@ -53,16 +53,16 @@ fn exists_no_follow(p: &Path) -> bool {
 /// A worktree on a new branch `name`, starting from `base` freshly fetched
 /// from your repo (so every plan starts from the latest base). Returns the
 /// worktree and the commit its branch is at.
-pub fn add_tree(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, base: &str, name: &str, sh: Shell) -> Result<(PathBuf, String), String> {
+pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, name: &str, sh: Shell) -> Result<(PathBuf, String), String> {
     let proj = project(cfg, root, project_name)?;
-    let repo = repo(root, slot, &proj.name);
+    let repo = repo(root, crow, &proj.name);
     if !git::is_git_repo(&repo) {
         return Err(format!("no clone of {:?} at {}", proj.name, repo.display()));
     }
     if !git::valid_branch(name) {
         return Err(format!("not a usable branch name: {name:?}"));
     }
-    let wt = worktree_dir(root, slot, name);
+    let wt = worktree_dir(root, crow, name);
     let existing = std::fs::symlink_metadata(&wt).ok();
     if existing.as_ref().is_some_and(|m| m.is_dir()) && git::branch_exists(&repo, name) {
         // Made already (an earlier attempt at the same card): use it.
@@ -98,9 +98,9 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, ba
 /// before planning) are the card's changes too. A fork point your repo
 /// doesn't know (the clone's history can be faked) counts as no fork
 /// point: then the base's tip, so every file that differs shows.
-pub fn diff_base(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, base: &str, branch: &str) -> Result<String, String> {
+pub fn diff_base(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, branch: &str) -> Result<String, String> {
     let proj = project(cfg, root, project_name)?;
-    let repo = repo(root, slot, &proj.name);
+    let repo = repo(root, crow, &proj.name);
     let head = git::branch_sha(&repo, branch)?;
     let tip = git::fetch_branch(&repo, &proj.path, base).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
     Ok(match git::merge_base(&repo, &head, &tip) {
@@ -110,17 +110,17 @@ pub fn diff_base(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, b
 }
 
 /// A detached worktree `name` at `sha` (the reviewer's), replacing any old one.
-pub fn add_detached(root: &Path, slot: u32, project_name: &str, name: &str, sha: &str, sh: Shell) -> Result<PathBuf, String> {
-    remove_tree(root, slot, project_name, name, Some(sh))?;
+pub fn add_detached(root: &Path, crow: u32, project_name: &str, name: &str, sha: &str, sh: Shell) -> Result<PathBuf, String> {
+    remove_tree(root, crow, project_name, name, Some(sh))?;
     let to = format!("../{}", tree_rel(name));
     sh(&format!("cd {} && git worktree prune && git worktree add --quiet --detach {} {}", q(project_name), q(&to), q(sha)))?;
-    Ok(worktree_dir(root, slot, name))
+    Ok(worktree_dir(root, crow, name))
 }
 
 /// Remove a card's worktree (its branch stays). Git's bookkeeping is done in
 /// the sandbox when there is one; the folder goes either way.
-pub fn remove_tree(root: &Path, slot: u32, project_name: &str, name: &str, sh: Option<Shell>) -> Result<(), String> {
-    let wt = worktree_dir(root, slot, name);
+pub fn remove_tree(root: &Path, crow: u32, project_name: &str, name: &str, sh: Option<Shell>) -> Result<(), String> {
+    let wt = worktree_dir(root, crow, name);
     if !exists_no_follow(&wt) {
         return Ok(());
     }
@@ -161,10 +161,10 @@ pub fn tree_changes(name: &str, base: &str, sh: Shell) -> Result<TreeChanges, St
     Ok(TreeChanges { diff: parts[0].to_string(), files, dirty: parts[2].lines().filter(|l| !l.trim().is_empty()).count() })
 }
 
-/// Fast-forward the slot's clone (its checked-out branch) from your repo.
-pub fn pull(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, sh: Shell) -> Result<String, String> {
+/// Fast-forward the crow's clone (its checked-out branch) from your repo.
+pub fn pull(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, sh: Shell) -> Result<String, String> {
     let proj = project(cfg, root, project_name)?;
-    let repo = repo(root, slot, &proj.name);
+    let repo = repo(root, crow, &proj.name);
     let branch = git::current_branch(&repo)?;
     if branch.is_empty() {
         return Err(format!("{} is on a detached HEAD; check out a branch first", repo.display()));
@@ -175,7 +175,7 @@ pub fn pull(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, sh: Sh
         return Ok(format!("{branch} is up to date"));
     }
     if !git::is_ancestor(&repo, &before, &sha) {
-        return Err(format!("{branch} in the slot has commits your repo doesn't: not a fast-forward"));
+        return Err(format!("{branch} in the crow's clone has commits your repo doesn't: not a fast-forward"));
     }
     sh(&format!("cd {} && git merge --ff-only --quiet {}", q(&proj.name), q(&sha)))?;
     let after = git::commit_sha(&repo, "HEAD")?;
@@ -200,9 +200,9 @@ pub struct Staged {
 /// Step 1 of a push: copy the branch's commit into your repo as
 /// `incoming_ref` (no branch of yours moves yet). Refused, and undone, if
 /// the push touched any other ref of yours.
-pub fn stage_branch(root: &Path, cfg: &SlotConfig, slot: u32, project_name: &str, branch: &str) -> Result<Staged, String> {
+pub fn stage_branch(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, branch: &str) -> Result<Staged, String> {
     let proj = project(cfg, root, project_name)?;
-    let repo = repo(root, slot, &proj.name);
+    let repo = repo(root, crow, &proj.name);
     if !git::branch_exists(&repo, branch) {
         return Err(format!("branch {branch:?} doesn't exist in {}", repo.display()));
     }
@@ -256,12 +256,12 @@ pub fn drop_staged(host: &Path, branch: &str) {
     git::delete_ref(host, &incoming_ref(branch));
 }
 
-/// Clone one project into a slot and copy its secrets.
-pub fn clone_project(root: &Path, slot: u32, p: &ProjectSpec, log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let dest = slot_dir(root, slot).join(&p.name);
+/// Clone one project into a crow and copy its secrets.
+pub fn clone_project(root: &Path, crow: u32, p: &ProjectSpec, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let dest = crow_dir(root, crow).join(&p.name);
     log(format!("cloning {} → {}", p.path.display(), dest.display()));
     git::clone_local(&p.path, &dest, p.branch.as_deref()).map_err(|e| format!("git clone failed: {e}"))?;
-    let copied = env::copy_secrets_to_slot(p, root, &dest).inspect_err(|_| {
+    let copied = env::copy_secrets(p, root, &dest).inspect_err(|_| {
         // A half-made clone would make the next attempt fail.
         let _ = std::fs::remove_dir_all(&dest);
     })?;
@@ -275,24 +275,24 @@ pub fn clone_project(root: &Path, slot: u32, p: &ProjectSpec, log: &mut dyn FnMu
     Ok(())
 }
 
-/// Create a slot: clone every project, run hooks, create its sandbox (agent 1).
-pub fn create_slot(root: &Path, cfg: &SlotConfig, slot: u32, log: &mut dyn FnMut(String)) -> Result<String, String> {
-    let sd = slot_dir(root, slot);
-    let name = sandbox_name(&cfg.prefix, slot, 1);
+/// Create crow `crow`: clone every project, run hooks, create its sandbox (agent 1).
+pub fn create_crow(root: &Path, cfg: &SlotConfig, crow: u32, log: &mut dyn FnMut(String)) -> Result<String, String> {
+    let sd = crow_dir(root, crow);
+    let name = sandbox_name(&cfg.prefix, crow, 1);
     if sbx::exists(&name) {
         return Err(format!("a sandbox named {name:?} already exists"));
     }
     if let Some(nets) = sbx::find_networks(&name).filter(|n| !n.is_empty()) {
         return Err(format!("can't create sandbox {name:?}: {}", sbx::network_collision_message(&name, Some(&nets))));
     }
-    std::fs::create_dir_all(tasks_dir(root, slot)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(tasks_dir(root, crow)).map_err(|e| e.to_string())?;
     for p in &cfg.projects {
         if !sd.join(&p.name).exists() {
-            clone_project(root, slot, p, log)?;
+            clone_project(root, crow, p, log)?;
         }
     }
     let env_file = root.join(".env.agents");
-    let ctx = hooks::PhaseCtx { cfg, slot, slot_dir: &sd, sandbox: None, env_file: Some(&env_file), skills_allowlist: None };
+    let ctx = hooks::PhaseCtx { cfg, crow, crow_dir: &sd, sandbox: None, env_file: Some(&env_file), skills_allowlist: None };
     hooks::run_phase(root, "post-clone", &ctx)?;
     log(format!("creating sandbox {name} (memory {})", cfg.memory));
     sbx::create(&name, &sd, "claude", &cfg.memory, None)?;
@@ -311,7 +311,7 @@ mod tests {
     use super::*;
     use crate::slot::git::testutil;
 
-    /// Stands in for the sandbox: bash in the slot's folder.
+    /// Stands in for the sandbox: bash in the crow's folder.
     fn local(dir: PathBuf) -> impl Fn(&str) -> Result<String, String> {
         move |script: &str| {
             let o = std::process::Command::new("bash").arg("-c").arg(script).current_dir(&dir).output().map_err(|e| e.to_string())?;
@@ -330,7 +330,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let cfg = SlotConfig::parse(&format!("prefix='x'\n[[project]]\npath='{}'", host.display())).unwrap();
         clone_project(&root, 1, &cfg.projects[0], &mut |_| {}).unwrap();
-        let sh = local(slot_dir(&root, 1));
+        let sh = local(crow_dir(&root, 1));
         // Your repo moves on: the next card's worktree starts from it.
         testutil::commit(&host, "b.txt", "2", "two");
         let (wt, base) = add_tree(&root, &cfg, 1, "web", "main", "sy-1", &sh).unwrap();
@@ -348,7 +348,7 @@ mod tests {
             std::fs::remove_file(worktree_dir(&root, 1, "sy-9")).unwrap();
         }
         assert!(add_tree(&root, &cfg, 1, "nope", "main", "sy-2", &sh).unwrap_err().contains("not found"));
-        // Pull fast-forwards the slot's own checkout.
+        // Pull fast-forwards the crow's own checkout.
         testutil::commit(&host, "c.txt", "3", "three");
         assert!(pull(&root, &cfg, 1, "web", &sh).unwrap().contains("→"));
         assert!(repo(&root, 1, "web").join("c.txt").exists());

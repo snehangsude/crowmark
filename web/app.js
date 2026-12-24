@@ -137,7 +137,7 @@
     if (editing(el) || S.dragging) { dirty.left = true; return; }
     dirty.left = false;
     if (!S.projects.length) {
-      el.innerHTML = `<div class="empty"><h2>Add your first project</h2><p>Point Crowmark at a git repo (it creates a sandbox), or at a slot folder you already use.</p>
+      el.innerHTML = `<div class="empty"><h2>Add your first project</h2><p>Point Crowmark at a git repo (it creates a sandbox), or import a folder you use with the slot tool.</p>
         <button class="btn pri" data-act="add-open">Add project</button></div>`; return;
     }
     const cols = COLS.map(([k, label]) => {
@@ -327,7 +327,7 @@
         out += `<div class="bub sys">■ ${E(l.subtype || 'done')}${l.num_turns != null ? ` · ${E(l.num_turns)} turns` : ''}${l.total_cost_usd != null ? ` · $${(+l.total_cost_usd).toFixed(2)}` : ''}</div>`;
         if (l.result && (S.full || !said)) out += `<div class="bub"><div class="md">${MD(l.result)}</div></div>`;
       } else if (S.full && l.type !== 'user') {
-        out += `<div class="pre">${E((l.type === 'slot.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div>`;
+        out += `<div class="pre">${E((l.type === 'crowmark.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div>`;
       }
     }
     return out;
@@ -380,13 +380,12 @@
     const a = S.adding; const d = $('#add'); if (!d) return;
     const wsOpts = S.ws.map(w => `<option value="${A(w.id)}">${E(w.id)}</option>`).join('');
     d.innerHTML = `<h2>Add project</h2>
-      <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Repo into a workspace'], ['slot', 'Existing slot folder']].map(([k, l]) => `<button class="${a.kind === k ? 'on' : ''}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.ws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
-      ${a.kind === 'slot' ? `<p class="mute">A folder with a <span class="mono">sandbox.toml</span> you already use with slot. Its sandboxes, clones and worktrees are used as they are.</p>
-        <label class="f" for="ap-sandbox">Folder or sandbox.toml (full path)</label><input class="in" style="width:100%" id="ap-sandbox" placeholder="/home/you/my-slot">
-        <label class="f" for="ap-slot">Slot (optional: Crowmark makes a new one)</label><input class="in num" id="ap-slot" type="number" min="1">`
+      <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Repo into a workspace'], ['import', 'Import from slot']].map(([k, l]) => `<button class="${a.kind === k ? 'on' : ''}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.ws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
+      ${a.kind === 'import' ? `<p class="mute">A folder you use with the slot tool (it has a <span class="mono">sandbox.toml</span>). Crowmark only reads it: it makes its own project in <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span> with the same repos, secrets and hooks, and its own sandbox. The slot folder, its clones and sandboxes stay as they are.</p>
+        <label class="f" for="ap-import">Slot folder or its sandbox.toml (full path)</label><input class="in" style="width:100%" id="ap-import" placeholder="/home/you/my-slot">`
       : `<label class="f" for="ap-repo">Git repo (full path on this machine)</label><input class="in" style="width:100%" id="ap-repo" placeholder="/home/you/code/my-app">
         <label class="f" for="ap-name">Name (optional)</label><input class="in" style="width:100%" id="ap-name" placeholder="my-app">
-        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace (shares its sandbox)</label><select class="sel" id="ap-ws">${wsOpts}</select>`
+        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace (cloned into each of its crows)</label><select class="sel" id="ap-ws">${wsOpts}</select>`
         : `<label class="f" for="ap-mem">Sandbox memory</label><select class="sel" id="ap-mem">${['4g', '6g', '8g', '12g', '16g'].map(m => `<option>${m}</option>`).join('')}</select>
         <p class="mute" style="font-size:12.5px">Creates <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span>, clones the repo there and starts a sandbox. Cards get their own worktrees and branches in it.</p>`}`}
       ${a.log ? `<div class="pre">${E(a.log.join('\n'))}</div>` : ''}${a.error ? `<div class="warn">${E(a.error)}</div>` : ''}
@@ -427,7 +426,7 @@
     'add-kind': el => { S.adding = { kind: el.dataset.kind }; addDialog(); },
     'add-go': () => {
       const k = S.adding.kind, v = s => ($(s) || {}).value || '';
-      const body = k === 'slot' ? { sandbox: v('#ap-sandbox'), slot: num('#ap-slot') || null } : { repo: v('#ap-repo'), name: v('#ap-name') || null, ...(k === 'into' ? { workspace: v('#ap-ws') } : { memory: v('#ap-mem') }) };
+      const body = k === 'import' ? { import: v('#ap-import') } : { repo: v('#ap-repo'), name: v('#ap-name') || null, ...(k === 'into' ? { workspace: v('#ap-ws') } : { memory: v('#ap-mem') }) };
       S.adding.error = null;
       act('add', () => call('POST', '/api/cm/projects', body), r => `Added ${r.workspace}`).then(r => { S.adding.log = r.log; S.adding.done = true; addDialog(); })
         .catch(e => { S.adding.error = e.message; addDialog(); });

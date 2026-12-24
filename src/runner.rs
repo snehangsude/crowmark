@@ -15,11 +15,11 @@ pub fn tree_name(task_id: &str) -> String {
 }
 
 pub fn tree_path(ws: &Workspace, tree: &str) -> PathBuf {
-    paths::worktree_dir(&ws.slot_root, ws.slot, tree)
+    paths::worktree_dir(&ws.root, ws.crow, tree)
 }
 
 pub fn run_dir(ws: &Workspace, run_id: &str) -> PathBuf {
-    paths::runs_dir(&ws.slot_root).join(run_id)
+    paths::runs_dir(&ws.root).join(run_id)
 }
 
 pub fn valid_run_id(id: &str) -> bool {
@@ -30,10 +30,10 @@ pub fn new_run_id(kind: &str) -> String {
     headless::new_run_id(&format!("cm-{kind}"))
 }
 
-/// Agent 1 of the workspace's slot (the sandbox `crowmark add` creates).
+/// Agent 1 of the workspace's crow (the sandbox `crowmark add` creates).
 pub fn agent1(ws: &Workspace) -> Result<String, String> {
-    let cfg = SlotConfig::load(&ws.slot_root).map_err(|e| format!("{}: {e}", ws.slot_root.join("sandbox.toml").display()))?;
-    Ok(paths::sandbox_name(&cfg.prefix, ws.slot, 1))
+    let cfg = SlotConfig::load(&ws.root)?;
+    Ok(paths::sandbox_name(&cfg.prefix, ws.crow, 1))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -41,7 +41,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 }
 
 /// The branch cards start from: the workspace's `base_ref`, else the
-/// project's `branch` in sandbox.toml, else the branch the slot's clone is on.
+/// project's `branch` in crow.toml, else the branch the crow's clone is on.
 pub fn base_ref(ws: &Workspace, cfg: &SlotConfig, project: &str) -> String {
     if !ws.base_ref.is_empty() {
         return ws.base_ref.clone();
@@ -49,7 +49,7 @@ pub fn base_ref(ws: &Workspace, cfg: &SlotConfig, project: &str) -> String {
     if let Some(b) = cfg.project(project).and_then(|p| p.branch.clone()) {
         return b;
     }
-    crate::slot::git::current_branch(&ops::repo(&ws.slot_root, ws.slot, project)).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into())
+    crate::slot::git::current_branch(&ops::repo(&ws.root, ws.crow, project)).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into())
 }
 
 /// Make sure the task's worktree exists (a new branch named after the card,
@@ -59,28 +59,28 @@ pub async fn ensure_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
     let (ws2, project, tree, sb) = (ws.clone(), project.to_string(), tree.to_string(), sandbox.to_string());
     blocking(move || {
         let repo = project_repo(&ws2, &project);
-        let cfg = SlotConfig::load(&ws2.slot_root)?;
+        let cfg = SlotConfig::load(&ws2.root)?;
         let base = base_ref(&ws2, &cfg, &project);
         let head = if tree_path(&ws2, &tree).is_dir() {
             crate::slot::git::branch_sha(&repo, &tree)?
         } else {
             let sh = ops::sandbox_shell(sb);
-            ops::add_tree(&ws2.slot_root, &cfg, ws2.slot, &project, &base, &tree, &sh)?.1
+            ops::add_tree(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, &sh)?.1
         };
-        Ok((head, ops::diff_base(&ws2.slot_root, &cfg, ws2.slot, &project, &base, &tree)?))
+        Ok((head, ops::diff_base(&ws2.root, &cfg, ws2.crow, &project, &base, &tree)?))
     }).await.map_err(|e| format!("could not add worktree: {e}"))
 }
 
 /// Remove a finished card's worktrees (the build's and the reviewer's); the branch stays.
 pub async fn remove_trees(ws: &Workspace, project: &str, tree: &str, sandbox: Option<String>) -> Result<(), String> {
-    let (root, slot, project, tree) = (ws.slot_root.clone(), ws.slot, project.to_string(), tree.to_string());
+    let (root, crow, project, tree) = (ws.root.clone(), ws.crow, project.to_string(), tree.to_string());
     blocking(move || {
         // Only in a running sandbox: a command would start a stopped one again.
         // The folders still go; git's records of them are pruned next time.
         let sh = sandbox.filter(|s| crate::slot::sbx::running(s)).map(ops::sandbox_shell);
         let sh: Option<ops::Shell> = sh.as_ref().map(|f| f as ops::Shell);
-        ops::remove_tree(&root, slot, &project, &format!("{tree}-review"), sh)?;
-        ops::remove_tree(&root, slot, &project, &tree, sh)
+        ops::remove_tree(&root, crow, &project, &format!("{tree}-review"), sh)?;
+        ops::remove_tree(&root, crow, &project, &tree, sh)
     }).await
 }
 
@@ -170,9 +170,9 @@ pub async fn kill_orphan(sandbox: &str, run_id: &str) -> bool {
     tokio::task::spawn_blocking(move || headless::kill_in_sandbox(&sb, &run)).await.unwrap_or(false)
 }
 
-/// The project repo a task's worktree belongs to (slot N's clone).
+/// The project repo a task's worktree belongs to (crow N's clone).
 pub fn project_repo(ws: &Workspace, project: &str) -> PathBuf {
-    paths::slot_dir(&ws.slot_root, ws.slot).join(project)
+    paths::crow_dir(&ws.root, ws.crow).join(project)
 }
 
 /// Result of one plan check, run inside the sandbox in the task's worktree.
@@ -264,7 +264,7 @@ pub async fn review_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
     blocking(move || {
         let head = crate::slot::git::branch_sha(&project_repo(&ws2, &project), &tree)?;
         let sh = ops::sandbox_shell(sb);
-        ops::add_detached(&ws2.slot_root, ws2.slot, &project, &name, &head, &sh)?;
+        ops::add_detached(&ws2.root, ws2.crow, &project, &name, &head, &sh)?;
         Ok((name, head))
     }).await
 }

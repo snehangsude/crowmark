@@ -44,7 +44,7 @@ pub struct Defaults {
     pub plan_dollars: f64,
     #[serde(default = "default_plan_minutes")]
     pub plan_minutes: u64,
-    /// Where `crowmark add` / "Add project" puts new projects' slot folders.
+    /// Where `crowmark add` / "Add project" puts new project folders.
     #[serde(default = "default_projects_dir")]
     pub projects_dir: PathBuf,
 }
@@ -107,28 +107,37 @@ impl Default for Defaults {
 pub struct Workspace {
     /// e.g. "personal-builds"
     pub id: String,
-    /// The slot project's folder (with sandbox.toml), or the sandbox.toml itself.
-    pub slot_root: PathBuf,
-    /// Which slot cards run in. Every agent sandbox of the slot is used.
-    pub slot: u32,
+    /// The Crowmark project folder (with crow.toml), or the crow.toml itself.
+    /// (`slot_root` is read as the same.)
+    #[serde(alias = "slot_root")]
+    pub root: PathBuf,
+    /// Which crow of the project cards run in (default 1). Every agent
+    /// sandbox of the crow is used. (`slot` is read as the same.)
+    #[serde(alias = "slot", default = "one")]
+    pub crow: u32,
     /// Highest mode allowed here: "manual", "assisted" or "auto".
     #[serde(default = "default_cap")]
     pub mode_cap: String,
     #[serde(default)]
     pub memory: Memory,
-    /// board project id → slot project name.
+    /// board project id → project name in crow.toml.
     #[serde(default)]
     pub projects: HashMap<String, String>,
     /// Branch new worktrees start from.
     #[serde(default = "default_base")]
     pub base_ref: String,
-    /// Count Claude sessions you opened by hand in this slot's sandbox against
-    /// its memory (checked with `pgrep` inside the sandbox every 15 s).
+    /// Count Claude sessions you opened by hand in this crow's sandboxes
+    /// against its memory (checked with `pgrep` inside the sandbox every 15 s).
     #[serde(default = "yes")]
     pub count_external_sessions: bool,
+    /// The slot tool's folder this project was imported from (read-only;
+    /// importing it again is refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<PathBuf>,
 }
 
 fn yes() -> bool { true }
+fn one() -> u32 { 1 }
 
 /// Admission model, per sandbox: a session is admitted only if the estimated
 /// total stays within `limit_gb`, and never past `max_sessions`.
@@ -184,7 +193,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 fn default_poll_ms() -> u64 { 2000 }
 fn default_cap() -> String { "assisted".into() }
-/// Empty: the project's `branch` in sandbox.toml, else the clone's branch.
+/// Empty: the project's `branch` in crow.toml, else the clone's branch.
 fn default_base() -> String { String::new() }
 fn default_mode() -> String { "assisted".into() }
 fn default_plan_dollars() -> f64 { 1.0 }
@@ -258,6 +267,9 @@ pub fn validate_workspaces(workspaces: &[Workspace]) -> Result<(), String> {
             if w.id.is_empty() || !w.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 return Err(format!("workspace id {:?}: use letters, digits, - and _ (it names the workspace in URLs and logs)", w.id));
             }
+            if w.crow == 0 {
+                return Err(format!("workspace {:?}: crow numbers start at 1", w.id));
+            }
             if !matches!(w.mode_cap.as_str(), "manual" | "assisted" | "auto") {
                 return Err(format!("workspace {:?}: mode_cap must be manual, assisted or auto", w.id));
             }
@@ -288,15 +300,14 @@ data_dir = "/tmp/sy"
 
 [[workspace]]
 id = "personal-builds"
-slot_root = "/home/me/slot"
-slot = 1
+root = "/home/me/crowmark/personal"
 mode_cap = "auto"
 projects = { plyn-proj = "plyn" }
 
 [[workspace]]
 id = "work"
-slot_root = "/home/me/work"
-slot = 4
+root = "/home/me/crowmark/work"
+crow = 4
 projects = { io = "api" }
 "#;
 
@@ -312,6 +323,11 @@ projects = { io = "api" }
         assert!(Config::load_or_default(Path::new("/nonexistent/crowmark.toml"), false).is_err());
         assert_eq!(c.workspaces[1].projects["io"], "api");
         assert_eq!((c.master.model.as_str(), c.master.watch_minutes), ("claude-sonnet-5-5", 10.0));
+        assert_eq!((c.workspaces[0].crow, c.workspaces[1].crow), (1, 4), "crow 1 unless you say");
+        assert_eq!(c.workspaces[0].root, PathBuf::from("/home/me/crowmark/personal"));
+        // The older field names still read.
+        let old: Config = toml::from_str("[[workspace]]\nid = 'a'\nslot_root = '/p/a'\nslot = 2\n").unwrap();
+        assert_eq!((old.workspaces[0].root.to_str(), old.workspaces[0].crow), (Some("/p/a"), 2));
     }
 
     #[test]
@@ -325,7 +341,8 @@ projects = { io = "api" }
         assert!(validate_listen("127.0.0.1:7878", false).is_ok());
         assert!(bad("mode_cap = \"auto\"", "mode_cap = \"yolo\"").contains("mode_cap"));
         assert!(bad("io = \"api\"", "plyn-proj = \"x\"").contains("two workspaces"));
-        assert!(bad("slot = 4", "slot = 4\nmemory = { limit_gb = 0.5 }").contains("memory"));
+        assert!(bad("crow = 4", "crow = 4\nmemory = { limit_gb = 0.5 }").contains("memory"));
+        assert!(bad("crow = 4", "crow = 0").contains("start at 1"));
         assert!(bad("data_dir", "[master]\nmodel = \"gpt-5\"\n[x]\ndata_dir").contains("master"));
     }
 }

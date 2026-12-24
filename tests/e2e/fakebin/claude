@@ -42,12 +42,12 @@ def run_id():
     Old pidfiles stay in /tmp (it's shared by every test run here, unlike a real
     sandbox's), and pids get reused: of the files that match, ours is the newest."""
     best = None
-    for f in glob.glob("/tmp/slot-run-*.pid"):
+    for f in glob.glob("/tmp/crowmark-run-*.pid"):
         try:
             if int(Path(f).read_text().strip()) in (os.getpid(), os.getppid()):
                 m = os.stat(f).st_mtime_ns
                 if best is None or m > best[0]:
-                    best = (m, Path(f).name[len("slot-run-"):-len(".pid")])
+                    best = (m, Path(f).name[len("crowmark-run-"):-len(".pid")])
         except (OSError, ValueError):
             pass
     return best[1] if best else "unknown"

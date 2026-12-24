@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test of the Docker image: the real container, with the fake sbx/claude.
 
-Builds the `test` stage (runtime image + fakes), runs it against a temp slot
+Builds the `test` stage (runtime image + fakes), runs it against a temp project
 folder mounted at the same path, and drives a card end to end: plan, approve
 (auto), build, checks, review, diff, push, a manual session, done, and
 adding a project. Also checks the plain runtime image starts and reports a
@@ -91,7 +91,7 @@ def main():
 
     _, projects = M.call("GET", "/api/projects")
     M.PROJECT = [p for p in projects if p["name"] == "webapp"][0]["id"]
-    check("slot project mapped to the board", bool(M.PROJECT))
+    check("crow.toml project mapped to the board", bool(M.PROJECT))
 
     tid = M.planned_and_approved("[m] Smoke feature", "auto")
     t = M.status_is(tid, "ready", timeout=60)
@@ -102,7 +102,7 @@ def main():
     check("push to your repo", code == 200 and M.git("rev-parse", t["tree"], cwd=M.host) == p["sha"], p)
     M.call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
     M.status_is(tid, "done")
-    check("done removes the worktree", not (M.slot_dir / "trees" / t["tree"]).exists())
+    check("done removes the worktree", not (M.crow_dir / "trees" / t["tree"]).exists())
 
     man = M.planned_and_approved("[m] Smoke manual", "manual")
     t = M.status_is(man, "building", timeout=30)
@@ -119,7 +119,7 @@ def main():
     M.git("add", ".", cwd=host2)
     M.git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=host2)
     code, body = M.call("POST", "/api/cm/projects", {"repo": str(host2)}, timeout=60)
-    check("add a project (creates its sandbox)", code == 200 and (M.tmp / "projects" / "shop" / "sandbox.toml").exists(), body)
+    check("add a project (creates its sandbox)", code == 200 and (M.tmp / "projects" / "shop" / "crow.toml").exists() and (M.tmp / "projects" / "shop" / "crow-1" / "shop" / ".git").exists(), body)
 
     st = sh("docker", "exec", NAME, "crowmark", "status", "--config", str(M.tmp / "crowmark.toml"))
     check("CLI inside the container", st.returncode == 0 and "shop" in st.stdout, st.stdout + st.stderr)

@@ -40,16 +40,10 @@ pub struct Plan {
 }
 
 /// `serve` plus the options to bake in. Paths must already be absolute.
-pub fn serve_args(config: Option<&Path>, sandboxes: &[PathBuf], slot: Option<u32>) -> Result<Vec<String>, String> {
+pub fn serve_args(config: Option<&Path>) -> Result<Vec<String>, String> {
     let mut a = vec!["serve".to_string()];
     if let Some(c) = config {
         a.extend(["--config".to_string(), text(c)?]);
-    }
-    for s in sandboxes {
-        a.extend(["--sandbox".to_string(), text(s)?]);
-    }
-    if let Some(n) = slot {
-        a.extend(["--slot".to_string(), n.to_string()]);
     }
     Ok(a)
 }
@@ -396,8 +390,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub struct Install {
     /// The settings file, if one was used (made absolute).
     pub config: Option<PathBuf>,
-    pub sandboxes: Vec<PathBuf>,
-    pub slot: Option<u32>,
 }
 
 pub fn url(cfg: &Config) -> String {
@@ -408,12 +400,8 @@ pub fn url(cfg: &Config) -> String {
 pub fn plan(cfg: &Config, i: &Install) -> Result<Plan, String> {
     let exe = std::env::current_exe().map_err(|e| format!("can't find this program's path: {e}"))?;
     let abs = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
-    for s in &i.sandboxes {
-        crate::workspaces::from_sandbox(s, i.slot)?;
-    }
-    let sandboxes = i.sandboxes.iter().map(|s| abs(s)).collect::<Result<Vec<_>, _>>()?;
     let config = i.config.as_deref().map(abs).transpose()?;
-    let mut args = serve_args(config.as_deref(), &sandboxes, i.slot)?;
+    let mut args = serve_args(config.as_deref())?;
     let log = cfg.data_dir.join(LOG);
     if cfg!(windows) {
         args.extend(["--log-file".to_string(), text(&log)?]);
@@ -750,17 +738,17 @@ mod tests {
 
     #[test]
     fn serve_args_carry_the_options() {
-        let a = serve_args(Some(Path::new("/etc/cm/crowmark.toml")), &[PathBuf::from("/a b/slot"), PathBuf::from("/c")], Some(2)).unwrap();
-        assert_eq!(a, ["serve", "--config", "/etc/cm/crowmark.toml", "--sandbox", "/a b/slot", "--sandbox", "/c", "--slot", "2"]);
-        assert_eq!(serve_args(None, &[], None).unwrap(), ["serve"]);
+        let a = serve_args(Some(Path::new("/etc/cm b/crowmark.toml"))).unwrap();
+        assert_eq!(a, ["serve", "--config", "/etc/cm b/crowmark.toml"]);
+        assert_eq!(serve_args(None).unwrap(), ["serve"]);
     }
 
     #[test]
     fn systemd_unit_quotes_every_word() {
-        let p = plan("/home/me/my apps/crowmark", &["serve", "--sandbox", r#"/home/me/it's "here"/100%$HOME\x"#], "/home/me", "");
+        let p = plan("/home/me/my apps/crowmark", &["serve", "--config", r#"/home/me/it's "here"/100%$HOME\x"#], "/home/me", "");
         let u = systemd_unit(&p).unwrap();
         let exec = u.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
-        assert_eq!(exec, r#"ExecStart="/home/me/my apps/crowmark" "serve" "--sandbox" "/home/me/it's \"here\"/100%%$$HOME\\x""#);
+        assert_eq!(exec, r#"ExecStart="/home/me/my apps/crowmark" "serve" "--config" "/home/me/it's \"here\"/100%%$$HOME\\x""#);
         assert!(u.contains("Environment=\"PATH=/opt/homebrew/bin:/usr/bin:/my tools\"\n"), "{u}");
         for want in ["Restart=on-failure\n", "WorkingDirectory=%h\n", "WantedBy=default.target\n", "Description=Crowmark (web UI on http://127.0.0.1:7878)\n"] {
             assert!(u.contains(want), "{want} in {u}");
@@ -774,9 +762,9 @@ mod tests {
 
     #[test]
     fn launchd_plist_escapes_xml() {
-        let p = plan("/Users/me/Apps & Tools/crowmark", &["serve", "--sandbox", "/Users/me/<slot> \"one\""], "/Users/me", "/Users/me/Library/Application Support/crowmark/crowmark.log");
+        let p = plan("/Users/me/Apps & Tools/crowmark", &["serve", "--config", "/Users/me/<cfg> \"one\""], "/Users/me", "/Users/me/Library/Application Support/crowmark/crowmark.log");
         let x = launchd_plist(&p).unwrap();
-        assert!(x.contains("<string>/Users/me/Apps &amp; Tools/crowmark</string>\n\t\t<string>serve</string>\n\t\t<string>--sandbox</string>\n\t\t<string>/Users/me/&lt;slot&gt; &quot;one&quot;</string>\n\t</array>"), "{x}");
+        assert!(x.contains("<string>/Users/me/Apps &amp; Tools/crowmark</string>\n\t\t<string>serve</string>\n\t\t<string>--config</string>\n\t\t<string>/Users/me/&lt;cfg&gt; &quot;one&quot;</string>\n\t</array>"), "{x}");
         assert!(x.contains("<key>Label</key>\n\t<string>dev.crowmark.serve</string>"));
         assert!(x.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(x.contains("<key>SuccessfulExit</key>\n\t\t<false/>"), "restarts only after a crash");
@@ -793,7 +781,7 @@ mod tests {
         assert_eq!(windows_arg("serve"), "serve");
         assert_eq!(windows_arg(r"C:\Users\me\AppData\Local\Programs\crowmark\crowmark.exe"), r"C:\Users\me\AppData\Local\Programs\crowmark\crowmark.exe");
         assert_eq!(windows_arg(r"C:\Program Files\crowmark\crowmark.exe"), r#""C:\Program Files\crowmark\crowmark.exe""#);
-        assert_eq!(windows_arg(r"C:\my slots\"), r#""C:\my slots\\""#, "a trailing backslash mustn't escape the closing quote");
+        assert_eq!(windows_arg(r"C:\my files\"), r#""C:\my files\\""#, "a trailing backslash mustn't escape the closing quote");
         assert_eq!(windows_arg(r#"a "b" c"#), r#""a \"b\" c""#);
         assert_eq!(windows_arg(""), r#""""#);
     }
@@ -801,11 +789,11 @@ mod tests {
     #[test]
     fn task_xml_runs_hidden_at_logon() {
         let p = plan(r"C:\Users\Jo Smith\AppData\Local\Programs\crowmark\crowmark.exe",
-            &["serve", "--sandbox", r"D:\slots & things\my slot\", "--log-file", r"C:\Users\Jo Smith\AppData\Roaming\crowmark\crowmark.log"],
+            &["serve", "--config", r"D:\configs & things\my config\", "--log-file", r"C:\Users\Jo Smith\AppData\Roaming\crowmark\crowmark.log"],
             r"C:\Users\Jo Smith", "");
         let x = task_xml(&p, r"PC\Jo Smith", r"C:\Windows\System32\conhost.exe").unwrap();
         assert!(x.contains(r"<Command>C:\Windows\System32\conhost.exe</Command>"), "{x}");
-        assert!(x.contains(r#"<Arguments>--headless &quot;C:\Users\Jo Smith\AppData\Local\Programs\crowmark\crowmark.exe&quot; serve --sandbox &quot;D:\slots &amp; things\my slot\\&quot; --log-file &quot;C:\Users\Jo Smith\AppData\Roaming\crowmark\crowmark.log&quot;</Arguments>"#), "{x}");
+        assert!(x.contains(r#"<Arguments>--headless &quot;C:\Users\Jo Smith\AppData\Local\Programs\crowmark\crowmark.exe&quot; serve --config &quot;D:\configs &amp; things\my config\\&quot; --log-file &quot;C:\Users\Jo Smith\AppData\Roaming\crowmark\crowmark.log&quot;</Arguments>"#), "{x}");
         assert!(x.contains(r"<UserId>PC\Jo Smith</UserId>"));
         assert_eq!(x.matches("<UserId>").count(), 2, "trigger and principal: this user only");
         for want in ["<LogonType>InteractiveToken</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>", "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
@@ -814,7 +802,7 @@ mod tests {
             assert!(x.contains(want), "{want}");
         }
         let mut bad = p.clone();
-        bad.args[2] = r"C:\%USERPROFILE%\slot".into();
+        bad.args[2] = r"C:\%USERPROFILE%\cfg".into();
         assert!(task_xml(&bad, "me", r"C:\Windows\System32\conhost.exe").unwrap_err().contains('%'));
         let b = utf16le("<a/>");
         assert_eq!(&b[..4], &[0xFF, 0xFE, b'<', 0]);

@@ -1,5 +1,5 @@
-//! Secret files listed in sandbox.toml (`[[project.secrets]]`), copied into a
-//! slot's clone (0600) when it's created. By convention the host copy is a
+//! Secret files listed in crow.toml (`[[project.secrets]]`), copied into a
+//! crow's clone (0600) when it's made. By convention the host copy is a
 //! redacted `.agents` file (`.env.agents`).
 
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub fn resolve_host_path(s: &Secret, root: &Path) -> PathBuf {
 }
 
 /// Copy each secret into the clone (0600). `false` = host file missing (soft).
-pub fn copy_secrets_to_slot(p: &ProjectSpec, root: &Path, clone: &Path) -> Result<Vec<(Secret, bool)>, String> {
+pub fn copy_secrets(p: &ProjectSpec, root: &Path, clone: &Path) -> Result<Vec<(Secret, bool)>, String> {
     let mut out = Vec::new();
     for s in &p.secrets {
         let src = resolve_host_path(s, root);
@@ -80,7 +80,7 @@ mod tests {
             Secret { host: ".env.agents".into(), slot: ".env".into() },
             Secret { host: "missing.agents".into(), slot: "deep/x".into() },
         ] };
-        let r = copy_secrets_to_slot(&spec, root.path(), clone.path()).unwrap();
+        let r = copy_secrets(&spec, root.path(), clone.path()).unwrap();
         assert_eq!(r.iter().map(|x| x.1).collect::<Vec<_>>(), vec![true, false]);
         #[cfg(unix)]
         {
@@ -91,7 +91,7 @@ mod tests {
             let victim = root.path().join("victim");
             std::fs::write(&victim, "keep").unwrap();
             std::os::unix::fs::symlink(&victim, clone2.path().join(".env")).unwrap();
-            assert!(copy_secrets_to_slot(&spec, root.path(), clone2.path()).unwrap_err().contains("symlink"));
+            assert!(copy_secrets(&spec, root.path(), clone2.path()).unwrap_err().contains("symlink"));
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         }
 

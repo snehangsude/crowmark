@@ -25,12 +25,17 @@ Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lin
   `/exit` → 0, `/fail` → 3. A card titled [stubborn] ignores Ctrl+C and hangups
   and keeps running after its terminal goes (only TERM/KILL stop it); its pid
   is in $FAKE_SBX_STATE/stubborn-<tree>.pid.
+$FAKE_SCENE (optional, for the docs screenshots): a JSON file of card title →
+  {"plan": text, "files": {path: text}, "commit": msg, "intro": text, "reply": text}:
+  that card's plan, what its build writes and commits, and what its
+  interactive session prints (intro at start, reply to each line).
 """
 import glob, json, os, re, signal, sys, time
 from pathlib import Path
 
 state = Path(os.environ.get("FAKE_SBX_STATE", "/tmp"))
 argv = sys.argv[1:]
+scene = json.loads(Path(os.environ["FAKE_SCENE"]).read_text()) if os.environ.get("FAKE_SCENE") else {}
 
 
 def out(o):
@@ -64,7 +69,8 @@ if "-p" not in argv:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         (state / f"stubborn-{tree}.pid").write_text(str(os.getpid()))
-    print(f"FAKE CLAUDE in trees/{tree}", flush=True)
+    act = scene.get(sess_file.read_text() if sess_file and sess_file.is_file() else "", {})
+    print(act["intro"].replace("{tree}", tree) if "intro" in act else f"FAKE CLAUDE in trees/{tree}", end="" if "intro" in act else "\n", flush=True)
     try:
         for line in sys.stdin:
             line = line.rstrip("\n")
@@ -72,7 +78,7 @@ if "-p" not in argv:
                 sys.exit(0)
             if line == "/fail":
                 sys.exit(3)
-            print(f"you said: {line}", flush=True)
+            print(act["reply"] if "reply" in act else f"you said: {line}", end="" if "reply" in act else "\n", flush=True)
     except OSError:
         pass  # the terminal went away
     if stubborn:
@@ -147,6 +153,8 @@ if "# Task\n" in prompt:
     def finish(code, text, is_error=False):
         result(code, text, sid, is_error)
 
+    if "plan" in scene.get(title, {}):
+        finish(0, "Here's the plan.\n\n" + scene[title]["plan"])
     if "[slow]" in title:
         hang(rid)
         finish(0, "too late")
@@ -215,6 +223,14 @@ if resume and (sessions / resume).exists():
         result(0, "I need a decision first.\n\nQUESTION [product]: Should the new button be blue or green?", sid)
     if "[tech]" in title and not answered:
         result(0, "Quick one.\nQUESTION [technical]: Which module holds the request handler?", sid)
+    import subprocess
+    if "files" in scene.get(title, {}):
+        for f, text in scene[title]["files"].items():
+            os.makedirs(os.path.dirname(f) or ".", exist_ok=True)
+            Path(f).write_text(text)
+        subprocess.run(["git", "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-c", "user.email=agent@example.invalid", "-c", "user.name=agent", "commit", "-qm", scene[title].get("commit", "build")], capture_output=True)
+        result(0, "Done: implemented it and committed.", sid, turns=6, cost=0.3)
     # Do the work in the worktree.
     os.makedirs("src", exist_ok=True)
     Path("src/feature.txt").write_text(f"{title} run {n}\n" + ("fixed-after-review\n" if "A reviewer asked for changes" in prompt else ""))
@@ -233,7 +249,6 @@ if resume and (sessions / resume).exists():
         passing = False
     slow = "sleep 4\n" if "[slowcheck]" in title else ""
     Path("check.sh").write_text(slow + ("echo checking\nexit 0\n" if passing else "echo 'FAILED test_empty'\nexit 1\n"))
-    import subprocess
     subprocess.run(["git", "add", "-A"], capture_output=True)
     subprocess.run(["git", "-c", "user.email=agent@example.invalid", "-c", "user.name=agent", "commit", "-qm", f"build run {n}"], capture_output=True)
     result(0, "Done: implemented it and committed.", sid, turns=6, cost=0.3)

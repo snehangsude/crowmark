@@ -124,6 +124,9 @@ pub struct State {
     /// Workspaces whose sandboxes you stopped: nothing new starts in them
     /// until you start them again.
     pub held: BTreeSet<String>,
+    /// "Open manual sessions in my terminal", once set in the UI (else the
+    /// config's `[defaults] open_sessions_in_terminal`).
+    pub open_in_terminal: Option<bool>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -161,6 +164,11 @@ impl State {
         match e.kind.as_str() {
             "dispatch.paused" => self.paused = true,
             "dispatch.resumed" => self.paused = false,
+            "settings.changed" => {
+                if let Some(b) = d.get("open_sessions_in_terminal").and_then(Value::as_bool) {
+                    self.open_in_terminal = Some(b);
+                }
+            }
             "workspace.held" => {
                 if let Some(w) = s(d, "workspace") {
                     self.held.insert(w);

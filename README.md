@@ -169,7 +169,11 @@ konsole, kitty, alacritty, wezterm, xterm, on your desktop (DISPLAY or
 WAYLAND_DISPLAY). macOS: Terminal (or the app named in `$TERMINAL`, e.g.
 iTerm). Windows: Windows Terminal, else a console window. In the Docker
 image, or with no desktop, it shows the command to paste instead (`docker
-compose exec crowmark crowmark attach …` for the image).
+compose exec crowmark crowmark attach …` for the image). Tick **Open manual
+sessions in my terminal** (Session box, or the approval card) and every
+manual session, take-over and reopen opens one by itself. It's off by
+default (`[defaults] open_sessions_in_terminal` in crowmark.toml); the
+switch overrides that and is kept across restarts (in the journal).
 
 As a service, Crowmark opens windows on your desktop too: a LaunchAgent
 (macOS) and a logon task (Windows) run in your session. A systemd user

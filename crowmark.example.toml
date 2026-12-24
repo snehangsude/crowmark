@@ -13,6 +13,7 @@ plan_dollars = 1.0               # cap for the read-only planning run
 plan_minutes = 15
 # budget = { turns = 40, minutes = 25, dollars = 2.0 }   # optional, per card build; default: no limit
 models = { plan = "claude-opus-5-5", build = "claude-sonnet-5-5", sub = "claude-haiku-5-5", auto = "claude-haiku-5-5", review = "claude-opus-5-5" }
+open_sessions_in_terminal = false   # open your terminal app on every manual session, take-over and reopen; the UI's switch overrides it
 
 [master]
 model = "claude-sonnet-5-5"

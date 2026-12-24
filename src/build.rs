@@ -94,6 +94,10 @@ impl App {
             "mode": binding.mode, "pane": pane, "window": tree, "session_run": session_run, "reopen": reopen, "take_over": start == Start::TakeOver,
             "resumed_plan_session": !reopen && t.plan_session.is_some(), "model": binding.models.build, "sandbox": sandbox,
         }))?;
+        if self.open_in_terminal() {
+            let (me, id) = (self.clone(), t.id.clone());
+            tokio::spawn(async move { me.auto_open_terminal(&id).await });
+        }
         Ok(true)
     }
 
@@ -205,6 +209,28 @@ impl App {
             }
             crate::opener::Opened::Paste { command, why } => Ok(json!({"opened": false, "command": command, "why": why})),
         }
+    }
+
+    /// "Open manual sessions in my terminal" is on and a session started.
+    async fn auto_open_terminal(&self, id: &str) {
+        if self.attachable(id).await.is_err() {
+            return;
+        }
+        let (kind, data) = match self.open_terminal_for(id).await {
+            Ok(crate::opener::Opened::Yes { terminal }) => ("session.terminal_opened", json!({"terminal": terminal, "auto": true})),
+            Ok(crate::opener::Opened::Paste { command, why }) => ("session.terminal_not_opened", json!({"why": why, "command": command, "auto": true})),
+            Err(e) => ("session.terminal_not_opened", json!({"why": e, "auto": true})),
+        };
+        let _ = self.record(Some(id), kind, "crowmark", data);
+    }
+
+    /// Open manual sessions in your terminal: the UI's switch, else the config's default.
+    pub fn open_in_terminal(&self) -> bool {
+        self.state.lock().unwrap().open_in_terminal.unwrap_or(self.cfg.defaults.open_sessions_in_terminal)
+    }
+
+    pub fn set_open_in_terminal(&self, on: bool, actor: &str) -> Result<(), String> {
+        self.record(None, "settings.changed", actor, json!({"open_sessions_in_terminal": on})).map(|_| ())
     }
 
     /// The session's screen, as text (also works after it exited).

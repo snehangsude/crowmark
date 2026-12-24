@@ -1510,6 +1510,7 @@ def main():
     @scenario
     def open_in_terminal():  # noqa: C901
         nonlocal sy
+        settings = lambda: call("GET", "/api/cm/settings")[1]["open_sessions_in_terminal"]
         # No desktop (as for every other scenario): the command to paste, never the token.
         tid = planned_and_approved("[m] Open my terminal", "manual")
         status_is(tid, "building")
@@ -1530,8 +1531,10 @@ def main():
         stop(sy)
         desk = {"DISPLAY": ":99", "TERMINAL": str(fake), "FAKE_TERMINAL_LOG": str(log)}
         sy = start(extra_env=desk)
+        assert settings() is False, "off unless you turn it on"
         tid = planned_and_approved("[m] Open my terminal 2", "manual")
         status_is(tid, "building")
+        assert not opened(), "nothing opens by itself while the setting is off"
         code, r = call("POST", f"/api/cm/tasks/{tid}/terminal")
         assert code == 200 and r == {"opened": True, "terminal": str(fake)}, r
         rec = opened()[-1]
@@ -1561,9 +1564,29 @@ def main():
         assert code == 200 and r["opened"] is False and "exited with" in r["why"] and f"attach {tid}" in r["command"], r
         (tmp / "terminal.jsonl.fail").unlink()
 
-        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        # "Open manual sessions in my terminal": new manual sessions and take-overs open by themselves.
+        code, r = call("POST", "/api/cm/settings", {"open_sessions_in_terminal": True})
+        assert code == 200 and r["open_sessions_in_terminal"] is True and r["default"]["open_sessions_in_terminal"] is False, r
+        assert call("POST", "/api/cm/settings", {"open_sessions_in_terminal": "yes"})[0] == 422
+        auto = planned_and_approved("[m] Opens by itself", "manual")
+        wait_for(lambda: any(auto in x["argv"] for x in opened()), "a terminal for the new session")
+        assert [e["data"] for e in journal(auto) if e["kind"] == "session.terminal_opened"] == [{"terminal": str(fake), "auto": True}]
+        took = planned_and_approved("[m][ask] Taken over", "assisted")
+        status_is(took, "needs_you")
+        assert call("POST", f"/api/cm/tasks/{took}/takeover")[0] == 200
+        wait_for(lambda: any(took in x["argv"] for x in opened()), "a terminal for the take-over")
+        for x in (tid, auto, took):
+            call("POST", f"/api/cm/tasks/{x}/cancel", {})
+        # It's kept across restarts; with no desktop, the journal says why nothing opened.
         stop(sy)
         sy = start()
+        assert settings() is True
+        nodesk = planned_and_approved("[m] No desktop now", "manual")
+        wait_for(lambda: "session.terminal_not_opened" in kinds(nodesk), "said why")
+        why = [e["data"] for e in journal(nodesk) if e["kind"] == "session.terminal_not_opened"][0]
+        assert "no desktop" in why["why"] and f"attach {nodesk}" in why["command"], why
+        assert call("POST", "/api/cm/settings", {"open_sessions_in_terminal": False})[1]["open_sessions_in_terminal"] is False
+        call("POST", f"/api/cm/tasks/{nodesk}/cancel", {})
 
     @scenario
     def import_from_slot():

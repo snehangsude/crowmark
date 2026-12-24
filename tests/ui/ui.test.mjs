@@ -262,6 +262,14 @@ await step('manual session', async () => {
   await page.evaluate(() => window.CM.refresh());
   await page.waitForTimeout(300);
   check('the command stays shown through a live update', await page.locator('#term-cmd').count() === 1);
+  check('"Open manual sessions in my terminal" is off by default', !(await page.isChecked('#term-auto')));
+  await page.check('#term-auto');
+  await toastHas(/open in your terminal/);
+  check('turning it on is saved', (await api('GET', '/api/cm/settings')).body.open_sessions_in_terminal === true);
+  await page.waitForSelector('#term-auto:checked');
+  await page.uncheck('#term-auto');
+  await toastHas(/stay in the browser/);
+  check('and off again', (await api('GET', '/api/cm/settings')).body.open_sessions_in_terminal === false);
 });
 
 await step('transcript', async () => {

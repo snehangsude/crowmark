@@ -47,6 +47,11 @@ pub struct Defaults {
     /// Where `crowmark add` / "Add project" puts new project folders.
     #[serde(default = "default_projects_dir")]
     pub projects_dir: PathBuf,
+    /// Open your terminal, attached, whenever a manual session starts (a
+    /// manual build, a take-over, a reopen). The UI's switch overrides this
+    /// once used.
+    #[serde(default)]
+    pub open_sessions_in_terminal: bool,
 }
 
 fn default_projects_dir() -> PathBuf {
@@ -99,6 +104,7 @@ impl Default for Defaults {
             plan_dollars: default_plan_dollars(),
             plan_minutes: default_plan_minutes(),
             projects_dir: default_projects_dir(),
+            open_sessions_in_terminal: false,
         }
     }
 }
@@ -328,6 +334,9 @@ projects = { io = "api" }
         assert_eq!(c.listen, "127.0.0.1:7878");
         assert_eq!(c.workspaces[1].mode_cap, "assisted");
         assert_eq!(c.defaults.budget, crate::model::Budget::default(), "no budget unless you set one");
+        assert!(!c.defaults.open_sessions_in_terminal, "sessions stay in the browser unless you say");
+        let on: Config = toml::from_str("[defaults]\nopen_sessions_in_terminal = true\n").unwrap();
+        assert!(on.defaults.open_sessions_in_terminal);
         let urls: Vec<String> = ["127.0.0.1:7878", "0.0.0.0:7878", "[::]:9", "[::1]:9"].iter()
             .map(|l| Config { listen: l.to_string(), ..c.clone() }.local_url()).collect();
         assert_eq!(urls, ["http://127.0.0.1:7878", "http://127.0.0.1:7878", "http://[::1]:9", "http://[::1]:9"]);

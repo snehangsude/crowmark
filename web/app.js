@@ -34,7 +34,7 @@
     projects: [], ws: [], projectsDir: '', sy: { tasks: [], paused: false, workspaces: [] }, cards: [], pid: localStorage.getItem('cm-project') || '',
     sel: null, task: null, tab: 'card', sub: 'overview', runs: {}, runSel: null, follow: true, full: false, diff: null, screen: null,
     master: { history: [], model: '', watch_minutes: 0 }, models: null, draft: {}, busy: '', adding: null, newcard: null, feed: [],
-    termCmd: {},
+    settings: { open_sessions_in_terminal: false }, termCmd: {},
   };
 
   async function call(method, path, body) {
@@ -60,8 +60,8 @@
   const projName = id => (S.projects.find(p => p.id === id) || {}).name || id;
 
   async function loadAll() {
-    const [projects, ws, sy] = await Promise.all([call('GET', '/api/projects'), call('GET', '/api/cm/projects'), call('GET', '/api/cm/state')]);
-    S.projects = projects; S.ws = ws.workspaces; S.projectsDir = ws.projects_dir; S.sy = sy;
+    const [projects, ws, sy, settings] = await Promise.all([call('GET', '/api/projects'), call('GET', '/api/cm/projects'), call('GET', '/api/cm/state'), call('GET', '/api/cm/settings')]);
+    S.projects = projects; S.ws = ws.workspaces; S.projectsDir = ws.projects_dir; S.sy = sy; S.settings = settings;
     if (!S.projects.some(p => p.id === S.pid)) S.pid = (S.projects[0] || {}).id || '';
     if (!S.models) S.models = await call('GET', '/api/cm/models');
     await loadCards();
@@ -242,6 +242,7 @@
       <div class="h">Mode ${help('Manual: you drive an interactive session. Assisted: it builds alone and stops for every question. Auto: it also answers bounded technical questions; needs at least one real check; product calls still come to you.')}</div>
       <div class="row"><select class="sel" id="mode" data-act="mode" data-draft="mode">${modes}</select><span class="mute">${E((p.why || []).join('; '))}</span></div>
       <div class="mute" id="auto-note" style="margin-top:6px" ${dv('mode', b.mode) === 'auto' ? '' : 'hidden'}>${E(AUTO_NOTE)}</div>
+      <div class="row" style="margin-top:6px">${termSwitch()}</div>
       <div class="h">Models per step</div><table class="t">${rows}</table><div id="est" style="margin-top:6px"></div>
       <div class="h">Budget ${help('Optional limits for the whole build (all runs, answers and review). Leave a field empty for no limit. When a limit runs out it stops and asks you.')}</div>
       <div class="row"><label>turns <input class="in num" id="b-turns" data-draft="b-turns" type="number" min="1" placeholder="no limit" value="${A(dv('b-turns', b.budget.turns))}"></label><label>minutes <input class="in num" id="b-min" data-draft="b-min" type="number" min="1" placeholder="no limit" value="${A(dv('b-min', b.budget.minutes))}"></label><label>$ <input class="in num" id="b-usd" data-draft="b-usd" type="number" min="0.01" step="0.01" placeholder="no limit" value="${A(dv('b-usd', b.budget.dollars))}"></label></div>
@@ -301,6 +302,9 @@
       <div class="mute" style="font-size:12px;margin-top:4px">Sends this card's branch to your repo${p && p.to ? ` (<span class="mono">${E(p.to)}</span>)` : ''}. Only Crowmark pushes; agents can't.</div></div>`;
   }
 
+  // "Open manual sessions in my terminal": one switch, shown where sessions start.
+  const termSwitch = () => `<label class="mute row" style="gap:5px;font-size:12.5px"><input type="checkbox" data-act="term-auto" id="term-auto" ${S.settings.open_sessions_in_terminal ? 'checked' : ''}> Open manual sessions in my terminal
+    ${help('When a manual session starts (a manual build, Take over, Reopen), Crowmark opens your terminal app attached to it, as Open in terminal does. Off: the session stays in this pane until you open it.')}</label>`;
   function termCmdView() {
     const c = S.termCmd[S.sel]; if (!c) return '';
     return `<div class="box" id="term-cmd" style="margin-top:8px"><div class="mute">${E(c.why)}. Run this in a terminal instead:</div>
@@ -311,7 +315,7 @@
     const attached = alive && sc.attached ? `<span class="chip t-run" title="crowmark attach">${E(sc.attached)} terminal${sc.attached > 1 ? 's' : ''}</span>` : '';
     return `<div class="box" id="session"><div class="row"><b class="grow">Session ${alive ? '(live)' : t.status === 'ended' ? '(exited)' : ''}</b>${attached}
       ${t.status === 'building' ? `<button class="btn" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''} title="Your terminal on this session (crowmark attach)">Open in terminal</button>` : ''}</div>
-      ${t.status === 'building' ? termCmdView() : ''}
+      ${t.status === 'building' ? `<div class="row" style="margin:4px 0 6px">${termSwitch()}</div>${termCmdView()}` : ''}
       <div class="pre screen" id="screen">${E(sc ? sc.text : 'loading…')}</div>
       ${t.status === 'building' ? `<textarea class="ta" id="send" data-draft="send" placeholder="Type to the session; Send presses Enter">${E(draft('send'))}</textarea>
       <div class="row" style="margin-top:6px"><button class="btn pri" data-act="send" id="send-btn">Send</button><button class="btn bad" data-act="cancel">Cancel</button></div>`
@@ -477,6 +481,8 @@
       act('term', () => call('POST', `/api/cm/tasks/${id()}/terminal`), r => r.opened ? `Opening ${r.terminal}` : 'Paste the command in a terminal')
         .then(r => { if (r.opened) delete S.termCmd[card]; else S.termCmd[card] = r; renderRight(); }).catch(() => {});
     },
+    'term-auto': el => act('settings', () => call('POST', '/api/cm/settings', { open_sessions_in_terminal: el.checked }),
+      r => r.open_sessions_in_terminal ? 'Manual sessions open in your terminal' : 'Manual sessions stay in the browser').catch(() => {}),
     'copy-cmd': () => {
       const c = S.termCmd[S.sel]; if (!c) return;
       const done = () => toast('Copied');

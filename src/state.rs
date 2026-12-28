@@ -115,6 +115,9 @@ pub struct Task {
     /// Crowmark restarted during this step ("checks" or "review"): the next
     /// headless step picks up there instead of running the build again.
     pub resume: Option<String>,
+    /// When the session it holds now started (planning, a build step, or a
+    /// live session); None while it holds none.
+    pub running_since: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -127,6 +130,8 @@ pub struct State {
     /// "Open manual sessions in my terminal", once set in the UI (else the
     /// config's `[defaults] open_sessions_in_terminal`).
     pub open_in_terminal: Option<bool>,
+    /// Agent sandboxes Crowmark made on its own (`sandbox.created`, auto).
+    pub auto_sandboxes: BTreeSet<String>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -160,8 +165,30 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Entry) {
+        // What session the task holds, before and after: a new one starts its clock.
+        let held = |st: &State| e.task_id.as_ref().and_then(|id| st.tasks.get(id))
+            .map(|t| (t.status.is_running(), t.status, t.phase.clone(), t.pane.clone(), t.current_run.clone()));
+        let before = held(self);
+        self.apply_inner(e);
+        if let Some(t) = e.task_id.as_ref().and_then(|id| self.tasks.get_mut(id)) {
+            if !t.status.is_running() {
+                t.running_since = None;
+            } else if t.running_since.is_none() || before != Some((true, t.status, t.phase.clone(), t.pane.clone(), t.current_run.clone())) {
+                t.running_since = Some(e.at.clone());
+            }
+        }
+    }
+
+    fn apply_inner(&mut self, e: &Entry) {
         let d = &e.data;
         match e.kind.as_str() {
+            "sandbox.created" => {
+                if d.get("auto").and_then(Value::as_bool) == Some(true) {
+                    if let Some(sb) = s(d, "sandbox") {
+                        self.auto_sandboxes.insert(sb);
+                    }
+                }
+            }
             "dispatch.paused" => self.paused = true,
             "dispatch.resumed" => self.paused = false,
             "settings.changed" => {
@@ -227,6 +254,7 @@ impl State {
                     secrets: Vec::new(),
                     late_edit: None,
                     resume: None,
+                    running_since: None,
                 });
                 return;
             }
@@ -646,5 +674,22 @@ mod tests {
         es.push(e(6, Some("a"), "task.finished", json!({"outcome": "done"})));
         let st = State::replay(&es);
         assert_eq!((st.tasks["a"].status, st.tasks["a"].build_sessions), (Status::Done, 2));
+    }
+
+    #[test]
+    fn session_clock_and_auto_sandboxes() {
+        let mut es = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})),
+            e(2, Some("a"), "plan.started", json!({"run_id": "p1", "sandbox": "sb-2"})),
+            e(3, Some("a"), "tree.ready", json!({"run_id": "p1", "tree": "t"})),
+        ];
+        let st = State::replay(&es);
+        assert_eq!(st.tasks["a"].running_since.as_deref(), Some("t2"), "from when planning started, not the last entry");
+        es.push(e(4, Some("a"), "plan.failed", json!({"run_id": "p1", "error": "x"})));
+        assert_eq!(State::replay(&es).tasks["a"].running_since, None, "holds no session");
+        es.push(e(5, None, "sandbox.created", json!({"workspace": "w", "sandbox": "sb-2", "auto": true})));
+        es.push(e(6, None, "sandbox.created", json!({"workspace": "w", "sandbox": "sb-3"})));
+        let st = State::replay(&es);
+        assert!(st.auto_sandboxes.contains("sb-2") && !st.auto_sandboxes.contains("sb-3"));
     }
 }

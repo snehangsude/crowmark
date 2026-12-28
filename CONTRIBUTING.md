@@ -31,7 +31,13 @@ Look at each one before committing it.
 
 ## Releases
 
-Push a tag like `v0.1.1`. The Release workflow publishes the GitHub release
+1. Bump `version` in `Cargo.toml` (e.g. `"0.1.2"`; `crowmark --version`
+   comes from it), run `cargo build` so `Cargo.lock` follows, and commit
+   both.
+2. Push a tag for that commit: `v` + the same version, like `v0.1.2`.
+
+The Release workflow stops before building anything if the tag (without
+the `v`) isn't the `Cargo.toml` version. It publishes the GitHub release
 as soon as the Linux and Windows archives are built; the macOS archive is
 added to it (and `SHA256SUMS` rewritten) when its build finishes. If that
 build was cancelled or timed out for want of a macOS runner, open the run

@@ -19,8 +19,29 @@ on:
 permissions: {}
 
 jobs:
+  # Before anything is built: `crowmark --version` comes from Cargo.toml, so a
+  # tag that doesn't match it would ship binaries that name another version.
+  version:
+    name: Tag matches Cargo.toml
+    permissions: { contents: read }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the tag with the package version
+        env: { TAG: "${{ github.ref_name }}" }
+        run: |
+          want="${TAG#v}"
+          have=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "$want" != "$have" ]; then
+            echo "::error file=Cargo.toml::Tag $TAG is version $want, but Cargo.toml says version = \"$have\". Set version = \"$want\" in Cargo.toml, run cargo build (updates Cargo.lock), commit both, then move the tag to that commit."
+            exit 1
+          fi
+          echo "Tag $TAG matches Cargo.toml (version $have)."
+
   binaries:
     name: ${{ matrix.target }}
+    needs: version
     permissions: { contents: read }
     strategy:
       fail-fast: false
@@ -52,6 +73,7 @@ jobs:
   # queued for one isn't limited by it.
   macos:
     name: aarch64-apple-darwin
+    needs: version
     permissions: { contents: read }
     runs-on: macos-latest
     timeout-minutes: 45
@@ -103,6 +125,7 @@ jobs:
         run: bash .github/scripts/release-assets.sh "$GITHUB_REF_NAME" dist/*
 
   image:
+    needs: version
     permissions: { contents: read, packages: write }
     runs-on: ubuntu-24.04
     steps:

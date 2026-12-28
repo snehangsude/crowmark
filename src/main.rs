@@ -374,13 +374,14 @@ fn status(c: &Client) {
 
 fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Option<u32>, agent: Option<u32>) {
     let p = c.call("GET", "/api/cm/projects", None);
-    let (ws_id, tree, card_sandbox) = match &card {
+    let (ws_id, tree, card_sandbox, card_project) = match &card {
         Some(id) => {
             let t = c.call("GET", &format!("/api/cm/tasks/{}", enc(id)), None);
             let tree = t["tree"].as_str().map(str::to_string).unwrap_or_else(|| die("that card has no worktree yet (it's planned first)"));
-            (t["workspace"].as_str().map(str::to_string).unwrap_or_else(|| die("that card has no workspace")), Some(tree), t["sandbox"].as_str().map(str::to_string))
+            (t["workspace"].as_str().map(str::to_string).unwrap_or_else(|| die("that card has no workspace")), Some(tree), t["sandbox"].as_str().map(str::to_string),
+             t["slot_project"].as_str().map(str::to_string))
         }
-        None => (workspace.clone().unwrap_or_else(|| die("which workspace? (see `crowmark status`)")), None, None),
+        None => (workspace.clone().unwrap_or_else(|| die("which workspace? (see `crowmark status`)")), None, None, None),
     };
     let all: Vec<&Value> = p["workspaces"].as_array().into_iter().flatten().collect();
     let mut w = *all.iter().find(|w| w["id"] == ws_id.as_str()).unwrap_or_else(|| die(&format!("no workspace {ws_id}")));
@@ -401,6 +402,12 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Opti
     eprintln!("crowmark: opening {sandbox}{}", tree.as_ref().map(|t| format!(" in trees/{t}")).unwrap_or_default());
     // Agents don't push; Crowmark does.
     let no_push = vec!["--disallowedTools".to_string(), "Bash(git push:*)".to_string()];
+    if let Some(t) = &tree {
+        // Crowmark made this worktree (and its clone): don't open on Claude Code's trust dialog.
+        if let Err(e) = slot::trust::trust(&sandbox, &slot::trust::card_dirs(t, card_project.as_deref())) {
+            eprintln!("crowmark: couldn't mark the worktree trusted in Claude Code ({e}); it may ask you to trust it");
+        }
+    }
     let code = match tree {
         Some(t) => slot::sbx::run_in_subdir(&sandbox, &format!("trees/{}", slot::paths::sanitize_ref(&t)), &no_push),
         None => slot::sbx::run_interactive(&sandbox, &no_push),

@@ -87,6 +87,7 @@ impl App {
         let pidfile = crate::slot::headless::pidfile_path(&session_run);
         let argv = crate::slot::sbx::subdir_argv(&sandbox, &format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)), &claude, Some(&pidfile));
         let crow_dir = crate::slot::paths::crow_dir(&ws.root, ws.crow);
+        self.pre_trust(t, &sandbox, &tree).await;
         let (sb, run) = (sandbox.clone(), session_run.clone());
         let cleanup: crate::term::Cleanup = Box::new(move || { crate::slot::headless::kill_in_sandbox(&sb, &run); });
         let pane = self.term.open_with_cleanup(&crow_dir, &argv, Some(cleanup)).await?;
@@ -99,6 +100,21 @@ impl App {
             tokio::spawn(async move { me.auto_open_terminal(&id).await });
         }
         Ok(true)
+    }
+
+    /// Mark the card's worktree and its clone trusted in Claude Code inside
+    /// the sandbox, so the session doesn't open on its trust dialog (see
+    /// `slot::trust`). If that fails the session still starts (the dialog
+    /// can be answered in it), and the failure is journaled.
+    async fn pre_trust(&self, t: &Task, sandbox: &str, tree: &str) {
+        let dirs = crate::slot::trust::card_dirs(tree, t.slot_project.as_deref());
+        let sb = sandbox.to_string();
+        let r = tokio::task::spawn_blocking(move || crate::slot::trust::trust(&sb, &dirs)).await.unwrap_or_else(|e| Err(e.to_string()));
+        let _ = match r {
+            Ok(r) if r.written => self.record(Some(&t.id), "session.trusted", "crowmark", json!({"folders": r.dirs, "config": r.file})),
+            Ok(_) => return,
+            Err(e) => self.record(Some(&t.id), "session.trust_failed", "crowmark", json!({"error": e})),
+        };
     }
 
     /// Notice sessions that exited (or whose window was closed).

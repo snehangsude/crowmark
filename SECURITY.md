@@ -38,6 +38,18 @@ Claude Code) can:
 - Budgets (turns, dollars) are read from what Claude Code reports. The time
   limit is enforced by Crowmark.
 
+Crowmark also answers one Claude Code question for you: before an
+interactive session starts in a card's worktree (a manual build, Take over,
+Reopen, `crowmark start --card`), it marks that worktree and its project's
+clone as trusted in Claude Code's config inside the sandbox
+(`projects["<path>"].hasTrustDialogAccepted` in `~/.claude.json` there), so
+the session doesn't open on "Trust this repository?". That dialog is there
+so a repo you just downloaded can't run its settings and hooks unasked.
+Here Crowmark made these folders itself, from your own repos, and anything
+they run runs inside the sandbox. Only those folders are marked, and only in
+the sandbox's config (everything else in it is kept); your machine's Claude
+Code config isn't touched. Headless runs (`claude -p`) never ask.
+
 So: keep credentials that could push or deploy **out of the sandbox** (use
 the sbx network policy to block what agents shouldn't reach), and treat every
 pushed branch as code to review.
@@ -88,6 +100,10 @@ Not yet run for real:
   mounts the crow folder (Crowmark expects the same relative layout inside);
 - Claude Code's `--tools ""`, `--disallowedTools` and
   `CLAUDE_CODE_SUBAGENT_MODEL` as used here;
+- the trust record in other Claude Code versions: checked against 2.1.358
+  on Linux (outside a sandbox), where answering Yes from a worktree records
+  its main clone, and an entry for either the worktree or the clone stops
+  the dialog. Crowmark writes both;
 - the Docker image driving the host's `sbx` (socket, login, mounts);
 - Open in terminal with real terminal apps and desktops (tested with a fake
   terminal on Linux): the Linux terminals and Wayland/X11, macOS Terminal

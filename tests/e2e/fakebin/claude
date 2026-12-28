@@ -22,7 +22,11 @@ Headless (-p): stream-json out, prompt on stdin.
   "pause"; "approve" asks for a forbidden action; "garble" replies non-JSON.
   Other prompts: SLEEP → hang, FAIL → exit 3, else echo the first line + cwd.
 Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
-  `/exit` → 0, `/fail` → 3. A card titled [stubborn] ignores Ctrl+C and hangups
+  `/exit` → 0, `/fail` → 3. Like Claude Code, it first asks "Trust this repository?"
+  (❯ No, exit / Yes, I trust this repository; arrow keys + Enter, Esc cancels) unless
+  ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json has projects[<folder>].hasTrustDialogAccepted
+  for its folder, its main clone (from a worktree) or a folder above; No/Esc → exit 1,
+  Yes records it there. Each time it's shown it's logged to $FAKE_SBX_STATE/trust_dialogs.log. A card titled [stubborn] ignores Ctrl+C and hangups
   and keeps running after its terminal goes (only TERM/KILL stop it); its pid
   is in $FAKE_SBX_STATE/stubborn-<tree>.pid.
 $FAKE_SCENE (optional, for the docs screenshots): a JSON file of card title →
@@ -58,8 +62,86 @@ def run_id():
     return best[1] if best else "unknown"
 
 
+def config_file():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("HOME", "/tmp")) / ".claude.json"
+
+
+def main_clone(cwd):
+    """The main clone a worktree belongs to (cwd itself if it isn't one)."""
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd,
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        common = ""
+    return os.path.dirname(common) if common.endswith("/.git") else cwd
+
+
+def trusted(*dirs):
+    try:
+        projects = json.loads(config_file().read_text()).get("projects", {})
+    except (OSError, ValueError):
+        projects = {}
+    for d in dirs:
+        for a in [Path(d), *Path(d).parents]:
+            if (projects.get(str(a)) or {}).get("hasTrustDialogAccepted") is True:
+                return True
+    return False
+
+
+def menu(lines, options):
+    """Claude Code's kind of choice: arrow keys move, Enter picks, Esc cancels (None).
+    Anything else typed is ignored. Needs a terminal; raw mode while it's shown."""
+    import termios, tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    sel = 0
+    def draw(first=False):
+        if not first:
+            sys.stdout.write(f"\x1b[{len(options) + 1}A")
+        for i, o in enumerate(options):
+            sys.stdout.write("\r\x1b[2K" + ("\x1b[36m❯ " if i == sel else "  ") + o + "\x1b[0m\r\n")
+        sys.stdout.write("\r\x1b[2Kenter to confirm · esc to cancel\r\n")
+        sys.stdout.flush()
+    try:
+        sys.stdout.write("".join(f"\r{l}\r\n" for l in lines))
+        draw(True)
+        while True:
+            b = os.read(fd, 1024)
+            if not b:
+                return None
+            i = 0
+            while i < len(b):  # keys can come several to a read
+                k = b[i:i + 3]
+                if k in (b"\x1b[A", b"\x1bOA"):
+                    sel = max(0, sel - 1); draw(); i += 3
+                elif k in (b"\x1b[B", b"\x1bOB"):
+                    sel = min(len(options) - 1, sel + 1); draw(); i += 3
+                elif b[i] in (13, 10):
+                    return sel
+                elif b[i] == 3 or (b[i] == 27 and i == len(b) - 1):
+                    return None  # Ctrl+C, or Esc on its own
+                else:
+                    i += 1
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 if "-p" not in argv:
-    tree = os.path.basename(os.getcwd())
+    import subprocess
+    cwd = os.getcwd()
+    tree = os.path.basename(cwd)
+    clone = main_clone(cwd)
+    if sys.stdin.isatty() and not trusted(cwd, clone):
+        with (state / "trust_dialogs.log").open("a") as fh:
+            fh.write(json.dumps({"tree": tree, "config": str(config_file())}) + "\n")
+        lines = ["Trust this repository?", "", f"│ {clone}"] + ([f"│ Opened from {cwd}"] if clone != cwd else []) + ["", "Files here can run code without asking.", ""]
+        if menu(lines, ["No, exit", "Yes, I trust this repository"]) != 1:
+            sys.exit(1)
+        f = config_file()
+        cfg = json.loads(f.read_text()) if f.exists() else {}
+        cfg.setdefault("projects", {}).setdefault(clone, {})["hasTrustDialogAccepted"] = True
+        f.write_text(json.dumps(cfg, indent=2))
     with (state / "starts.log").open("a") as fh:
         fh.write(json.dumps({"tree": tree, "claude": argv}) + "\n")
     resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None

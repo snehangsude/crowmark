@@ -388,7 +388,17 @@ pub fn exec(name: &str, command: &str) -> Result<std::process::Output, String> {
 /// The bool says whether anything was dropped. A sandbox can print without
 /// end; Crowmark's memory doesn't follow it.
 pub fn exec_capped(name: &str, command: &str, cap: usize, tail: bool) -> Result<(std::process::Output, bool), String> {
-    use std::io::Read;
+    exec_inner(name, command, cap, tail, None)
+}
+
+/// `sbx exec -i NAME bash -c CMD` with `input` on its stdin (then closed),
+/// output captured like `exec_capped` (first `cap` bytes).
+pub fn exec_input(name: &str, command: &str, input: &[u8], cap: usize) -> Result<(std::process::Output, bool), String> {
+    exec_inner(name, command, cap, false, Some(input))
+}
+
+fn exec_inner(name: &str, command: &str, cap: usize, tail: bool, input: Option<&[u8]>) -> Result<(std::process::Output, bool), String> {
+    use std::io::{Read, Write};
     fn drain(mut r: impl Read, cap: usize, tail: bool) -> (Vec<u8>, bool) {
         let (mut keep, mut buf, mut cut) = (Vec::new(), [0u8; 65536], false);
         loop {
@@ -405,14 +415,28 @@ pub fn exec_capped(name: &str, command: &str, cap: usize, tail: bool) -> Result<
         }
         (keep, cut)
     }
-    let mut child = cmd().args(["exec", name, "bash", "-c", command]).stdout(Stdio::piped()).stderr(Stdio::piped())
+    let mut c = cmd();
+    c.arg("exec");
+    if input.is_some() {
+        c.arg("-i").stdin(Stdio::piped());
+    }
+    let mut child = c.args([name, "bash", "-c", command]).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("sbx: {e}"))?;
+    // Fed from its own thread: a full stdin pipe mustn't stall reading the output.
+    let feed = input.map(|i| {
+        let (mut w, data) = (child.stdin.take().unwrap(), i.to_vec());
+        std::thread::spawn(move || w.write_all(&data).is_ok())
+    });
     let err = child.stderr.take().unwrap();
     let errs = std::thread::spawn(move || drain(err, cap, tail));
     let (stdout, cut1) = drain(child.stdout.take().unwrap(), cap, tail);
     let (stderr, cut2) = errs.join().unwrap_or_default();
     let status = child.wait().map_err(|e| format!("sbx: {e}"))?;
+    let fed = feed.map(|f| f.join().unwrap_or(false)).unwrap_or(true);
     let o = std::process::Output { status, stdout, stderr };
+    if !fed && o.status.success() {
+        return Err(format!("sbx exec in {name}: its input wasn't all read"));
+    }
     if let Some(m) = needs_restart(&o) {
         return Err(m);
     }

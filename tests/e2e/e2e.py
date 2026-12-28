@@ -195,6 +195,24 @@ def journal(tid):
     return [e for e in f["entries"] if e.get("task_id") == tid]
 
 
+def claude_config():
+    """Claude Code's user config in crow 1's sandbox (the fake sbx's HOME for it)."""
+    f = sbx_state / "home-crow-e2e-1-1" / ".claude.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def trust_dialogs():
+    f = sbx_state / "trust_dialogs.log"
+    return f.read_text().splitlines() if f.exists() else []
+
+
+def assert_trusted(tree):
+    """The card's worktree and its clone are trusted, as Claude Code records it."""
+    projects = claude_config().get("projects", {})
+    for d in (repo.parent / "trees" / tree, repo):
+        assert projects.get(os.path.realpath(d), {}).get("hasTrustDialogAccepted") is True, (d, projects)
+
+
 def journal_kinds(tid):
     _, f = S("GET", "/api/cm/feed?since=0&limit=1000")
     return [e["kind"] for e in f["entries"] if e.get("task_id") == tid]
@@ -245,6 +263,59 @@ def main():
         r = subprocess.run([str(BIN), "token", "show", "master", "--config", str(tmp / "crowmark.toml")], capture_output=True, text=True)
         assert r.returncode != 0
         assert S("GET", "/api/cm/runs/x/self")[0] == 404 and S("POST", "/api/cm/runs/x/report", {"text": "x"})[0] in (404, 405)
+
+    @scenario
+    def fake_claude_asks_to_trust_new_folders():
+        """The check below (no trust dialog in sessions) means something: the fake
+        claude asks, as Claude Code does, in a worktree nobody trusted."""
+        base = tmp / "trust-check"
+        clone, wt, home, st = base / "crow" / "slot", base / "crow" / "trees" / "cm-x", base / "home", base / "state"
+        for d in (home, st):
+            d.mkdir(parents=True)
+        git("clone", "-q", str(host), str(clone), cwd=tmp)
+        git("worktree", "add", "-q", "-b", "cm-x", str(wt), cwd=clone)
+
+        def run(keys):
+            import pty, select
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(wt)
+                os.execve(sys.executable, [sys.executable, str(HERE / "fakebin" / "claude")],
+                          {"HOME": str(home), "FAKE_SBX_STATE": str(st), "PATH": os.environ["PATH"]})
+            out, sent, end = b"", False, time.time() + 15
+            while time.time() < end:
+                if not sent and b"esc to cancel" in out:
+                    os.write(fd, keys); sent = True
+                if select.select([fd], [], [], 0.1)[0]:
+                    try:
+                        d = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not d:
+                        break
+                    out += d
+                    if b"FAKE CLAUDE" in out:
+                        break
+            for _ in range(20 if b"FAKE CLAUDE" not in out else 0):
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    break
+                time.sleep(0.1)
+            else:
+                done = 0
+            if not done:  # still running: it went on (FAKE CLAUDE), or it's stuck
+                os.kill(pid, signal.SIGKILL)
+                status = os.waitpid(pid, 0)[1]
+            os.close(fd)
+            return out.decode(errors="replace"), status
+        out, status = run(b"i trust it\r")
+        assert "Trust this repository?" in out and f"Opened from {os.path.realpath(wt)}" in out, out
+        assert os.waitstatus_to_exitcode(status) == 1, "text + Enter picks the default, No, exit"
+        out, _ = run(b"\x1b[B\r")
+        assert "FAKE CLAUDE" in out, out
+        projects = json.loads((home / ".claude.json").read_text())["projects"]
+        assert projects == {os.path.realpath(clone): {"hasTrustDialogAccepted": True}}, projects
+        assert len((st / "trust_dialogs.log").read_text().splitlines()) == 2
 
     @scenario
     def todo_card_is_planned_then_approved():
@@ -309,6 +380,11 @@ def main():
         assert "attach" not in t, "no tmux to attach to: the session lives in Crowmark"
         assert session_procs(t["tree"]), "the session's process runs"
         wait_for(lambda: "FAKE CLAUDE" in screen(tid)["text"], "session up")
+        # Crowmark trusted its worktree first: no "Trust this repository?" dialog.
+        assert trust_dialogs() == [] and "Trust this repository" not in screen(tid)["text"], trust_dialogs()
+        assert_trusted(t["tree"])
+        trusted = [e for e in journal(tid) if e["kind"] == "session.trusted"]
+        assert len(trusted) == 1 and len(trusted[0]["data"]["folders"]) == 2, trusted
         start = json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])
         claude = start["claude"]
         assert start["tree"] == t["tree"]
@@ -336,10 +412,18 @@ def main():
         assert sc["alive"] is False and "you said: hello there" in sc["text"], "last screen kept after exit"
         assert S("POST", f"/api/cm/tasks/{tid}/send", {"text": "x"})[0] == 409
 
+        # As if the sandbox's Claude Code config had been reset since: its other
+        # settings are kept, the trust is put back, no dialog on Reopen.
+        cfg_file = sbx_state / "home-crow-e2e-1-1" / ".claude.json"
+        cfg_file.write_text(json.dumps({"numStartups": 42, "projects": {"/elsewhere": {"allowedTools": ["Read"]}}}))
         assert S("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
         t = status_is(tid, "building")
         assert t["build_sessions"] == 2
         wait_for(lambda: "FAKE CLAUDE" in screen(tid)["text"], "reopened")
+        assert trust_dialogs() == [], trust_dialogs()
+        assert_trusted(t["tree"])
+        cfg = claude_config()
+        assert cfg["numStartups"] == 42 and cfg["projects"]["/elsewhere"] == {"allowedTools": ["Read"]}, cfg
         claude = json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])["claude"]
         assert claude == ["--continue", "--model", "claude-sonnet-5-5", "--disallowedTools", "Bash(git push:*)"], claude
         # The session's process dying is noticed too.

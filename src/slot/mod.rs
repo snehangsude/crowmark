@@ -11,4 +11,5 @@ pub mod hooks;
 pub mod ops;
 pub mod paths;
 pub mod sbx;
+pub mod trust;
 pub mod ui;

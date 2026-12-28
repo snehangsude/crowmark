@@ -233,6 +233,17 @@ def started_in(tree):
     return wait_for(find, f"session in {tree}")
 
 
+def trusted_in_claude(tree):
+    """The card's worktree and its clone are marked trusted in Claude Code's
+    config in crow 1's sandbox, and its trust dialog never showed there."""
+    f = sbx_state / "home-crow-e2e-1-1" / ".claude.json"
+    projects = json.loads(f.read_text()).get("projects", {}) if f.exists() else {}
+    for d in (crow_dir / "trees" / tree, repo):
+        assert projects.get(os.path.realpath(d), {}).get("hasTrustDialogAccepted") is True, (d, projects)
+    shown = sbx_state / "trust_dialogs.log"
+    assert not shown.exists(), shown.read_text()
+
+
 class Pty:
     """A program in a pseudo-terminal of its own (as in a terminal window): the
     test types into it and reads what it draws."""
@@ -514,6 +525,8 @@ def main():
         start = started_in(t["tree"])
         assert start["tree"] == t["tree"] and start["claude"][:2] == ["--resume", t["session_id"]], start
         assert not any(a.startswith("Your plan was approved") for a in start["claude"]), "take over adds no brief"
+        trusted_in_claude(t["tree"])
+        assert "session.trusted" in kinds(tid)
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
         status_is(tid, "ended")
         assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
@@ -1303,6 +1316,7 @@ def main():
         assert r.returncode == 0, r.stderr
         st = started_in(t["tree"])
         assert st["claude"] == ["--disallowedTools", "Bash(git push:*)"], st
+        trusted_in_claude(t["tree"])
         # Another crow from the CLI, and a session in it.
         r = run("add", "--to", "shop", "--new-crow")
         assert r.returncode == 0 and "added workspace shop-c3" in r.stdout, r.stdout + r.stderr

@@ -346,6 +346,17 @@ await step('add project', async () => {
   await page.selectOption('#proj', { label: 'uishop' });
   await page.waitForSelector('#top select[data-act=cap]');
   check('its mode cap is editable', true);
+  // Import from slot with a project that can't be cloned: imported without it, and said.
+  await page.click('#add-btn');
+  await page.waitForSelector('dialog#add[open]');
+  await page.click('[data-act=add-kind][data-kind=import]');
+  await page.fill('#ap-import', IDS.slot);
+  await page.click('#add-go');
+  await page.waitForSelector('dialog#add #add-skipped', { timeout: 30000 });
+  const skipped = await page.textContent('dialog#add #add-skipped');
+  check('import lists the skipped project, why, and how to add it', skipped.includes('gone') && skipped.includes("doesn't exist") && skipped.includes('--to uislot') && !skipped.includes('kept'), skipped);
+  check('the rest is imported', (await page.textContent('dialog#add .pre')).includes('creating sandbox crow-uislot-1-1'));
+  await page.click('[data-act=add-close]');
   await page.selectOption('#proj', IDS.project);
   await page.waitForSelector(`#board [data-card="${IDS.approve}"]`);
 });

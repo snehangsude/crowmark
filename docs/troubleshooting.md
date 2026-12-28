@@ -54,6 +54,24 @@ project or importing just works again (a failed one leaves nothing behind),
 and cards waiting for the sandbox carry on. `crowmark doctor` shows it as a
 ✗ line, and the UI's top bar as **sbx needs a restart**.
 
+## Import from slot leaves projects out
+
+Each `[[project]]` in the slot folder's `sandbox.toml` is checked before
+anything is made. One whose repo path doesn't exist (moved or deleted) or
+isn't a git repository is left out, and the import says which and why (the
+new `crow.toml` lists them in a comment). The rest is imported. To add one
+later, put the repo back (or find where it went) and run
+`crowmark add <repo> --to <workspace>` (or **Add project → Repo into a
+workspace**). If none of the projects can be cloned, nothing is imported:
+fix the paths in `sandbox.toml` and import again.
+
+A failed import leaves no project folder or sandbox behind, so running it
+again works. A folder left by an older Crowmark, or by an import that was
+killed halfway, is cleared on the next try if it's clearly that (its
+`crow.toml` starts with `# Imported from the slot folder <same folder>`,
+no workspace uses it and it holds no card worktrees). A folder Crowmark
+didn't make is never touched: you get "already exists".
+
 ## A card stays in To do
 
 The reason is shown under the card on the board, and in the card's

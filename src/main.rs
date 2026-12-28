@@ -198,6 +198,9 @@ fn main() {
                 println!("  {}", l.as_str().unwrap_or(""));
             }
             println!("added workspace {}", r["workspace"].as_str().unwrap_or("?"));
+            for l in added_report(&r) {
+                println!("{l}");
+            }
         }
         Cmd::Status => status(&Client::new(&cfg)),
         Cmd::Pull { workspace } => {
@@ -251,6 +254,21 @@ fn main() {
         }
         Cmd::Doctor => std::process::exit(doctor(&cfg)),
     }
+}
+
+/// After adding a project: the warnings, and the projects an import left out
+/// (why, and how to add each later).
+fn added_report(r: &Value) -> Vec<String> {
+    let mut out: Vec<String> = r["warnings"].as_array().into_iter().flatten().map(|w| format!("warning: {}", w.as_str().unwrap_or(""))).collect();
+    let skipped = r["skipped"].as_array().cloned().unwrap_or_default();
+    if !skipped.is_empty() {
+        out.push(format!("skipped {} project(s) that can't be cloned (not in the new workspace):", skipped.len()));
+        for p in &skipped {
+            out.push(format!("  · {}: {}", p["name"].as_str().unwrap_or("?"), p["reason"].as_str().unwrap_or("")));
+            out.push(format!("    to add it: {}", p["fix"].as_str().unwrap_or("")));
+        }
+    }
+    out
 }
 
 /// Path segment encoding for ids typed on the command line.
@@ -496,6 +514,9 @@ async fn serve(mut cfg: Config, imports: Vec<PathBuf>) {
                     eprintln!("crowmark: {}", l.as_str().unwrap_or(""));
                 }
                 eprintln!("crowmark: imported {} as workspace {:?}", i.display(), r["workspace"].as_str().unwrap_or("?"));
+                for l in added_report(&r) {
+                    eprintln!("crowmark: {l}");
+                }
             }
             Err(e) => die(&format!("import {}: {}", i.display(), e.message())),
         }

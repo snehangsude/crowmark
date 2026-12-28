@@ -50,6 +50,12 @@ def main():
     M.git("add", ".", cwd=newrepo)
     M.git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "init", cwd=newrepo)
     ids["newrepo"] = str(newrepo)
+    # A slot folder for "Import from slot": one repo that clones, one that's gone.
+    uislot = M.tmp / "uislot"
+    uislot.mkdir()
+    (uislot / "sandbox.toml").write_text(f'prefix = "uislot"\n\n[[project]]\npath = "{newrepo}"\nname = "kept"\n\n'
+                                         f'[[project]]\npath = "{M.tmp / "host" / "moved-away"}"\nname = "gone"\n')
+    ids["slot"] = str(uislot)
     for k in ("approve", "nochecks", "cancel", "reject"):
         M.status_is(ids[k], "awaiting_approval")
     for k in ("question", "tf", "budget", "xss", "leak"):

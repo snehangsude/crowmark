@@ -120,6 +120,12 @@ or deletes anything in it. It makes `~/crowmark/<prefix>/` with a
 a new project. The slot folder's clones, worktrees and sandboxes stay as
 they are and aren't used. Importing the same folder twice is refused.
 
+Every `[[project]]` is checked first. One whose repo is gone (or isn't a
+git repo) is left out of the new project and listed, with how to add it
+later (`crowmark add <repo> --to <workspace>`); if none can be cloned,
+nothing is made. A secret file that's missing is a warning, as for any
+crow. A failed import leaves nothing behind, so you can just run it again.
+
 ## Using it
 
 | You want to | UI | CLI |

@@ -402,7 +402,11 @@
         ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace (cloned into each of its crows)</label><select class="sel" id="ap-ws">${wsOpts}</select>`
         : `<label class="f" for="ap-mem">Sandbox memory</label><select class="sel" id="ap-mem">${['4g', '6g', '8g', '12g', '16g'].map(m => `<option>${m}</option>`).join('')}</select>
         <p class="mute" style="font-size:12.5px">Creates <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span>, clones the repo there and starts a sandbox. Cards get their own worktrees and branches in it.</p>`}`}
-      ${a.log ? `<div class="pre">${E(a.log.join('\n'))}</div>` : ''}${a.error ? `<div class="warn">${E(a.error)}</div>` : ''}
+      ${a.log ? `<div class="pre">${E(a.log.join('\n'))}</div>` : ''}
+      ${a.skipped && a.skipped.length ? `<div class="warn" id="add-skipped"><b>Skipped ${a.skipped.length} project(s) that can't be cloned</b> (not in the new workspace):
+        <ul style="margin:4px 0 0;padding-left:18px">${a.skipped.map(p => `<li><b>${E(p.name)}</b>: ${E(p.reason)}<br><span class="mute">To add it: ${E(p.fix)}</span></li>`).join('')}</ul></div>` : ''}
+      ${a.warnings && a.warnings.length ? `<div class="warn" id="add-warnings">${a.warnings.map(w => E(w)).join('<br>')}</div>` : ''}
+      ${a.error ? `<div class="warn" style="white-space:pre-wrap">${E(a.error)}</div>` : ''}
       <div class="row" style="margin-top:12px"><span class="grow"></span><button class="btn ghost" data-act="add-close">Close</button><button class="btn pri" data-act="add-go" id="add-go" ${S.busy ? 'disabled' : ''}>${S.busy === 'add' ? 'Adding… (a sandbox can take a minute)' : 'Add'}</button></div>`;
   }
 
@@ -442,7 +446,8 @@
       const k = S.adding.kind, v = s => ($(s) || {}).value || '';
       const body = k === 'import' ? { import: v('#ap-import') } : { repo: v('#ap-repo'), name: v('#ap-name') || null, ...(k === 'into' ? { workspace: v('#ap-ws') } : { memory: v('#ap-mem') }) };
       S.adding.error = null;
-      act('add', () => call('POST', '/api/cm/projects', body), r => `Added ${r.workspace}`).then(r => { S.adding.log = r.log; S.adding.done = true; addDialog(); })
+      act('add', () => call('POST', '/api/cm/projects', body), r => `Added ${r.workspace}${(r.skipped || []).length ? ` (${r.skipped.length} project(s) skipped)` : ''}`)
+        .then(r => { Object.assign(S.adding, { log: r.log, skipped: r.skipped || [], warnings: r.warnings || [], done: true }); addDialog(); })
         .catch(e => { S.adding.error = e.message; addDialog(); });
     },
     tab: el => { S.tab = el.dataset.tab; if (S.tab === 'master') loadMaster().then(renderRight); renderRight(); },

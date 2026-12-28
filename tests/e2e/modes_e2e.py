@@ -1680,6 +1680,87 @@ def main():
         (imported / "taken").mkdir()
         code, body = call("POST", "/api/cm/projects", {"import": str(other)}, token=tok)
         assert code == 409 and "already exists" in body["detail"], body
+        assert (imported / "taken").is_dir() and not any((imported / "taken").iterdir()), "a folder Crowmark didn't make isn't touched"
+
+        cli = lambda *a: subprocess.run([str(BIN), *a], env={**env(), **e}, capture_output=True, text=True, timeout=120)
+        boxes_now = lambda: json.loads((sbx_state / "sandboxes.json").read_text())
+        gone = tmp / "host" / "superhealth"  # moved or deleted
+        notgit = tmp / "host" / "not-a-repo"
+        notgit.mkdir(parents=True)
+        (notgit / "README").write_text("not a repo\n")
+        # One project that clones, one path that doesn't exist, one that isn't a
+        # git repo, and a secret file that's missing: imported without the two,
+        # and said (why, and how to add them later); the secret is a warning.
+        mixed = tmp / "old tools" / "mixed"
+        mixed.mkdir(parents=True)
+        (mixed / "sandbox.toml").write_text(f'prefix = "mixed"\n\n[[project]]\npath = "{host}"\n\n[[project.secrets]]\nhost = "missing.env"\nslot = ".env"\n\n'
+                                            f'[[project]]\npath = "{gone}"\n\n[[project]]\npath = "{notgit}"\n')
+        slots_before = {d: tree_hash(d) for d in (slot, mixed)}
+        r = cli("add", "--import", str(mixed))
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        out = r.stdout
+        assert "added workspace mixed" in out, out
+        assert "skipped 2 project(s) that can't be cloned" in out, out
+        assert f"· superhealth: {gone} doesn't exist" in out and f"· not-a-repo: {notgit} isn't a git repository" in out, out
+        assert out.count("crowmark add <repo> --to mixed") == 2 and f"fix its path in {mixed / 'sandbox.toml'}" in out, out
+        assert f"warning: webapp: secret file missing, skipped: {mixed / 'missing.env'}" in out, out
+        mroot = imported / "mixed"
+        mcfg = (mroot / "crow.toml").read_text()
+        projects_in = [l for l in mcfg.splitlines() if l.startswith("path = ")]
+        assert projects_in == [f'path = "{host}"'], mcfg
+        assert mcfg.startswith(f"# Imported from the slot folder {mixed}") and "#   superhealth: " in mcfg and "#   not-a-repo: " in mcfg, mcfg
+        assert (mroot / "crow-1" / "webapp" / ".git").exists() and not (mroot / "crow-1" / "webapp" / ".env").exists()
+        assert "crow-mixed-1-1" in boxes_now()
+        ws = [w for w in call("GET", "/api/cm/projects", token=tok)[1]["workspaces"] if w["id"] == "mixed"][0]
+        assert [x["name"] for x in ws["projects"]] == ["webapp"], ws
+
+        # Only broken projects: refused with the whole list, nothing made.
+        broken = tmp / "old tools" / "broken"
+        broken.mkdir(parents=True)
+        (broken / "sandbox.toml").write_text(f'prefix = "broken"\n[[project]]\npath = "{gone}"\n[[project]]\npath = "{notgit}"\n')
+        slots_before[broken] = tree_hash(broken)
+        code, body = call("POST", "/api/cm/projects", {"import": str(broken)}, token=tok)
+        assert code == 422 and body["detail"].startswith("nothing imported: none of the 2 project(s)"), body
+        assert "superhealth" in body["detail"] and "not-a-repo" in body["detail"] and f"Fix the path(s) in {broken / 'sandbox.toml'}" in body["detail"], body
+        r = cli("add", "--import", str(broken))
+        assert r.returncode != 0 and "superhealth" in r.stderr and "not-a-repo" in r.stderr, r.stderr
+        assert not (imported / "broken").exists() and "crow-broken-1-1" not in boxes_now(), "nothing made"
+
+        # sbx updated, its daemon not restarted: said plainly, nothing left
+        # behind, and the import works once the daemon is restarted.
+        retry = tmp / "old tools" / "retry"
+        retry.mkdir(parents=True)
+        (retry / "sandbox.toml").write_text(f'prefix = "retry"\n[[project]]\npath = "{host}"\n')
+        slots_before[retry] = tree_hash(retry)
+        restart = "sbx was updated and its daemon needs a restart (client v0.57.0, daemon v0.47.0). Run `sbx daemon restart` in a terminal"
+        (sbx_state / "daemon_outdated").write_text("")
+        try:
+            r = cli("add", "--import", str(retry))
+            assert r.returncode != 0 and restart in r.stderr and "stops every running sandbox" in r.stderr, r.stderr
+            assert not (imported / "retry").exists(), "a failed import leaves nothing behind"
+            d = cli("doctor")
+            assert "✗ sbx daemon is the same version as sbx" in d.stdout and restart in d.stdout, d.stdout
+            code, body = call("POST", "/api/cm/workspaces/mixed/stop", token=tok)
+            assert code == 409 and restart in body["detail"], body
+            st = call("GET", "/api/cm/state", token=tok)[1]
+            assert [w["held"] for w in st["workspaces"] if w["id"] == "mixed"] == [False], "a stop that didn't happen doesn't hold the workspace"
+        finally:
+            (sbx_state / "daemon_outdated").unlink()
+        assert "✗ sbx daemon" not in cli("doctor").stdout
+        # What an earlier, unfinished import (killed halfway, or an older
+        # Crowmark) left: its folder and sandbox. The retry clears them.
+        left = imported / "retry"
+        (left / "crow-1" / "webapp").mkdir(parents=True)
+        (left / "crow.toml").write_text(f"# Imported from the slot folder {retry.resolve()} (Crowmark only read it).\nprefix = \"retry\"\n[[project]]\npath = \"{host}\"\n")
+        b = boxes_now()
+        b["crow-retry-1-1"] = {"status": "running", "workspace": str(left / "crow-1"), "memory": "4g"}
+        (sbx_state / "sandboxes.json").write_text(json.dumps(b))
+        r = cli("add", "--import", str(retry))
+        assert r.returncode == 0 and "added workspace retry" in r.stdout, (r.stdout, r.stderr)
+        assert "removed sandbox crow-retry-1-1" in r.stdout and "an earlier, unfinished import" in r.stdout, r.stdout
+        assert (left / "crow-1" / "webapp" / ".git").exists() and "crow-retry-1-1" in boxes_now()
+        for d, h in slots_before.items():
+            assert tree_hash(d) == h, f"{d} is exactly as it was"
         stop(p)
         # Restarts reuse it; --import again just says so.
         p = start(args=["--import", str(slot)], cwd=str(home), extra_env=e, log="slot3.log")

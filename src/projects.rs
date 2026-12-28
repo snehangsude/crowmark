@@ -68,30 +68,56 @@ fn repo_path(p: &Path) -> Result<PathBuf, ApiError> {
 
 /// A new project folder at `root` with crow 1 (clones, secrets, hooks,
 /// sandbox). `write` makes crow.toml (and anything else) first. On failure
-/// nothing is left that would block a retry: the folder goes if this made it,
-/// else crow 1 (and crow.toml, if this wrote it).
-async fn make_project(root: PathBuf, write: impl FnOnce(&mut dyn FnMut(String)) -> Result<(), String> + Send + 'static) -> Result<Vec<String>, ApiError> {
-    let existed = root.exists();
-    let had_config = root.join(paths::CONFIG_FILENAME).exists();
+/// nothing is left that would block a retry (`Made::undo`). On success, the
+/// way to undo it if what comes next fails.
+async fn make_project(root: PathBuf, write: impl FnOnce(&mut dyn FnMut(String)) -> Result<(), String> + Send + 'static) -> Result<(Vec<String>, Made), ApiError> {
+    let mut made = Made { existed: root.exists(), had_config: root.join(paths::CONFIG_FILENAME).exists(), root: root.clone(), crow: 1, sandbox: None };
     let root2 = root.clone();
-    let made = blocking(move || {
+    let r = blocking(move || {
         let mut lines = Vec::new();
         write(&mut |l| lines.push(l))?;
         let cfg = SlotConfig::load(&root2)?;
-        ops::create_crow(&root2, &cfg, 1, &mut |l| lines.push(l))?;
-        Ok(lines)
+        let sandbox = ops::create_crow(&root2, &cfg, 1, &mut |l| lines.push(l))?;
+        Ok((lines, sandbox))
     }).await;
-    if made.is_err() {
-        if existed {
-            if !had_config {
-                let _ = std::fs::remove_file(root.join(paths::CONFIG_FILENAME));
-            }
-            let _ = std::fs::remove_dir_all(paths::crow_dir(&root, 1));
-        } else {
-            let _ = std::fs::remove_dir_all(&root);
+    match r {
+        Ok((lines, sandbox)) => {
+            made.sandbox = Some(sandbox);
+            Ok((lines, made))
+        }
+        Err(e) => {
+            made.undo();
+            Err(e)
         }
     }
-    made
+}
+
+/// A project folder (or a crow of one) that was made, to take back if
+/// registering it fails.
+struct Made {
+    root: PathBuf,
+    crow: u32,
+    existed: bool,
+    had_config: bool,
+    sandbox: Option<String>,
+}
+
+impl Made {
+    /// Leave nothing that would block a retry: the sandbox, and the folder if
+    /// this made it, else the crow (and crow.toml, if this wrote it).
+    fn undo(&self) {
+        if let Some(name) = &self.sandbox {
+            let _ = sbx::remove(name);
+        }
+        if self.existed {
+            if !self.had_config {
+                let _ = std::fs::remove_file(self.root.join(paths::CONFIG_FILENAME));
+            }
+            let _ = std::fs::remove_dir_all(paths::crow_dir(&self.root, self.crow));
+        } else {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 }
 
 impl App {
@@ -117,6 +143,11 @@ impl App {
         let mut list = self.workspaces();
         let mut log: Vec<String> = Vec::new();
         let ws_id;
+        // Import: projects left out, and warnings (missing secret files).
+        let mut skipped: Vec<Value> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        // A new project folder, to take back if registering it fails.
+        let mut made: Option<Made> = None;
         if let Some(from) = &req.import {
             // The slot tool's folder: read it, make a project of our own.
             if req.repo.is_some() || req.workspace.is_some() || req.new_crow {
@@ -134,19 +165,38 @@ impl App {
                 return Err(conflict(format!("a workspace named {id:?} already exists")));
             }
             let root = self.cfg.defaults.projects_dir.join(&id);
-            if root.exists() && !import::is_same_import(&root, &src) {
-                return Err(conflict(format!("{} already exists", root.display())));
-            }
             if import::inside(&root, &src) {
                 return Err(bad(format!("{} is inside the slot folder {}: set another projects folder (CROWMARK_PROJECTS)", root.display(), src.display())));
             }
-            let gb = workspaces::parse_memory_gb(&cfg.memory).unwrap_or(4.0);
-            let (root2, src2) = (root.clone(), src.clone());
-            log.extend(make_project(root.clone(), move |l| import::write_project(&root2, &src2, &cfg, l)).await?);
-            let mut ws = workspaces::from_project(&root, 1).map_err(ApiError::Internal)?;
+            // Every project checked before anything is made: the broken ones
+            // are left out (and said), and if none is left, nothing is made.
+            let plan = import::plan(&src, cfg).map_err(ApiError::Bad)?;
+            if root.exists() {
+                if let Some(w) = list.iter().find(|w| workspaces::same_root(&w.root, &root)) {
+                    return Err(conflict(format!("{} already exists: it's workspace {:?}", root.display(), w.id)));
+                }
+                if !import::is_same_import(&root, &src) {
+                    return Err(conflict(format!("{} already exists", root.display())));
+                }
+                // Left by an earlier import of this folder that didn't finish: start over.
+                let (r, s) = (root.clone(), src.clone());
+                log.extend(blocking(move || {
+                    let mut l = Vec::new();
+                    import::clear_leftover(&r, &s, &mut |x| l.push(x))?;
+                    Ok(l)
+                }).await.map_err(|e| match e { ApiError::Internal(m) => conflict(m), e => e })?);
+            }
+            let gb = workspaces::parse_memory_gb(&plan.cfg.memory).unwrap_or(4.0);
+            let (root2, src2, cfg2, skipped2) = (root.clone(), src.clone(), plan.cfg.clone(), plan.skipped.clone());
+            let (lines, m) = make_project(root.clone(), move |l| import::write_project(&root2, &src2, &cfg2, &skipped2, l)).await?;
+            log.extend(lines);
+            let mut ws = workspaces::from_project(&root, 1).map_err(|e| { m.undo(); ApiError::Internal(e) })?;
             ws.memory = workspaces::memory_for(gb);
-            ws.imported_from = Some(src);
+            ws.imported_from = Some(src.clone());
             ws_id = ws.id.clone();
+            skipped = plan.skipped.iter().map(|p| json!({"name": p.name, "path": p.path, "reason": p.reason, "fix": import::fix_hint(p, &src, &ws_id)})).collect();
+            warnings = plan.warnings;
+            made = Some(m);
             list.push(ws);
         } else if req.new_crow {
             // Another crow of a project: its own clones and sandbox.
@@ -162,15 +212,17 @@ impl App {
                 return Err(conflict(format!("a workspace named {id:?} already exists")));
             }
             let root = ws.root.clone();
-            let lines = blocking(move || {
+            let (lines, sandbox) = blocking(move || {
                 let mut lines = Vec::new();
-                ops::create_crow(&root, &cfg, n, &mut |l| lines.push(l)).inspect_err(|_| {
+                let sandbox = ops::create_crow(&root, &cfg, n, &mut |l| lines.push(l)).inspect_err(|_| {
                     let _ = std::fs::remove_dir_all(paths::crow_dir(&root, n));
                 })?;
-                Ok(lines)
+                Ok((lines, sandbox))
             }).await?;
             log.extend(lines);
-            let mut nw = workspaces::from_project(&ws.root, n).map_err(ApiError::Internal)?;
+            let m = Made { root: ws.root.clone(), crow: n, existed: true, had_config: true, sandbox: Some(sandbox) };
+            let mut nw = workspaces::from_project(&ws.root, n).map_err(|e| { m.undo(); ApiError::Internal(e) })?;
+            made = Some(m);
             nw.memory = ws.memory.clone();
             nw.mode_cap = ws.mode_cap.clone();
             nw.base_ref = ws.base_ref.clone();
@@ -237,7 +289,7 @@ impl App {
                     return Err(conflict(format!("{} is a folder of the slot tool: import it (Import from slot), or pick another name", root.display())));
                 }
                 let (root2, repo2, name2) = (root.clone(), repo.clone(), name.clone());
-                log.extend(make_project(root.clone(), move |l| {
+                let (lines, m) = make_project(root.clone(), move |l| {
                     std::fs::create_dir_all(&root2).map_err(|e| format!("{}: {e}", root2.display()))?;
                     let q = |v: &str| toml::Value::String(v.to_string()).to_string();
                     let cfg = SlotConfig::parse(&format!("prefix = {}\nmemory = {}\n\n[[project]]\npath = {}\nname = {}\n",
@@ -245,19 +297,29 @@ impl App {
                     cfg.save(&root2)?;
                     l(format!("wrote {}", root2.join(paths::CONFIG_FILENAME).display()));
                     Ok(())
-                }).await?);
-                let mut ws = workspaces::from_project(&root, 1).map_err(ApiError::Internal)?;
+                }).await?;
+                log.extend(lines);
+                let mut ws = workspaces::from_project(&root, 1).map_err(|e| { m.undo(); ApiError::Internal(e) })?;
                 ws.memory = workspaces::memory_for(gb);
                 ws_id = ws.id.clone();
+                made = Some(m);
                 list.push(ws);
             }
         } else {
             return Err(bad("give repo (a git repository path), workspace with new_crow, or import (a slot folder)"));
         }
-        log.extend(self.commit_workspaces(list)?);
+        match self.commit_workspaces(list) {
+            Ok(l) => log.extend(l),
+            Err(e) => {
+                if let Some(m) = &made {
+                    m.undo();
+                }
+                return Err(e);
+            }
+        }
         self.refresh_agents(true).await;
-        self.record(None, "project.added", actor, json!({"workspace": ws_id, "log": log})).map_err(ApiError::Internal)?;
-        Ok(json!({"workspace": ws_id, "log": log}))
+        self.record(None, "project.added", actor, json!({"workspace": ws_id, "log": log, "skipped": skipped, "warnings": warnings})).map_err(ApiError::Internal)?;
+        Ok(json!({"workspace": ws_id, "log": log, "skipped": skipped, "warnings": warnings}))
     }
 
     pub async fn set_mode_cap(&self, ws_id: &str, cap: &str, actor: &str) -> Result<(), ApiError> {

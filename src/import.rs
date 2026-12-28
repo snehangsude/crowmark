@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use crate::slot::config::SlotConfig;
 use crate::slot::env::DEFAULT_REDACTED_ENV;
-use crate::slot::paths::{hooks_dir, CONFIG_FILENAME, SLOT_CONFIG_FILENAME};
+use crate::slot::ops::{self, Problem};
+use crate::slot::paths::{self, hooks_dir, CONFIG_FILENAME, SLOT_CONFIG_FILENAME};
+use crate::slot::sbx;
 
 /// `…/sandbox.toml` or its folder → the folder.
 pub fn slot_folder_of(p: &Path) -> PathBuf {
@@ -44,6 +46,33 @@ pub fn read_source(p: &Path) -> Result<(PathBuf, SlotConfig), String> {
         }
     }
     Ok((src, cfg))
+}
+
+/// What an import of a slot folder will make: its sandbox.toml with only the
+/// projects that can be cloned, the ones left out (and why), and warnings
+/// (secret files that are missing: skipped, as for any crow).
+pub struct Plan {
+    pub cfg: SlotConfig,
+    pub skipped: Vec<Problem>,
+    pub warnings: Vec<String>,
+}
+
+/// Check every project of the slot folder `src` before anything is made.
+/// Err (with every problem) if none of them can be cloned.
+pub fn plan(src: &Path, cfg: SlotConfig) -> Result<Plan, String> {
+    let (good, skipped, warnings) = ops::check_projects(src, &cfg.projects);
+    if good.is_empty() {
+        let file = src.join(SLOT_CONFIG_FILENAME);
+        return Err(format!("nothing imported: none of the {} project(s) in {} can be cloned:\n{}\nFix the path(s) in {}, then import again.",
+            skipped.len(), file.display(), ops::problem_list(&skipped), file.display()));
+    }
+    Ok(Plan { cfg: SlotConfig { projects: good, ..cfg }, skipped, warnings })
+}
+
+/// How to bring a skipped project in later.
+pub fn fix_hint(p: &Problem, src: &Path, workspace: &str) -> String {
+    format!("put the repo back at {} (or fix its path in {}), then add it: crowmark add <repo> --to {workspace} (or Add project → Repo into a workspace)",
+        p.path.display(), src.join(SLOT_CONFIG_FILENAME).display())
 }
 
 /// The first line of an imported project's crow.toml.
@@ -80,16 +109,58 @@ pub fn inside(root: &Path, src: &Path) -> bool {
     resolved(root).starts_with(resolved(src))
 }
 
+/// Remove what an earlier, unfinished import of `src` left at `root` (the
+/// caller has checked no workspace uses it), so the import can start over.
+/// Only a folder this import made: its crow.toml starts with the marker for
+/// `src`. Refused if a crow there holds card worktrees (work isn't thrown
+/// away). The crow's sandbox goes too, if sbx says it's this folder's.
+pub fn clear_leftover(root: &Path, src: &Path, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    if !is_same_import(root, src) {
+        return Err(format!("{} already exists and isn't an unfinished import of {}: not touching it", root.display(), src.display()));
+    }
+    let crows = paths::crows(root);
+    for n in &crows {
+        let trees = paths::trees_dir(root, *n);
+        if std::fs::read_dir(&trees).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            return Err(format!("{} looks like an earlier import of {}, but {} holds card worktrees: not touching it. Move it away (or remove it), then import again.",
+                root.display(), src.display(), trees.display()));
+        }
+    }
+    if let Ok(cfg) = SlotConfig::load(root) {
+        let listed = sbx::list_checked()?;
+        for n in &crows {
+            let name = paths::sandbox_name(&cfg.prefix, *n, 1);
+            let ours = listed.iter().any(|s| s.get("sandbox") == Some(&name)
+                && s.get("workspace").map(|w| resolved(Path::new(w)) == resolved(&paths::crow_dir(root, *n))).unwrap_or(false));
+            if ours {
+                sbx::remove(&name).map_err(|e| format!("remove the sandbox {name} an earlier import left: {e}"))?;
+                log(format!("removed sandbox {name} (left by an earlier, unfinished import)"));
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).map_err(|e| format!("remove {}: {e}", root.display()))?;
+    log(format!("removed {} (an earlier, unfinished import of {})", root.display(), src.display()));
+    Ok(())
+}
+
 /// Make the project folder `root`: crow.toml (from the slot folder's
-/// sandbox.toml), a copy of its hooks and of its `.env.agents`. Nothing is
-/// written in `src`.
-pub fn write_project(root: &Path, src: &Path, cfg: &SlotConfig, log: &mut dyn FnMut(String)) -> Result<(), String> {
+/// sandbox.toml, without the `skipped` projects: they're listed in a comment),
+/// a copy of its hooks and of its `.env.agents`. Nothing is written in `src`.
+pub fn write_project(root: &Path, src: &Path, cfg: &SlotConfig, skipped: &[Problem], log: &mut dyn FnMut(String)) -> Result<(), String> {
     if inside(root, src) {
         return Err(format!("{} is inside the slot folder {}: set another projects folder (CROWMARK_PROJECTS)", root.display(), src.display()));
     }
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let file = root.join(CONFIG_FILENAME);
-    std::fs::write(&file, format!("{}\n{}", marker(src), cfg.render())).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut text = format!("{}\n", marker(src));
+    if !skipped.is_empty() {
+        text.push_str(&format!("# Left out (they couldn't be cloned); add each later with `crowmark add <repo> --to <workspace>`:\n"));
+        for p in skipped {
+            text.push_str(&format!("#   {}: {}\n", p.name, p.reason.replace('\n', " ")));
+        }
+    }
+    text.push_str(&cfg.render());
+    std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
     log(format!("wrote {} from {}", file.display(), src.join(SLOT_CONFIG_FILENAME).display()));
     let (from, to) = (hooks_dir(src, None), hooks_dir(root, None));
     if std::fs::symlink_metadata(&from).map(|m| m.is_dir()).unwrap_or(false) && !to.exists() {
@@ -162,6 +233,81 @@ mod tests {
     }
 
     #[test]
+    fn broken_projects_are_left_out_and_said() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("repos/web");
+        std::fs::create_dir_all(&host).unwrap();
+        testutil::repo(&host);
+        testutil::commit(&host, "a.txt", "1", "one");
+        std::fs::create_dir_all(d.path().join("repos/notes")).unwrap();
+        let slot = d.path().join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("sandbox.toml"), "prefix = 'p'\n\
+            [[project]]\npath = '../repos/web'\n[[project.secrets]]\nhost = 'missing.env'\nslot = '.env'\n\
+            [[project]]\npath = '../repos/superhealth'\n\
+            [[project]]\npath = '../repos/notes'\n").unwrap();
+        let before = tree_hash(&slot);
+        let (src, cfg) = read_source(&slot).unwrap();
+        let pl = plan(&src, cfg).unwrap();
+        assert_eq!(pl.cfg.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["web"]);
+        assert_eq!(pl.skipped.iter().map(|p| (p.name.as_str(), p.reason.contains("doesn't exist"), p.reason.contains("isn't a git repository"))).collect::<Vec<_>>(),
+            [("superhealth", true, false), ("notes", false, true)]);
+        assert_eq!(pl.warnings, vec![format!("web: secret file missing, skipped: {}", src.join("missing.env").display())]);
+        assert!(fix_hint(&pl.skipped[0], &src, "p").contains("crowmark add <repo> --to p"));
+        let root = d.path().join("projects/p");
+        write_project(&root, &src, &pl.cfg, &pl.skipped, &mut |_| {}).unwrap();
+        assert!(is_same_import(&root, &src), "the marker stays the first line");
+        let text = std::fs::read_to_string(root.join(CONFIG_FILENAME)).unwrap();
+        assert!(text.contains("#   superhealth: ") && text.contains("#   notes: "), "{text}");
+        assert_eq!(SlotConfig::load(&root).unwrap().projects, pl.cfg.projects, "only the ones that clone");
+
+        // All broken: refused with every problem, nothing made.
+        let only_bad = d.path().join("bad slot");
+        std::fs::create_dir_all(&only_bad).unwrap();
+        std::fs::write(only_bad.join("sandbox.toml"), "prefix = 'b'\n[[project]]\npath = '/nonexistent/a'\n[[project]]\npath = '../repos/notes'\n").unwrap();
+        let (src2, cfg2) = read_source(&only_bad).unwrap();
+        let e = plan(&src2, cfg2).err().unwrap();
+        assert!(e.starts_with("nothing imported") && e.contains("· a: ") && e.contains("· notes: ") && e.contains("sandbox.toml"), "{e}");
+        assert_eq!(tree_hash(&slot), before, "the slot folder is unchanged");
+    }
+
+    #[test]
+    fn leftover_of_an_unfinished_import() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("slot");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("sandbox.toml"), "prefix = 'p'\n[[project]]\npath = '/x'\n").unwrap();
+        let before = tree_hash(&src);
+        let cfg = SlotConfig::parse("prefix = 'p'\n[[project]]\npath = '/x'\n").unwrap();
+        // Not made by this import: never touched.
+        let mine = d.path().join("projects/mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("notes.txt"), "keep").unwrap();
+        assert!(clear_leftover(&mine, &src, &mut |_| {}).unwrap_err().contains("not touching it"));
+        assert!(mine.join("notes.txt").exists());
+        let other = d.path().join("projects/other");
+        let elsewhere = d.path().join("another slot");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        write_project(&other, &elsewhere, &cfg, &[], &mut |_| {}).unwrap();
+        assert!(clear_leftover(&other, &src, &mut |_| {}).is_err(), "an import of another folder");
+        assert!(other.join(CONFIG_FILENAME).exists());
+        // Made by it, with card worktrees: refused, kept.
+        let root = d.path().join("projects/p");
+        write_project(&root, &src, &cfg, &[], &mut |_| {}).unwrap();
+        std::fs::create_dir_all(paths::worktree_dir(&root, 1, "card-1")).unwrap();
+        assert!(clear_leftover(&root, &src, &mut |_| {}).unwrap_err().contains("card worktrees"));
+        assert!(root.join(CONFIG_FILENAME).exists());
+        // Made by it, half done (a clone, files a hook wrote): removed.
+        std::fs::remove_dir_all(paths::trees_dir(&root, 1)).unwrap();
+        std::fs::create_dir_all(paths::crow_dir(&root, 1).join("web/.git")).unwrap();
+        std::fs::write(root.join("hooked"), "x").unwrap();
+        let mut log = Vec::new();
+        clear_leftover(&root, &src, &mut |l| log.push(l)).unwrap();
+        assert!(!root.exists() && log.iter().any(|l| l.contains("unfinished import")), "{log:?}");
+        assert_eq!(tree_hash(&src), before);
+    }
+
+    #[test]
     fn import_never_writes_in_the_slot_folder() {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("repos/web");
@@ -193,7 +339,7 @@ mod tests {
         assert_eq!(cfg.projects[0].secrets[0].host, src.join(".env.agents"));
         let root = d.path().join("projects/my-app");
         let mut log = Vec::new();
-        write_project(&root, &src, &cfg, &mut |l| log.push(l)).unwrap();
+        write_project(&root, &src, &cfg, &[], &mut |l| log.push(l)).unwrap();
         assert!(is_same_import(&root, &src) && !is_same_import(&root, d.path()));
         let back = SlotConfig::load(&root).unwrap();
         assert_eq!(back.projects, cfg.projects, "crow.toml holds the absolute paths");
@@ -218,8 +364,8 @@ mod tests {
         assert_eq!(tree_hash(&slot), before, "the slot folder is unchanged (its .env.agents included)");
         assert_eq!(std::fs::read_to_string(slot.join(".env.agents")).unwrap(), "K=v\n");
         // A projects folder inside the slot folder is refused before anything is written.
-        assert!(write_project(&slot.join("projects/x"), &src, &cfg, &mut |_| {}).unwrap_err().contains("inside the slot folder"));
-        assert!(write_project(&slot, &src, &cfg, &mut |_| {}).is_err());
+        assert!(write_project(&slot.join("projects/x"), &src, &cfg, &[], &mut |_| {}).unwrap_err().contains("inside the slot folder"));
+        assert!(write_project(&slot, &src, &cfg, &[], &mut |_| {}).is_err());
         assert_eq!(tree_hash(&slot), before);
         assert!(read_source(d.path()).unwrap_err().contains("no sandbox.toml"));
     }

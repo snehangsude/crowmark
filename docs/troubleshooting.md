@@ -5,6 +5,20 @@ crowmark doctor`). It checks sbx, virtualization, git, the data dir, and
 each project's `crow.toml`, sandbox and clones, and says what to do about
 anything marked ✗.
 
+## The installer stops
+
+- **couldn't find the latest release**: no release is published yet. Build
+  from source (`cargo build --release`), or on Linux use Docker.
+- **the macOS build for v… isn't attached to the release yet**: the release
+  is out, but its macOS archive comes later than the Linux and Windows ones
+  (GitHub's macOS build machines are sometimes all busy). Try again later,
+  pick an earlier release with `CROWMARK_VERSION=<tag>`, or build from
+  source.
+- **checksum mismatch** / **isn't listed in SHA256SUMS**: the download
+  doesn't match the release's `SHA256SUMS`, so nothing was installed. Try
+  again in a few minutes (the release may be mid-update); if it persists,
+  open an issue.
+
 ## `crowmark doctor` fails
 
 | ✗ | What to do |

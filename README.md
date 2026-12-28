@@ -38,7 +38,10 @@ against the release's `SHA256SUMS`, and put `crowmark` in `~/.local/bin`
 `CROWMARK_VERSION=<tag>` picks a release. **If the releases page is
 empty**, no version has been published yet and the installers stop with
 "couldn't find the latest release": build from source, or on Linux use
-[Docker](#docker).
+[Docker](#docker). **If the macOS archive is missing** from a release, the
+installer says it "isn't attached to the release yet": the macOS build is
+added after the Linux and Windows ones, sometimes hours later. Try again
+later, or build from source.
 
 **From source** (Rust stable): `cargo build --release`, then use
 `target/release/crowmark`.

@@ -21,11 +21,22 @@ python3 tests/install/install_sh.py  # install.sh (macOS or Linux; shellcheck it
 ```
 
 CI runs all of these on Linux, and `cargo test` plus a start-up check on
-macOS and Windows.
+macOS and Windows. The macOS checks are a separate workflow (`CI · macOS`),
+because GitHub's macOS runners are often short: there, **cancelled** means
+no runner was free (re-run it), **failed** is a real failure.
 
 The screenshots in `docs/images` come from the UI with the fakes (a small
 web app repo and realistic cards): `PW_DIR=../pw python3 tests/ui/docs_shots.py`.
 Look at each one before committing it.
+
+## Releases
+
+Push a tag like `v0.1.1`. The Release workflow publishes the GitHub release
+as soon as the Linux and Windows archives are built; the macOS archive is
+added to it (and `SHA256SUMS` rewritten) when its build finishes. If that
+build was cancelled or timed out for want of a macOS runner, open the run
+and **Re-run failed jobs**. Re-running the whole workflow for a tag updates
+its release in place.
 
 ## Ground rules
 

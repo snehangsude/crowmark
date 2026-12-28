@@ -1,4 +1,5 @@
-// Chromium test of the one-tab UI. Run through run_ui.py (it sets up the server and cards).
+// Chromium test of what you can do in the UI (fleet, board, card, sessions).
+// Run through run_ui.py (it sets up the server and cards).
 import { createRequire } from 'node:module';
 import { existsSync, writeFileSync, rmSync } from 'node:fs';
 
@@ -33,8 +34,15 @@ const waitStatus = async (id, want, ms = 30000) => {
   while (Date.now() < end) { t = await sy(id); if (t && want.includes(t.status)) return t; await page.waitForTimeout(250); }
   throw new Error(`${id} stayed ${t && t.status}, wanted ${want}`);
 };
-const open = async id => { await page.click(`#board [data-card="${id}"]`); await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#pane h2'), id); };
-const sub = async name => { await page.click(`#pane .sub button:has-text("${name}")`); };
+// Open a card from the board (back to the board first if a card is open).
+const open = async id => {
+  if (await page.locator('#close-drawer').count()) await page.click('#close-drawer');
+  const sel = `#board [data-card="${id}"]`;
+  if (await page.locator(sel).isVisible()) await page.click(sel); else await page.evaluate(i => window.CM.select(i), id);
+  await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), id);
+};
+const sub = async name => { await page.click(`#drawer #tab-${name}`); };
+const pane = id => `#sess .pane[data-task="${id}"]`;
 const toastHas = async re => { await page.waitForFunction(r => new RegExp(r).test(document.querySelector('#toast').textContent), re.source, { timeout: 10000 }); return true; };
 
 // ── sign in ───────────────────────────────────────────────
@@ -50,59 +58,63 @@ await step('login', async () => {
   await page.evaluate(id => localStorage.setItem('cm-project', id), IDS.project);
   await page.reload();
   await page.waitForSelector('#board .card', { timeout: 10000 });
-  check('board and the right pane load in one tab', await page.locator('#left #board').count() === 1 && await page.locator('#right .tabs').count() === 1);
+  check('fleet, board and sessions load in one tab', await page.locator('#fleet .crow').count() >= 1 && await page.locator('#board .lane').count() === 4 && await page.locator('#sess').count() === 1);
 });
 
-await step('top bar', async () => {
-  const top = await page.textContent('#top');
+await step('fleet', async () => {
+  const fleet = await page.textContent('#fleet');
   check('project picker shows the project', (await page.locator('#proj option:checked').textContent()).includes('webapp'));
-  check('the crow\'s sandboxes are shown', top.includes('crow-e2e-1-1'), top);
-  check('Update and Stop sandbox are there', await page.locator('#top [data-act=pull]').count() === 1 && await page.locator('#top [data-act=stop]').count() === 1);
-  check('mode cap from crowmark.toml is read-only', top.includes('cap auto') && await page.locator('#top select[data-act=cap]').count() === 0, top);
-  await page.click('#top [data-act=pull]');
+  check('the crow\'s sandboxes are shown', fleet.includes('crow-e2e-1-1'), fleet);
+  check('Update and Stop are there', await page.locator('#fleet [data-act=pull]').count() === 1 && await page.locator('#fleet [data-act=stop]').count() === 1);
+  check('mode cap from crowmark.toml is read-only', /Mode cap\s*auto/.test(fleet) && await page.locator('#fleet select[data-act=cap]').count() === 0, fleet.slice(0, 300));
+  check('each sandbox shows memory and sessions', /GB/.test(fleet) && / of \d/.test(fleet), fleet.slice(0, 300));
+  check('the live manual session is listed under its sandbox', await page.locator(`#fleet .slot [data-act=select][data-id="${IDS.manual}"]`).count() === 1);
+  check('no New crow button (sandboxes grow by themselves)', !/New crow/i.test(fleet));
+  await page.click('#fleet [data-act=pull]');
   await toastHas(/webapp: /);
   check('Update reports per repo', true);
 });
 
 await step('board', async () => {
-  const heads = await page.locator('#board .col h3').allTextContents();
-  check('four columns', heads.map(h => h.replace(/\d+/g, '').trim()).join('|') === 'Backlog|To do|In progress|Done', heads);
+  const heads = await page.$$eval('#board .lane', ls => ls.map(l => l.dataset.col));
+  check('four columns', heads.join('|') === 'backlog|todo|in_progress|done', heads);
   const st = await page.getAttribute(`#board [data-card="${IDS.question}"] .chip[data-status]`, 'data-status');
   check('cards show their status', st === 'needs_you', st);
   await page.waitForFunction(id => document.querySelector(`#board [data-card="${id}"]`).textContent.includes('credentials?'), IDS.leak, { timeout: 10000 });
   check('cards flag possible credentials', true);
   check('titles are escaped: no script ran', await page.evaluate(() => window.__xss === undefined));
   check('titles are escaped: shown as text', (await page.textContent(`#board [data-card="${IDS.xss}"] .ttl`)).includes('<img src=x'));
-  const n = +(await page.textContent('.tab .n'));
-  check('the Card tab counts what waits for you', n >= 8, n);
-  const fits = await page.evaluate(() => { const l = document.querySelector('#left'); return l.scrollWidth <= l.clientWidth + 1; });
-  check('all four columns fit next to the card pane', fits);
-  const list = await page.textContent('#pane');
-  check('waiting list shown when no card is selected', list.includes('Waiting for you'), list.slice(0, 200));
+  const n = parseInt(await page.textContent('#needpill'), 10);
+  check('the top bar counts what waits for you', n >= 8, n);
+  const fits = await page.evaluate(() => { const l = document.querySelector('#lanes'); return l.scrollWidth <= l.clientWidth + 1; });
+  check('the columns fit between fleet and sessions', fits);
+  const list = await page.textContent('#board .needs');
+  check('the Needs you strip lists what waits for you', list.includes('Approve plan') && list.includes('UI question'), list.slice(0, 200));
+  check('cards show the seven-step track', await page.locator(`#board [data-card="${IDS.ready}"] .track i`).count() === 7);
   await page.screenshot({ path: SHOTS + '/1-board.png' });
 });
 
 await step('new card with a plan model', async () => {
-  await page.click('#board .col[data-col=backlog] [data-act=nc-open]');
+  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
   await page.fill('#nc-title', '[m] UI made this');
   await page.fill('#nc-body', 'Make the **thing** work');
   await page.selectOption('#nc-model', 'claude-fable-5-2');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
-  check('new card opens in the right pane', (await page.inputValue('#ce-title')) === '[m] UI made this');
+  check('a new card opens in place of the board', (await page.inputValue('#ce-title')) === '[m] UI made this' && await page.locator('#board .boardview').isHidden());
   check('its plan model is kept', (await page.inputValue('#ce-model')) === 'claude-fable-5-2');
   const id = await page.evaluate(() => window.CM.state.sel);
-  await page.click('[data-act=move][data-col=todo]');
+  await page.click('#move-todo');
   // No reload: the live stream brings the plan in.
   await page.waitForSelector('#approval', { timeout: 30000 });
-  const head = await page.textContent('#pane');
+  const head = await page.textContent('#drawer');
   check('planned with the card\'s model, shown live', head.includes('planned by claude-fable-5-2'), head.slice(0, 300));
-  check('card moved to To do', (await page.locator(`#board .col[data-col=todo] [data-card="${id}"]`).count()) === 1);
+  check('card moved to To do', (await page.locator(`#board .lane[data-col=todo] [data-card="${id}"]`).count()) === 1);
   await api('POST', `/api/cm/tasks/${id}/cancel`, {});
 });
 
 await step('edit a card', async () => {
-  await page.click('#board .col[data-col=backlog] [data-act=nc-open]');
+  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
   await page.fill('#nc-title', 'Edit me');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
@@ -122,38 +134,40 @@ await step('edit a card', async () => {
 });
 
 await step('drag a card', async () => {
-  await page.click('#board .col[data-col=backlog] [data-act=nc-open]');
+  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
   await page.fill('#nc-title', 'Drag me');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
   const id = await page.evaluate(() => window.CM.state.sel);
-  await page.dragAndDrop(`#board [data-card="${id}"]`, '#board .col[data-col=done]');
-  await page.waitForFunction(i => document.querySelector(`#board .col[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
+  await page.click('#close-drawer');
+  await page.dragAndDrop(`#board [data-card="${id}"]`, '#board .lane[data-col=done]');
+  await page.waitForFunction(i => document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
   check('dragging moves the card', true);
 });
 
 await step('a live update mid-drag keeps the drag', async () => {
   // Start a drag, let a refresh land (as live events do), then drop: the card
   // being dragged must not be redrawn away, and the drop must still move it.
-  await page.click('#board .col[data-col=backlog] [data-act=nc-open]');
+  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
   await page.fill('#nc-title', 'Drag through an update');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
   const id = await page.evaluate(() => window.CM.state.sel);
+  await page.click('#close-drawer');
   const same = await page.evaluate(async i => {
     const el = document.querySelector(`#board [data-card="${i}"]`);
     const dt = new DataTransfer();
     el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
     await window.CM.refresh();
     const kept = document.querySelector(`#board [data-card="${i}"]`) === el;
-    const col = document.querySelector('#board .col[data-col=done]');
+    const col = document.querySelector('#board .lane[data-col=done]');
     col.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
     col.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
     el.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
     return kept;
   }, id);
   check('the dragged card isn\'t redrawn mid-drag', same);
-  await page.waitForFunction(i => document.querySelector(`#board .col[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
+  await page.waitForFunction(i => document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
   check('the drop still moves it', true);
 });
 
@@ -163,22 +177,27 @@ await step('approval', async () => {
   const txt = await page.textContent('#approval');
   check('approval shows plan, touches and checks', /Touches/.test(txt) && txt.includes('bash check.sh') && txt.includes('Change it'), txt.slice(0, 300));
   check('front-matter is not shown as text', !txt.includes('risk: low'), txt.slice(0, 300));
-  check('auto is offered (cap auto, real checks)', !(await page.locator('#mode option[value=auto]').isDisabled()));
+  check('auto is offered (cap auto, real checks)', !(await page.locator('#approval .mode[data-v=auto]').isDisabled()));
   check('no auto note while assisted is picked', await page.locator('#auto-note').isHidden());
-  await page.selectOption('#mode', 'auto');
+  check('the approval says where it will run', /Runs on .*crow-e2e-1-1/.test(await page.textContent('#consequence')));
+  await page.click('#approval .mode[data-v=manual]');
+  check('manual offers "Open manual sessions in my terminal"', await page.locator('#approval #term-auto').count() === 1);
+  await page.click('#yourcall [data-act=mode][data-v=auto]');
+  check('the mode bar and the mode cards agree', (await page.getAttribute('#approval .mode[data-v=auto]', 'aria-checked')) === 'true');
+  await page.click('#models summary');
   check('auto says to read the changes before pushing', await page.locator('#auto-note').isVisible() && /read the changes before you push/.test(await page.textContent('#auto-note')));
   await page.selectOption('#m-build', 'claude-haiku-5-5');
   check('cost estimate goes down for a cheaper build model', (await page.textContent('#est')).includes('−'));
   await page.selectOption('#m-build', 'claude-fable-5-2');
   check('and up for a dearer one', (await page.textContent('#est')).includes('+'));
   await page.selectOption('#m-build', 'claude-haiku-5-5');
-  check('help balloons explain each step', (await page.getAttribute('#approval .help >> nth=0', 'data-tip')).length > 20);
+  check('an ⓘ explains each step', (await page.getAttribute('#approval .mtable [data-tip] >> nth=0', 'data-tip')).length > 20);
   check('budget is empty by default (no limit)', (await page.inputValue('#b-turns')) === '' && (await page.inputValue('#b-usd')) === '' && (await page.getAttribute('#b-min', 'placeholder')) === 'no limit');
   await page.fill('#b-turns', '30');
-  await page.click('#approval .h >> nth=0');  // focus leaves the form
+  await page.click('#approval h3 >> nth=0');  // focus leaves the form
   await page.evaluate(() => window.CM.refresh());  // a live update re-renders the pane
   await page.waitForTimeout(300);
-  check('a live update keeps what you picked', (await page.inputValue('#mode')) === 'auto' && (await page.inputValue('#m-build')) === 'claude-haiku-5-5' && (await page.inputValue('#b-turns')) === '30');
+  check('a live update keeps what you picked', (await page.getAttribute('#approval .mode[aria-checked=true]', 'data-v')) === 'auto' && (await page.inputValue('#m-build')) === 'claude-haiku-5-5' && (await page.inputValue('#b-turns')) === '30');
   check('the auto note stays after a live update', await page.locator('#auto-note').isVisible());
   await page.screenshot({ path: SHOTS + '/2-approval.png' });
   await page.click('#approve');
@@ -189,7 +208,7 @@ await step('approval', async () => {
 await step('no checks → no auto', async () => {
   await open(IDS.nochecks);
   await page.waitForSelector('#approval');
-  check('auto disabled without a real check', await page.locator('#mode option[value=auto]').isDisabled());
+  check('auto disabled without a real check', await page.locator('#approval .mode[data-v=auto]').isDisabled());
 });
 
 await step('replan', async () => {
@@ -239,35 +258,45 @@ await step('budget', async () => {
   check('adding budget continues', true);
 });
 
-const termHas = async (text, ms = 10000) => { await page.waitForFunction(t => window.CM.termText().includes(t), text, { timeout: ms }); return true; };
+const termHas = async (text, ms = 10000) => { await page.waitForFunction(([t, id]) => window.CM.termText(id).includes(t), [text, IDS.manual], { timeout: ms }); return true; };
+const showLive = async id => { if (!(await page.locator(`${pane(id)} .term-slot .xterm`).count())) await page.click(`#drawer [data-act=showsess][data-key="t:${id}"]`); await page.waitForSelector(`${pane(id)} .term-slot .xterm`, { timeout: 10000 }); };
 
 await step('manual session', async () => {
   await open(IDS.manual);
-  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await page.waitForSelector('#driving');
+  await showLive(IDS.manual);
   await termHas('FAKE CLAUDE', 15000);
-  check('the live session is a terminal, not a text box', await page.locator('#session #send').count() === 0 && await page.locator('#session #screen').count() === 0);
-  check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(() => window.CM.termText())).includes('Trust this repository'));
-  await page.click('#session .xterm');
+  check('the live session is a terminal under Sessions, not a text box', await page.locator(`${pane(IDS.manual)} .send`).count() === 0 && await page.locator(`${pane(IDS.manual)} .screen-text`).count() === 0);
+  check('its pane has a tmux-like status line', /\[crow-e2e-1-1\]/.test(await page.textContent(`${pane(IDS.manual)} .tline`)));
+  check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(id => window.CM.termText(id), IDS.manual)).includes('Trust this repository'));
+  await page.click(`${pane(IDS.manual)} .xterm`);
   await page.keyboard.type('hello ui');
   await page.keyboard.press('Enter');
   await termHas('you said: hello ui');
   check('typing into the session from the UI', true);
-  const tracked = await page.evaluate(() => { window.__xt = document.querySelector('#session .xterm'); return !!window.__xt; });
+  const tracked = await page.evaluate(sel => { window.__xt = document.querySelector(sel + ' .xterm'); return !!window.__xt; }, pane(IDS.manual));
   await page.evaluate(() => window.CM.refresh());
   await page.waitForTimeout(400);
   check('a live update keeps the terminal (and its focus)', tracked && await page.evaluate(() => document.contains(window.__xt) && document.activeElement && window.__xt.contains(document.activeElement)));
   // Leave the terminal: the page's own controls work again and the pane redraws around it.
-  await page.click('#pane h2');
+  await page.click('#drawer #card-title');
   await page.evaluate(() => window.CM.refresh());
   await page.waitForTimeout(400);
-  check('redrawn while not focused: the same terminal is put back', await page.evaluate(() => document.querySelector('#term-slot').contains(window.__xt)));
+  check('redrawn while not focused: the same terminal is put back', await page.evaluate(sel => document.querySelector(sel + ' .term-slot').contains(window.__xt), pane(IDS.manual)));
   await page.keyboard.type('zz');
   await page.waitForTimeout(300);
-  check('keys outside the terminal stay out of the session', !(await page.evaluate(() => window.CM.termText())).includes('zz'));
-  const fits = await page.evaluate(() => { const t = window.CM.term().term, s = document.querySelector('#term-slot').getBoundingClientRect(); return t.cols > 20 && t.rows > 5 && t.cols < s.width / 4; });
+  check('keys outside the terminal stay out of the session', !(await page.evaluate(id => window.CM.termText(id), IDS.manual)).includes('zz'));
+  const fits = await page.evaluate(([id, sel]) => { const t = window.CM.term(id).term, s = document.querySelector(sel + ' .term-slot').getBoundingClientRect(); return t.cols > 20 && t.rows > 5 && t.cols < s.width / 4; }, [IDS.manual, pane(IDS.manual)]);
   check('the terminal is sized to its box', fits);
   await page.screenshot({ path: SHOTS + '/3-session.png' });
-  check('Open in terminal is offered on a live manual session', await page.locator('#session #open-term').count() === 1);
+  check('Open in terminal is offered on a live manual session', await page.locator('#driving #open-term').count() === 1 && await page.locator(`${pane(IDS.manual)} [data-act=open-term]`).count() === 1);
+  await page.click('#layout-4');
+  await page.waitForTimeout(300);
+  check('2×2 widens the sessions over the board, the terminal stays', await page.locator('#board').isHidden() && await page.evaluate(() => document.contains(window.__xt)));
+  await page.screenshot({ path: SHOTS + '/3a-sessions-2x2.png' });
+  await page.click('#layout-2');
+  await page.click('#sfocus');
+  await page.waitForSelector('#drawer #open-term');
   await page.click('#open-term');
   await page.waitForSelector('#term-cmd', { timeout: 10000 });
   const cmd = await page.textContent('#term-cmd-text');
@@ -293,24 +322,25 @@ await step('manual session', async () => {
 
 await step('session keys', async () => {
   await open(IDS.manual);
-  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await showLive(IDS.manual);
   await termHas('you said: hello ui');
-  await page.click('#session .xterm');
+  await page.click(`${pane(IDS.manual)} .xterm`);
   await page.keyboard.type('/exit');
   await page.keyboard.press('Enter');
   await waitStatus(IDS.manual, ['ended']);
-  await page.waitForSelector('#session #screen', { timeout: 10000 });
+  await page.waitForSelector('#drawer #screen', { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said'), null, { timeout: 10000 });
   check('an ended session shows its last screen, read-only', (await page.textContent('#screen')).includes('you said: hello ui') &&
-    await page.locator('#session .xterm, #session #send').count() === 0);
+    await page.locator(`${pane(IDS.manual)} .xterm, ${pane(IDS.manual)} .send`).count() === 0);
   // The fake claude asks to pick a colour when this file exists (a menu like Claude Code's own).
   writeFileSync(STATE + '/ask_choice', '1');
   try {
-    await page.click('#pane [data-act=reopen]');
+    await page.click('#yourcall [data-act=reopen]');
     await waitStatus(IDS.manual, ['building']);
-    await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+    await page.waitForSelector(`${pane(IDS.manual)} .term-slot .xterm`, { timeout: 10000 });
     await termHas('Pick a colour', 15000);
   } finally { rmSync(STATE + '/ask_choice', { force: true }); }
-  await page.click('#session .xterm');
+  await page.click(`${pane(IDS.manual)} .xterm`);
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
@@ -336,47 +366,51 @@ await step('terminal fallback', async () => {
     window.WebSocket = class { constructor() { this.readyState = 3; setTimeout(() => this.onclose && this.onclose({ code: 1006 }), 20); } send() {} close() {} };
     window.WebSocket.OPEN = 1;
   });
-  await page.click(`#board [data-card="${IDS.ready}"]`);
-  await page.waitForSelector('#ready');
-  await open(IDS.manual);
-  await page.waitForSelector('#term-fallback', { timeout: 10000 });
-  check('no connection: the text box, with the reason', /couldn't connect/.test(await page.textContent('#term-fallback')) && await page.locator('#session #send').count() === 1);
-  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: after the menu'), null, { timeout: 10000 });
-  await page.fill('#send', 'hello fallback');
-  await page.click('#send-btn');
-  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: hello fallback'), null, { timeout: 10000 });
+  // Close the pane (its terminal goes) and show it again: a new connection, which fails.
+  await page.click(`${pane(IDS.manual)} [data-act=closepane]`);
+  await page.waitForFunction(sel => !document.querySelector(sel), pane(IDS.manual));
+  await page.click(`#sess .stabs [data-key="t:${IDS.manual}"]`);
+  await page.waitForSelector(`${pane(IDS.manual)} .term-fallback`, { timeout: 10000 });
+  check('no connection: the text box, with the reason', /couldn't connect/.test(await page.textContent(`${pane(IDS.manual)} .term-fallback`)) && await page.locator(`${pane(IDS.manual)} .send`).count() === 1);
+  await page.waitForFunction(sel => document.querySelector(sel + ' .screen-text').textContent.includes('you said: after the menu'), pane(IDS.manual), { timeout: 10000 });
+  await page.fill(`${pane(IDS.manual)} .send`, 'hello fallback');
+  await page.click(`${pane(IDS.manual)} [data-act=send]`);
+  await page.waitForFunction(sel => document.querySelector(sel + ' .screen-text').textContent.includes('you said: hello fallback'), pane(IDS.manual), { timeout: 10000 });
   check('the text box still types into the session', true);
   await page.evaluate(() => { window.WebSocket = window.__WS; });
-  await page.click('#term-retry');
-  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await page.click(`${pane(IDS.manual)} [data-act=term-retry]`);
+  await page.waitForSelector(`${pane(IDS.manual)} .term-slot .xterm`, { timeout: 10000 });
   await termHas('you said: hello fallback');
-  check('Retry terminal connects again', await page.locator('#term-fallback').count() === 0);
+  check('Retry terminal connects again', await page.locator(`${pane(IDS.manual)} .term-fallback`).count() === 0);
 });
 
 await step('transcript', async () => {
   await open(IDS.ready);
   await page.waitForSelector('#ready');
   check('no Open in terminal without a live session', await page.locator('#open-term').count() === 0);
-  await sub('Transcript');
-  await page.waitForSelector('#chat .bub');
-  const n = await page.locator('#chat .bub').count();
-  check('runs read as a chat', n >= 2, n);
-  await page.check('#full');
+  await sub('activity');
+  await page.waitForSelector('#feed .ev.say');
+  const n = await page.locator('#feed .ev').count();
+  const txt = await page.textContent('#feed');
+  check('the activity reads as rows: runs, messages, checks, review', n >= 6 && /Planner/.test(txt) && /Checks passed/.test(txt) && /Reviewer/.test(txt), txt.slice(0, 300));
+  check('tool calls read as sentences', /Edited src\/feature\.txt/.test(txt), txt.slice(0, 400));
+  await page.click('#drawer [data-act=agent][data-v=review]');
+  check('Reviewer shows only the review', !(await page.textContent('#feed')).includes('Planner'));
+  await page.click('#drawer [data-act=agent][data-v=all]');
+  await page.check('#raw');
   await page.waitForTimeout(200);
-  check('full view shows more', await page.locator('#chat .pre, #chat .bub').count() >= n);
+  check('Raw shows the stream-json lines', await page.locator('#feed .ev.raw').count() >= n / 2 && /"type"/.test(await page.textContent('#feed')));
+  await page.uncheck('#raw');
   await page.screenshot({ path: SHOTS + '/4-transcript.png' });
 });
 
 await step('changes and push', async () => {
   await open(IDS.ready);
-  await sub('Overview');
   await page.waitForSelector('#ready');
-  await page.click('#ready [data-act=sub][data-sub=changes]');
   await page.waitForSelector('#diff');
-  const d = await page.textContent('#pane');
+  const d = await page.textContent('#drawer');
   check('changes list files and the diff', d.includes('src/feature.txt') && await page.locator('#diff .a').count() > 0, d.slice(0, 200));
   await page.screenshot({ path: SHOTS + '/5-changes.png' });
-  await sub('Overview');
   await page.click('#push-btn');
   await toastHas(/Pushed/);
   await page.waitForSelector('#push .chip.t-ok');
@@ -392,20 +426,20 @@ await step('push with credentials asks first', async () => {
   check('confirmed override pushes', true);
 });
 
-await step('master agent does not cover the card', async () => {
+await step('master agent', async () => {
   await open(IDS.approve);
-  await page.click('#master-tab');
+  await page.click('#master-open');
   await page.waitForSelector('#ask');
-  const left = await page.locator('#left').boundingBox(), right = await page.locator('#right').boundingBox();
-  check('master lives in the right pane, board stays visible', right.x >= left.x + left.width - 2 && left.width > 400, JSON.stringify({ left, right }));
+  const fleet = await page.locator('#fleet').boundingBox(), board = await page.locator('#board').boundingBox(), sess = await page.locator('#sess').boundingBox();
+  check('master opens in the board column; fleet and sessions stay', await page.locator('#board #drawer #master-chat').count() === 1 && fleet.width > 200 && sess.width > 300 && board.width > 400, JSON.stringify({ fleet, board, sess }));
   await page.fill('#ask', 'anything stuck?');
   await page.click('#ask-btn');
   await page.waitForFunction(() => document.querySelectorAll('#master-chat .bub').length >= 2, null, { timeout: 30000 });
   check('master answers in a chat', (await page.textContent('#master-chat')).includes('running'));
   await page.screenshot({ path: SHOTS + '/6-master.png' });
-  await page.click('[data-act=tab][data-tab=card]');
-  await page.waitForSelector('#ready');
-  check('the card is right where it was', true);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#board .boardview:not([hidden])');
+  check('Escape goes back to the board', await page.locator('#drawer').count() === 0);
 });
 
 await step('add project', async () => {
@@ -425,7 +459,7 @@ await step('add project', async () => {
   await page.waitForFunction(() => [...document.querySelectorAll('#proj option')].some(o => o.textContent.startsWith('uishop')), null, { timeout: 10000 });
   check('new project in the picker', true);
   await page.selectOption('#proj', { label: 'uishop' });
-  await page.waitForSelector('#top select[data-act=cap]');
+  await page.waitForSelector('#fleet select[data-act=cap]');
   check('its mode cap is editable', true);
   // Import from slot with a project that can't be cloned: imported without it, and said.
   await page.click('#add-btn');
@@ -449,12 +483,12 @@ await step('pause, cancel, log', async () => {
   await page.click('#pause');
   await page.waitForFunction(() => document.querySelector('#pause').textContent.includes('Pause'));
   await open(IDS.cancel);
-  await page.click('#pane [data-act=cancel]');
+  await page.click('#yourcall [data-act=cancel]');
   await waitStatus(IDS.cancel, ['cancelled']);
   check('cancel from the card', true);
-  await sub('Log');
-  await page.waitForFunction(() => document.querySelector('#pane').textContent.includes('task.cancelled'), null, { timeout: 10000 });
-  check('log tab lists the card\'s events', true);
+  await sub('details');
+  await page.waitForFunction(() => document.querySelector('#log').textContent.includes('task.cancelled'), null, { timeout: 10000 });
+  check('Details lists the card\'s events', true);
 });
 
 await step('edited after approval', async () => {
@@ -467,20 +501,38 @@ await step('edited after approval', async () => {
 await step('stop and start the sandbox', async () => {
   await api('POST', `/api/cm/tasks/${IDS.manual}/cancel`, {});
   await waitStatus(IDS.manual, ['cancelled']);
-  await page.click('#top [data-act=stop]');
-  await page.waitForSelector('#top [data-act=start]', { timeout: 10000 });
-  check('a stopped sandbox shows Start sandbox instead of Stop', await page.locator('#top [data-act=stop]').count() === 0);
-  await page.click('#top [data-act=start]');
-  await page.waitForSelector('#top [data-act=stop]', { timeout: 10000 });
-  check('starting it brings Stop sandbox back', true);
+  await page.click('#fleet [data-act=stop]');
+  await page.waitForSelector('#fleet [data-act=start]', { timeout: 10000 });
+  check('a stopped crow shows Start instead of Stop, and Held', await page.locator('#fleet [data-act=stop]').count() === 0 && /Held/.test(await page.textContent('#fleet')));
+  await page.click('#fleet [data-act=start]');
+  await page.waitForSelector('#fleet [data-act=stop]', { timeout: 10000 });
+  check('starting it brings Stop back', true);
 });
 
-await step('narrow screen', async () => {
+await step('columns, theme', async () => {
+  await page.click('#lcol');
+  check('the fleet folds to a rail', (await page.locator('#fleet').boundingBox()).width < 80);
+  await page.click('#lcol-open');
+  check('and opens again', (await page.locator('#fleet').boundingBox()).width > 200);
+  const dark = await page.evaluate(() => document.body.classList.contains('dk'));
+  await page.click('#theme-toggle');
+  check('the theme toggle switches light/dark', await page.evaluate(d => document.body.classList.contains('dk') !== d, dark));
+  await page.click('#top [data-act=theme][data-v=system]');
+});
+
+await step('narrow screens', async () => {
   await page.setViewportSize({ width: 900, height: 1000 });
-  await page.waitForTimeout(300);
-  const left = await page.locator('#left').boundingBox(), right = await page.locator('#right').boundingBox();
-  check('panes stack on narrow screens', right.y >= left.y + left.height - 2, JSON.stringify({ left, right }));
+  await page.waitForTimeout(400);
+  const board = await page.locator('#board').boundingBox();
+  check('at 900px the fleet folds to a rail and the board keeps its room', await page.locator('#lcol-open').count() === 1 && board.width >= 480 && await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth), JSON.stringify(board));
   await page.screenshot({ path: SHOTS + '/7-narrow.png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(400);
+  check('on a phone: Fleet, Board and Sessions tabs', await page.locator('#ptabs button').count() === 3 && await page.locator('#board').isVisible() && await page.locator('#fleet').isHidden());
+  await page.click('#ptab-sess');
+  check('the Sessions tab shows the sessions', await page.locator('#sess').isVisible() && await page.locator('#board').isHidden());
+  await page.click('#ptab-board');
+  await page.screenshot({ path: SHOTS + '/8-phone.png' });
 });
 
 check('no JavaScript errors', errors.length === 0, errors.join(' | '));

@@ -3,7 +3,8 @@
 
 Headless (-p): stream-json out, prompt on stdin.
   Dispatcher prompts ("# Task\\n<title>") are steered by the title:
-    [slow] hang until stopped (TERM → writes $FAKE_SBX_STATE/interrupted-<run_id>)
+    [slow] hang until stopped (TERM → writes $FAKE_SBX_STATE/interrupted-<run_id>;
+      a hang gives up after $FAKE_HANG_S seconds, default 120)
     [slowplan] plans after 2 s
     [tf] a plan that touches terraform · [bad] not a plan · [fail] an error result
   Build / auto-answer / review runs (assisted and auto modes) are steered by
@@ -205,7 +206,7 @@ def hang(rid):
     signal.signal(signal.SIGINT, on_term)
     # Tells the tests it's really going: from here a stop is noticed.
     (state / f"hanging-{rid}").write_text("yes")
-    for _ in range(1200):
+    for _ in range(int(float(os.environ.get("FAKE_HANG_S", "120")) * 10)):
         time.sleep(0.1)
 
 

@@ -81,11 +81,38 @@ The reason is shown under the card on the board, and in the card's
   sandbox** in the top bar, or `crowmark start-sandbox <workspace>`.
 - **dispatch is paused**: press **Resume dispatch** in the top bar. The
   master agent can pause it too; its tab says why.
-- **sessions already running** / **one more session would use about N GB**:
-  the crow's sandbox is full. Wait for a card to finish, close sessions you
-  opened by hand (they count too), or make room: another agent sandbox
-  (`sbx create` one named `crow-<prefix>-<N>-<n>`) or another crow
-  (`crowmark add --to <workspace> --new-crow`).
+- **sessions already running** / **one more session would use about N GB**
+  / **all N agents are full**: every sandbox of the crow is full. The
+  Projects view (and `crowmark status`) lists what runs in each, including
+  sessions you opened by hand (they count too). Wait for a card to finish,
+  close sessions of yours, or make room: let the crow grow
+  (`crowmark set <workspace> --max-sandboxes 2`), create an agent sandbox
+  yourself (`sbx create` one named `crow-<prefix>-<N>-<n>`), or add another
+  crow (`crowmark add --to <workspace> --new-crow`).
+- **making another sandbox…**: the crow is getting another agent sandbox
+  (its `max_sandboxes` allows it); creating one can take a minute.
+- **…; couldn't make another sandbox: …**: creating it failed (the reason
+  follows; often a leftover sandbox or network with that name, see
+  `sbx ls`). It's tried again after 5 minutes; the journal has
+  `sandbox.create_failed`.
+
+## A sandbox stopped by itself
+
+An extra agent sandbox (2 and up) with no Claude session in it for 10
+minutes is stopped to free its memory: the journal says
+`sandbox.idle_stopped`. Nothing is lost; the next card sent there (or
+`crowmark start <ws> --agent <n>`) starts it again. Agent 1 is never
+stopped this way. Crowmark never removes a sandbox: `sbx rm` one yourself
+if you no longer want it (and lower `max_sandboxes`, or it's made again
+when the crow is full).
+
+## CPU or memory shows "—"
+
+Usage is read from inside each **running** agent sandbox every 10 s
+(`/proc/stat`, `/proc/meminfo`, `pgrep`). A stopped sandbox isn't read,
+since that would start it, and nothing shows until the first reading.
+If it stays empty for a running one, `sbx exec <sandbox> bash -c 'head -1
+/proc/stat; pgrep -x claude'` shows what failed.
 
 A card shown as **Blocked** couldn't get a worktree (or its project has no
 workspace). The Overview says why; fix that and press **Retry**.

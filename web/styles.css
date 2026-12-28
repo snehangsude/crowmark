@@ -349,7 +349,7 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog h2 { margin: 0 0 8px; font-size: 17px; }
 dialog p { margin: 8px 0; font-size: 12.5px; }
 dialog .seg { display: flex; margin: 8px 0; }
-dialog .seg button { flex: 1; min-height: 32px; }
+dialog .seg button { flex: 1; min-height: 32px; text-align: center; }
 dialog .pre { margin-top: 10px; max-height: 220px; }
 dialog .warn, dialog .note { margin-top: 10px; }
 dialog ul { margin: 4px 0 0; padding-left: 18px; }

@@ -1239,8 +1239,10 @@
       act('term', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/terminal`), r => r.opened ? `Opening ${r.terminal}` : 'Paste the command in a terminal')
         .then(r => { if (r.opened) delete S.termCmd[card]; else S.termCmd[card] = r; render(); }).catch(() => {});
     },
-    'term-auto': el => act('settings', () => call('POST', '/api/cm/settings', { open_sessions_in_terminal: el.checked }),
-      r => r.open_sessions_in_terminal ? 'Manual sessions open in your terminal' : 'Manual sessions stay in the browser').catch(() => {}),
+    // A switch: saved straight away, even while something else is being done.
+    'term-auto': el => call('POST', '/api/cm/settings', { open_sessions_in_terminal: el.checked })
+      .then(r => { S.settings = r; toast(r.open_sessions_in_terminal ? 'Manual sessions open in your terminal' : 'Manual sessions stay in the browser'); })
+      .catch(e => { el.checked = !el.checked; toast(e.message); }),
     'copy-cmd': el => {
       const c = S.termCmd[el.dataset.id || S.sel]; if (!c) return;
       const done = () => toast('Copied');

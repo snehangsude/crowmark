@@ -2,26 +2,35 @@ name: Release
 
 # Push a tag like v0.1.0 to build binaries for Linux, macOS and Windows,
 # attach them to a GitHub release, and publish the image to ghcr.io.
+#
+# GitHub's macOS (arm64) runners are often short: the macOS build may wait a
+# long time for one, or be cancelled without ever starting. So it doesn't
+# hold the release back:
+#   - `release` publishes as soon as the Linux and Windows archives are built,
+#     with SHA256SUMS covering what is attached.
+#   - `macos-archive` adds the macOS archive (and rewrites SHA256SUMS) once
+#     the `aarch64-apple-darwin` build succeeds, in this run or after
+#     "Re-run failed jobs" on it.
+# Re-running the whole workflow for a tag updates its release in place.
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
-  packages: write
+permissions: {}
 
 jobs:
   binaries:
     name: ${{ matrix.target }}
+    permissions: { contents: read }
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  ext: "" }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "" }
-          - { os: macos-latest,     target: aarch64-apple-darwin,      ext: "" }
           - { os: windows-2022,     target: x86_64-pc-windows-msvc,    ext: ".exe" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,21 +45,65 @@ jobs:
           if [ "${{ matrix.ext }}" = ".exe" ]; then 7z a "$name.zip" "$name" >/dev/null; echo "ASSET=$name.zip" >> "$GITHUB_ENV"
           else tar czf "$name.tar.gz" "$name"; echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"; fi
       - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.target }}", path: "${{ env.ASSET }}" }
+        with: { name: "archive-${{ matrix.target }}", path: "${{ env.ASSET }}", if-no-files-found: error }
+
+  # Not in the matrix above, so waiting for a runner doesn't hold up `release`.
+  # timeout-minutes only counts once a runner has picked the job up; time spent
+  # queued for one isn't limited by it.
+  macos:
+    name: aarch64-apple-darwin
+    permissions: { contents: read }
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-apple-darwin }
+      - run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package
+        run: |
+          name="crowmark-${GITHUB_REF_NAME}-aarch64-apple-darwin"
+          mkdir "$name"
+          cp target/aarch64-apple-darwin/release/crowmark README.md LICENSE THIRD_PARTY_NOTICES.md crowmark.example.toml "$name/"
+          tar czf "$name.tar.gz" "$name"
+          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: archive-aarch64-apple-darwin, path: "${{ env.ASSET }}", if-no-files-found: error }
 
   release:
     needs: binaries
+    permissions: { contents: write }
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Jobs that change this tag's release assets take turns, across runs too.
+    concurrency: { group: "release-assets-${{ github.ref_name }}", cancel-in-progress: false }
     steps:
+      - uses: actions/checkout@v4
+      # Only the archives (other jobs upload artifacts too, e.g. Docker build
+      # records). Includes the macOS one if it happens to be built already.
       - uses: actions/download-artifact@v4
-        with: { path: dist, merge-multiple: true }
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS
-      - name: GitHub release
+        with: { pattern: "archive-*", path: dist, merge-multiple: true }
+      - name: Create or update the GitHub release
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: bash .github/scripts/release-assets.sh "$GITHUB_REF_NAME" dist/*
+
+  macos-archive:
+    name: macOS archive → release
+    needs: [release, macos]
+    permissions: { contents: write }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: { group: "release-assets-${{ github.ref_name }}", cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: archive-aarch64-apple-darwin, path: dist }
+      - name: Add the macOS archive to the release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: bash .github/scripts/release-assets.sh "$GITHUB_REF_NAME" dist/*
 
   image:
+    permissions: { contents: read, packages: write }
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

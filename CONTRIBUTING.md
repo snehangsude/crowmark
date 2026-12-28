@@ -56,6 +56,11 @@ its release in place.
 - Agent output is untrusted: escape it in the UI (`E()`/`A()`, or `MD()` for
   markdown), quote it for shells (`sbx::shell_quote`), validate names before
   passing them to git (`git::valid_branch`).
+- **Never wake a stopped sandbox for housekeeping.** Any `sbx exec` starts a
+  stopped sandbox: sampling, kills and cleanup check that it's running (and
+  that its workspace isn't held) first.
+- The JSON the UI reads about workspaces and their sandboxes is documented
+  in [docs/api.md](docs/api.md): keep it in step, and don't remove fields.
 - **Never write in a slot folder.** Import from slot only reads it (see
   `import.rs` and its test).
 - New behaviour comes with a test: a unit test, or a scenario in

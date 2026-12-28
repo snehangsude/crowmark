@@ -96,6 +96,7 @@ pub fn from_project(path: &Path, crow: u32) -> Result<Workspace, String> {
         projects: Default::default(),
         base_ref: String::new(),
         count_external_sessions: true,
+        max_sandboxes: 1,
         imported_from: None,
     })
 }

@@ -227,6 +227,7 @@ impl App {
             nw.mode_cap = ws.mode_cap.clone();
             nw.base_ref = ws.base_ref.clone();
             nw.count_external_sessions = ws.count_external_sessions;
+            nw.max_sandboxes = ws.max_sandboxes;
             ws_id = nw.id.clone();
             list.push(nw);
         } else if let Some(repo) = &req.repo {
@@ -335,6 +336,26 @@ impl App {
         ws.mode_cap = cap.to_string();
         self.commit_workspaces(list)?;
         self.record(None, "workspace.mode_cap", actor, json!({"workspace": ws_id, "mode_cap": cap})).map_err(ApiError::Internal)?;
+        Ok(())
+    }
+
+    /// How many agent sandboxes the crow may grow to (1–8). Refused for a
+    /// workspace set in crowmark.toml (change it there).
+    pub async fn set_max_sandboxes(&self, ws_id: &str, n: u32, actor: &str) -> Result<(), ApiError> {
+        if !(1..=crate::config::MAX_SANDBOXES).contains(&n) {
+            return Err(bad(format!("max_sandboxes: 1–{}", crate::config::MAX_SANDBOXES)));
+        }
+        let _guard = self.ws_edit.lock().await;
+        if self.cfg.workspaces.iter().any(|w| w.id == ws_id) {
+            return Err(conflict("this workspace is set in crowmark.toml: change max_sandboxes there"));
+        }
+        let mut list = self.workspaces();
+        let ws = list.iter_mut().find(|w| w.id == ws_id).ok_or_else(|| ApiError::NotFound(format!("no workspace {ws_id}")))?;
+        let was = ws.max_sandboxes;
+        ws.max_sandboxes = n;
+        self.commit_workspaces(list)?;
+        self.record(None, "workspace.max_sandboxes", actor, json!({"workspace": ws_id, "max_sandboxes": n, "was": was})).map_err(ApiError::Internal)?;
+        self.wake.notify_one();
         Ok(())
     }
 
@@ -468,8 +489,10 @@ impl App {
         // A cancelled run may still be stopping its process inside the
         // sandbox; that would start the sandbox again after we stop it.
         // Wait until every run of this workspace has finished.
+        // So must a usage sample (`sample_agents`) being taken in one of them.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while self.runs_in_flight(ws_id) > 0 {
+        let sandboxes: Vec<String> = self.agents_of(&ws).into_iter().map(|a| a.sandbox).collect();
+        while self.runs_in_flight(ws_id) > 0 || self.sampling_any(&sandboxes) {
             if std::time::Instant::now() > deadline {
                 if !was_held {
                     self.record(None, "workspace.released", "crowmark", json!({"workspace": ws_id, "reason": "runs still stopping"})).map_err(ApiError::Internal)?;
@@ -519,9 +542,7 @@ impl App {
         for ws in self.workspaces() {
             let agents: Vec<Value> = {
                 let st = self.state.lock().unwrap();
-                self.agents_of(&ws).iter().map(|a| json!({
-                    "n": a.n, "sandbox": a.sandbox, "status": a.status, "running": st.running_on(&a.sandbox), "external": self.external_cached(&a.sandbox),
-                })).collect()
+                self.agents_of(&ws).iter().map(|a| self.agent_view(&ws, a, &st)).collect()
             };
             let ws2 = ws.clone();
             let repos = tokio::task::spawn_blocking(move || {
@@ -541,7 +562,7 @@ impl App {
                 "id": ws.id, "root": ws.root, "crow": ws.crow, "mode_cap": ws.mode_cap, "imported_from": ws.imported_from,
                 "from_config": self.cfg.workspaces.iter().any(|w| w.id == ws.id),
                 "memory": ws.memory, "agents": agents, "projects": repos,
-                "running": running, "held": held,
+                "running": running, "held": held, "max_sandboxes": ws.max_sandboxes, "growing": self.growing(&ws.id).is_some(),
             }));
         }
         json!({"workspaces": out, "projects_dir": self.cfg.defaults.projects_dir})

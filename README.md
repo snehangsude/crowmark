@@ -83,9 +83,39 @@ crow 1's is named after the project, crow N's `<name>-c<N>`.
   crow-2/ …
 ```
 
-Crow N's sandboxes are `crow-<prefix>-<N>-<n>`. Crowmark creates agent 1;
-any `crow-<prefix>-<N>-<n>` you create yourself (`sbx create`) is used too.
-A card goes to the agent with room and stays there.
+### Sandboxes of a crow
+
+Crow N's sandboxes (its *agents*) are `crow-<prefix>-<N>-<n>`, all working
+in the same `crow-N/` folder. Crowmark creates agent 1; any
+`crow-<prefix>-<N>-<n>` you create yourself (`sbx create`) is used too. A
+card goes to the agent with room (memory first, then the session cap per
+sandbox) and stays there. When every agent is full, cards wait in To do.
+
+A crow can also **grow on its own**: set `max_sandboxes` (1–8, default 1 =
+never) with `crowmark set <ws> --max-sandboxes N` (or the API, or
+`max_sandboxes` in crowmark.toml for workspaces defined there). When a card
+waits only because every agent is full, and the crow has fewer than that
+many, Crowmark makes the next one: same folder, same memory as agent 1,
+and the project's post-setup hooks run for it (post-clone doesn't: nothing
+is cloned). One at a time per crow; the card shows *making another
+sandbox…* meanwhile. Never while the workspace is stopped (Stop sandbox)
+or dispatch is paused. If making one fails, the card says why and it's
+tried again after 5 minutes.
+
+An extra agent (2 and up) that ran no Claude session, Crowmark's or yours,
+for 10 minutes is **stopped** (`sbx stop`), never removed: the next card
+sent there starts it again. That applies to crows with `max_sandboxes`
+above 1 and to any sandbox Crowmark made itself; agent 1 is never stopped
+this way. Every sandbox made or stopped is in the journal
+(`sandbox.created`, `sandbox.idle_stopped`).
+
+Each running agent is looked at every 10 s with one small command inside
+it (never a stopped one: that would start it): CPU and memory use, and
+the Claude sessions in it, Crowmark's (plan, build, review, …) and the
+ones you started by hand (`crowmark start`, or `claude` in a shell), with
+the folder each works in. The UI and `crowmark status` show them. Sessions
+you started count against the sandbox's room unless the workspace sets
+`count_external_sessions = false`.
 
 Hooks get `CROW_ROOT`, `CROW_NUM`, `CROW_DIR`, `CROW_PREFIX`, `CROW_MODE`,
 `CROW_PHASE` and, once the sandbox exists, `CROW_SANDBOX` (each also as
@@ -131,7 +161,8 @@ crow. A failed import leaves nothing behind, so you can just run it again.
 | You want to | UI | CLI |
 |---|---|---|
 | Add a project (or a repo to every crow of a workspace's project) | Add project | `crowmark add <repo> [--name n] [--to ws] [--memory 6g]` |
-| Give a project another crow | — | `crowmark add --to <ws> --new-crow` |
+| Give a project another crow (separate clones) | — | `crowmark add --to <ws> --new-crow` |
+| Let a crow make more sandboxes when full | — | `crowmark set <ws> --max-sandboxes N` |
 | Import a slot tool folder | Add project → Import from slot | `crowmark add --import <dir>` |
 | See projects, sandboxes, cards in flight | top bar | `crowmark status` |
 | Bring clones up to date with your repos | Update | `crowmark pull <ws>` (also runs before each plan) |
@@ -283,6 +314,8 @@ field; `crowmark check` validates a file.
 | `CROWMARK_URL` | for the CLI: the server's address (https, or http to localhost only) |
 | `CROWMARK_ALLOWED_HOSTS` | none: extra `Host` names to accept, comma-separated (for a reverse proxy) |
 | `CROWMARK_SBX` | `sbx` (the sbx program; tests point it at a fake) |
+| `CROWMARK_IDLE_STOP_SECS` | `600`: how long an extra agent sandbox may sit idle before it's stopped |
+| `CROWMARK_SAMPLE_SECS` | `10`: how often each running agent sandbox's usage and sessions are read |
 | `CROWMARK_SKIP_KVM_CHECK`, `CROWMARK_TEST_HOLD` | tests only, never in real use |
 
 `crowmark token rotate` replaces the token and signs every browser out;

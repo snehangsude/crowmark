@@ -26,6 +26,7 @@ pub mod service;
 pub mod slot;
 pub mod state;
 pub mod term;
+pub mod usage;
 pub mod workspaces;
 
 /// Build modes the approval gate accepts.

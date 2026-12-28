@@ -383,6 +383,40 @@ pub fn create_crow(root: &Path, cfg: &SlotConfig, crow: u32, log: &mut dyn FnMut
     Ok(name)
 }
 
+/// Another agent sandbox (`crow-<prefix>-<crow>-<agent>`) for a crow that
+/// exists: it mounts the same crow folder (its clones and worktrees) with
+/// the same memory as agent 1. The post-setup hooks run for it as they did
+/// for agent 1 (they set a sandbox up); post-clone doesn't (nothing is
+/// cloned). On failure nothing is left behind.
+pub fn create_agent(root: &Path, cfg: &SlotConfig, crow: u32, agent: u32, log: &mut dyn FnMut(String)) -> Result<String, String> {
+    let sd = crow_dir(root, crow);
+    if !sd.is_dir() {
+        return Err(format!("crow {crow} has no folder at {}", sd.display()));
+    }
+    let name = sandbox_name(&cfg.prefix, crow, agent);
+    if sbx::exists(&name) {
+        return Err(format!("a sandbox named {name:?} already exists"));
+    }
+    if let Some(nets) = sbx::find_networks(&name).filter(|n| !n.is_empty()) {
+        return Err(format!("can't create sandbox {name:?}: {}", sbx::network_collision_message(&name, Some(&nets))));
+    }
+    log(format!("creating sandbox {name} (memory {})", cfg.memory));
+    if let Err(e) = sbx::create(&name, &sd, "claude", &cfg.memory, None) {
+        if sbx::exists(&name) {
+            let _ = sbx::remove(&name);
+        }
+        return Err(e);
+    }
+    let env_file = root.join(".env.agents");
+    let ctx = hooks::PhaseCtx { cfg, crow, crow_dir: &sd, sandbox: Some(&name), env_file: Some(&env_file), skills_allowlist: None };
+    if let Err(e) = hooks::run_phase(root, "post-setup", &ctx) {
+        let _ = sbx::remove(&name);
+        return Err(e);
+    }
+    log(format!("sandbox {name} ready"));
+    Ok(name)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

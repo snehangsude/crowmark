@@ -54,6 +54,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cm/workspaces/{id}/stop", post(stop))
         .route("/api/cm/workspaces/{id}/start", post(start))
         .route("/api/cm/workspaces/{id}/mode_cap", post(mode_cap))
+        .route("/api/cm/workspaces/{id}/max_sandboxes", post(max_sandboxes))
         .route("/api/cm/master", get(master_history).post(master_ask))
         .route("/api/cm/models", get(models))
         .route("/api/cm/stream", get(stream))
@@ -374,6 +375,17 @@ struct ModeCapBody {
 async fn mode_cap(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<ModeCapBody>) -> Result<Json<Value>, ApiError> {
     ctx.app.set_mode_cap(&id, &b.mode_cap, &who.actor).await?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaxSandboxesBody {
+    max_sandboxes: u32,
+}
+
+async fn max_sandboxes(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<MaxSandboxesBody>) -> Result<Json<Value>, ApiError> {
+    ctx.app.set_max_sandboxes(&id, b.max_sandboxes, &who.actor).await?;
+    Ok(Json(json!({"ok": true, "max_sandboxes": b.max_sandboxes})))
 }
 
 async fn master_history(State(ctx): State<Ctx>) -> Json<Value> {

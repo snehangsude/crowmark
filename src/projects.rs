@@ -227,6 +227,7 @@ impl App {
             nw.mode_cap = ws.mode_cap.clone();
             nw.base_ref = ws.base_ref.clone();
             nw.count_external_sessions = ws.count_external_sessions;
+            nw.max_sandboxes = ws.max_sandboxes;
             ws_id = nw.id.clone();
             list.push(nw);
         } else if let Some(repo) = &req.repo {
@@ -335,6 +336,26 @@ impl App {
         ws.mode_cap = cap.to_string();
         self.commit_workspaces(list)?;
         self.record(None, "workspace.mode_cap", actor, json!({"workspace": ws_id, "mode_cap": cap})).map_err(ApiError::Internal)?;
+        Ok(())
+    }
+
+    /// How many agent sandboxes the crow may grow to (1–8). Refused for a
+    /// workspace set in crowmark.toml (change it there).
+    pub async fn set_max_sandboxes(&self, ws_id: &str, n: u32, actor: &str) -> Result<(), ApiError> {
+        if !(1..=crate::config::MAX_SANDBOXES).contains(&n) {
+            return Err(bad(format!("max_sandboxes: 1–{}", crate::config::MAX_SANDBOXES)));
+        }
+        let _guard = self.ws_edit.lock().await;
+        if self.cfg.workspaces.iter().any(|w| w.id == ws_id) {
+            return Err(conflict("this workspace is set in crowmark.toml: change max_sandboxes there"));
+        }
+        let mut list = self.workspaces();
+        let ws = list.iter_mut().find(|w| w.id == ws_id).ok_or_else(|| ApiError::NotFound(format!("no workspace {ws_id}")))?;
+        let was = ws.max_sandboxes;
+        ws.max_sandboxes = n;
+        self.commit_workspaces(list)?;
+        self.record(None, "workspace.max_sandboxes", actor, json!({"workspace": ws_id, "max_sandboxes": n, "was": was})).map_err(ApiError::Internal)?;
+        self.wake.notify_one();
         Ok(())
     }
 

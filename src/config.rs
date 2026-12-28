@@ -133,9 +133,14 @@ pub struct Workspace {
     #[serde(default = "default_base")]
     pub base_ref: String,
     /// Count Claude sessions you opened by hand in this crow's sandboxes
-    /// against its memory (checked with `pgrep` inside the sandbox every 15 s).
+    /// against its memory (read inside each running sandbox every 10 s, see `usage`).
     #[serde(default = "yes")]
     pub count_external_sessions: bool,
+    /// How many agent sandboxes the crow may have (1–8, default 1). When
+    /// every one is full and a card waits, Crowmark makes the next one
+    /// (`crow-<prefix>-<crow>-<n+1>`), up to this many.
+    #[serde(default = "one")]
+    pub max_sandboxes: u32,
     /// The slot tool's folder this project was imported from (read-only;
     /// importing it again is refused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,6 +291,9 @@ pub fn validate_workspaces(workspaces: &[Workspace]) -> Result<(), String> {
             if w.crow == 0 {
                 return Err(format!("workspace {:?}: crow numbers start at 1", w.id));
             }
+            if !(1..=MAX_SANDBOXES).contains(&w.max_sandboxes) {
+                return Err(format!("workspace {:?}: max_sandboxes must be 1–{MAX_SANDBOXES}", w.id));
+            }
             if !matches!(w.mode_cap.as_str(), "manual" | "assisted" | "auto") {
                 return Err(format!("workspace {:?}: mode_cap must be manual, assisted or auto", w.id));
             }
@@ -302,6 +310,9 @@ pub fn validate_workspaces(workspaces: &[Workspace]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The most agent sandboxes a crow may grow to.
+pub const MAX_SANDBOXES: u32 = 8;
 
 pub fn mode_rank(mode: &str) -> u8 {
     match mode { "manual" => 0, "assisted" => 1, "auto" => 2, _ => 255 }
@@ -346,6 +357,10 @@ projects = { io = "api" }
         assert_eq!(c.workspaces[1].projects["io"], "api");
         assert_eq!((c.master.model.as_str(), c.master.watch_minutes), ("claude-sonnet-5-5", 10.0));
         assert_eq!((c.workspaces[0].crow, c.workspaces[1].crow), (1, 4), "crow 1 unless you say");
+        assert_eq!(c.workspaces[0].max_sandboxes, 1, "one sandbox per crow unless you say");
+        let grow: Config = toml::from_str("[[workspace]]\nid = 'a'\nroot = '/p/a'\nmax_sandboxes = 3\n").unwrap();
+        grow.validate().unwrap();
+        assert_eq!(grow.workspaces[0].max_sandboxes, 3);
         assert_eq!(c.workspaces[0].root, PathBuf::from("/home/me/crowmark/personal"));
         // The older field names still read.
         let old: Config = toml::from_str("[[workspace]]\nid = 'a'\nslot_root = '/p/a'\nslot = 2\n").unwrap();
@@ -365,6 +380,8 @@ projects = { io = "api" }
         assert!(bad("io = \"api\"", "plyn-proj = \"x\"").contains("two workspaces"));
         assert!(bad("crow = 4", "crow = 4\nmemory = { limit_gb = 0.5 }").contains("memory"));
         assert!(bad("crow = 4", "crow = 0").contains("start at 1"));
+        assert!(bad("crow = 4", "crow = 4\nmax_sandboxes = 0").contains("max_sandboxes"));
+        assert!(bad("crow = 4", "crow = 4\nmax_sandboxes = 9").contains("max_sandboxes"));
         assert!(bad("data_dir", "[master]\nmodel = \"gpt-5\"\n[x]\ndata_dir").contains("master"));
     }
 }

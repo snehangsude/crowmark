@@ -6,7 +6,7 @@
 <title>Crowmark · sign in</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#f6f4ef,#141311);--ink:light-dark(#1d1b18,#ece8e1);--mute:light-dark(#6d675e,#9a948a);--line:light-dark(#d9d4ca,#33302b);--acc:#b08a3e}
+:root{color-scheme:light dark;--bg:light-dark(#f4f4f7,#0c0c10);--ink:light-dark(#16161b,#ececf1);--mute:light-dark(#5a5a6a,#a0a0b0);--line:light-dark(#cdcdd8,#363644);--acc:light-dark(#5b3fd6,#6a4ff0);--ring:light-dark(#5236d0,#a593ff)}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:16px/1.5 ui-sans-serif,system-ui,sans-serif;padding:16px}
 main{width:min(420px,100%)}
@@ -14,15 +14,15 @@ h1{font-size:28px;margin:0 0 6px;font-weight:600}
 p{color:var(--mute);margin:0 0 18px;font-size:15px}
 label{display:block;font-size:14px;margin-bottom:6px}
 input{width:100%;font:16px ui-monospace,Menlo,monospace;padding:12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink)}
-input:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+input:focus-visible,button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
 button{margin-top:12px;width:100%;min-height:44px;font:600 16px ui-sans-serif,system-ui,sans-serif;border:0;border-radius:8px;background:var(--acc);color:#fff;cursor:pointer}
-code{font:13px ui-monospace,Menlo,monospace;background:light-dark(#ebe6dc,#23211e);padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}
-#err{color:#c0392b;font-size:14px;min-height:21px;margin:8px 0 0}
+code{font:13px ui-monospace,Menlo,monospace;background:light-dark(#ececf2,#20202a);padding:2px 5px;border-radius:4px;overflow-wrap:anywhere}
+#err{color:light-dark(#b8292b,#f27b7b);font-size:14px;min-height:21px;margin:8px 0 0}
 </style>
 </head>
 <body>
 <main>
-  <h1>Crowmark</h1>
+  <h1><img src="/static/favicon-32x32.png" alt="" width="24" height="24" style="vertical-align:-3px;margin-right:8px">Crowmark</h1>
   <p>Paste the admin token once. This browser stays signed in for 30 days.</p>
   <form id="f">
     <label for="token">Admin token</label>

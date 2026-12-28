@@ -33,9 +33,12 @@ await page.waitForSelector('#pane [data-act=approve]');
 await shot('2-approve.png');
 
 await open(IDS.manual);
-await page.fill('#pane textarea', 'Use the native date input on Safari, and keep the polyfill for the rest.');
-await page.click('#pane [data-act=send]');
-await page.waitForFunction(() => /Safari has/.test(document.querySelector('#pane')?.textContent || ''), null, { timeout: 15000 });
+await page.waitForSelector('#pane #term-slot .xterm', { timeout: 15000 });
+await page.click('#pane .xterm');
+await page.keyboard.type('Use the native date input on Safari, and keep the polyfill for the rest.');
+await page.keyboard.press('Enter');
+await page.waitForFunction(() => /Safari has/.test(window.CM.termText()), null, { timeout: 15000 });
+await page.click('#pane h2');
 await page.waitForSelector('#pane #open-term');
 await shot('3-session.png');
 

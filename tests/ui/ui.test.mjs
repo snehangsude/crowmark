@@ -1,6 +1,6 @@
 // Chromium test of the one-tab UI. Run through run_ui.py (it sets up the server and cards).
 import { createRequire } from 'node:module';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync, rmSync } from 'node:fs';
 
 const PW = process.env.PW_DIR || process.cwd();
 const { chromium } = createRequire(PW + '/package.json')('playwright');
@@ -9,7 +9,7 @@ const env = { ...process.env };
 if (existsSync(LIBS)) env.LD_LIBRARY_PATH = [LIBS + 'usr/lib/x86_64-linux-gnu', LIBS + 'lib/x86_64-linux-gnu', env.LD_LIBRARY_PATH].filter(Boolean).join(':');
 if (existsSync(PW + '/.browser-libs/fonts.conf')) env.FONTCONFIG_FILE = PW + '/.browser-libs/fonts.conf';
 
-const BASE = process.env.SY_URL, TOKEN = process.env.SY_TOKEN, IDS = JSON.parse(process.env.SY_IDS), SHOTS = process.env.SY_SHOTS;
+const BASE = process.env.SY_URL, TOKEN = process.env.SY_TOKEN, IDS = JSON.parse(process.env.SY_IDS), SHOTS = process.env.SY_SHOTS, STATE = process.env.SY_STATE;
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok: !!ok }); console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : ' — ' + String(detail).slice(0, 400)}`); };
 const step = async (name, fn) => { try { await fn(); } catch (e) { check(name, false, e.message.split('\n')[0]); } };
@@ -239,14 +239,33 @@ await step('budget', async () => {
   check('adding budget continues', true);
 });
 
+const termHas = async (text, ms = 10000) => { await page.waitForFunction(t => window.CM.termText().includes(t), text, { timeout: ms }); return true; };
+
 await step('manual session', async () => {
   await open(IDS.manual);
-  await page.waitForSelector('#session');
-  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('FAKE CLAUDE'), null, { timeout: 15000 });
-  await page.fill('#send', 'hello ui');
-  await page.click('#send-btn');
-  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: hello ui'), null, { timeout: 10000 });
+  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await termHas('FAKE CLAUDE', 15000);
+  check('the live session is a terminal, not a text box', await page.locator('#session #send').count() === 0 && await page.locator('#session #screen').count() === 0);
+  check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(() => window.CM.termText())).includes('Trust this repository'));
+  await page.click('#session .xterm');
+  await page.keyboard.type('hello ui');
+  await page.keyboard.press('Enter');
+  await termHas('you said: hello ui');
   check('typing into the session from the UI', true);
+  const tracked = await page.evaluate(() => { window.__xt = document.querySelector('#session .xterm'); return !!window.__xt; });
+  await page.evaluate(() => window.CM.refresh());
+  await page.waitForTimeout(400);
+  check('a live update keeps the terminal (and its focus)', tracked && await page.evaluate(() => document.contains(window.__xt) && document.activeElement && window.__xt.contains(document.activeElement)));
+  // Leave the terminal: the page's own controls work again and the pane redraws around it.
+  await page.click('#pane h2');
+  await page.evaluate(() => window.CM.refresh());
+  await page.waitForTimeout(400);
+  check('redrawn while not focused: the same terminal is put back', await page.evaluate(() => document.querySelector('#term-slot').contains(window.__xt)));
+  await page.keyboard.type('zz');
+  await page.waitForTimeout(300);
+  check('keys outside the terminal stay out of the session', !(await page.evaluate(() => window.CM.termText())).includes('zz'));
+  const fits = await page.evaluate(() => { const t = window.CM.term().term, s = document.querySelector('#term-slot').getBoundingClientRect(); return t.cols > 20 && t.rows > 5 && t.cols < s.width / 4; });
+  check('the terminal is sized to its box', fits);
   await page.screenshot({ path: SHOTS + '/3-session.png' });
   check('Open in terminal is offered on a live manual session', await page.locator('#session #open-term').count() === 1);
   await page.click('#open-term');
@@ -270,6 +289,68 @@ await step('manual session', async () => {
   await page.uncheck('#term-auto');
   await toastHas(/stay in the browser/);
   check('and off again', (await api('GET', '/api/cm/settings')).body.open_sessions_in_terminal === false);
+});
+
+await step('session keys', async () => {
+  await open(IDS.manual);
+  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await termHas('you said: hello ui');
+  await page.click('#session .xterm');
+  await page.keyboard.type('/exit');
+  await page.keyboard.press('Enter');
+  await waitStatus(IDS.manual, ['ended']);
+  await page.waitForSelector('#session #screen', { timeout: 10000 });
+  check('an ended session shows its last screen, read-only', (await page.textContent('#screen')).includes('you said: hello ui') &&
+    await page.locator('#session .xterm, #session #send').count() === 0);
+  // The fake claude asks to pick a colour when this file exists (a menu like Claude Code's own).
+  writeFileSync(STATE + '/ask_choice', '1');
+  try {
+    await page.click('#pane [data-act=reopen]');
+    await waitStatus(IDS.manual, ['building']);
+    await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+    await termHas('Pick a colour', 15000);
+  } finally { rmSync(STATE + '/ask_choice', { force: true }); }
+  await page.click('#session .xterm');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await termHas('you picked: blue');
+  check('arrow keys and Enter reach the session (a menu answered)', true);
+  await page.keyboard.type('after the menu');
+  await page.keyboard.press('Enter');
+  await termHas('you said: after the menu');
+  check('and typing carries on after it', true);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
+  await page.evaluate(() => navigator.clipboard.writeText('pasted from the clipboard'));
+  await page.keyboard.press('Control+V');
+  await page.keyboard.press('Enter');
+  await termHas('you said: pasted from the clipboard');
+  check('Ctrl+V pastes into the session', true);
+  await page.screenshot({ path: SHOTS + '/3c-session-keys.png' });
+});
+
+await step('terminal fallback', async () => {
+  // A WebSocket that can't connect: the text view, saying why.
+  await page.evaluate(() => {
+    window.__WS = window.WebSocket;
+    window.WebSocket = class { constructor() { this.readyState = 3; setTimeout(() => this.onclose && this.onclose({ code: 1006 }), 20); } send() {} close() {} };
+    window.WebSocket.OPEN = 1;
+  });
+  await page.click(`#board [data-card="${IDS.ready}"]`);
+  await page.waitForSelector('#ready');
+  await open(IDS.manual);
+  await page.waitForSelector('#term-fallback', { timeout: 10000 });
+  check('no connection: the text box, with the reason', /couldn't connect/.test(await page.textContent('#term-fallback')) && await page.locator('#session #send').count() === 1);
+  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: after the menu'), null, { timeout: 10000 });
+  await page.fill('#send', 'hello fallback');
+  await page.click('#send-btn');
+  await page.waitForFunction(() => document.querySelector('#screen').textContent.includes('you said: hello fallback'), null, { timeout: 10000 });
+  check('the text box still types into the session', true);
+  await page.evaluate(() => { window.WebSocket = window.__WS; });
+  await page.click('#term-retry');
+  await page.waitForSelector('#session #term-slot .xterm', { timeout: 10000 });
+  await termHas('you said: hello fallback');
+  check('Retry terminal connects again', await page.locator('#term-fallback').count() === 0);
 });
 
 await step('transcript', async () => {

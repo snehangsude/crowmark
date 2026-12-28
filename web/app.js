@@ -164,6 +164,7 @@
     const tabs = `<nav class="tabs"><button class="tab ${S.tab === 'card' ? 'on' : ''}" data-act="tab" data-tab="card">Card${needs ? `<span class="n" title="cards waiting for you">${needs}</span>` : ''}</button>
       <button class="tab ${S.tab === 'master' ? 'on' : ''}" data-act="tab" data-tab="master" id="master-tab">Master agent</button></nav>`;
     el.innerHTML = tabs + `<div class="pane" id="pane">${S.tab === 'master' ? masterView() : cardView()}</div>`;
+    termMount();
     const sc = $('#screen'); if (sc) sc.scrollTop = sc.scrollHeight;
     const ch = $('#chat'); if (ch && S.follow) ch.scrollTop = ch.scrollHeight;
     if ($('#est')) estimate();
@@ -312,16 +313,130 @@
       <div class="pre mono" id="term-cmd-text">${E(c.command)}</div><div class="row" style="margin-top:6px"><button class="btn" data-act="copy-cmd" id="copy-cmd">Copy</button><span class="mute">Ctrl+] detaches; the session keeps running.</span></div></div>`;
   }
   function sessionView(t) {
-    const sc = S.screen, alive = sc && sc.alive;
-    const attached = alive && sc.attached ? `<span class="chip t-run" title="crowmark attach">${E(sc.attached)} terminal${sc.attached > 1 ? 's' : ''}</span>` : '';
-    return `<div class="box" id="session"><div class="row"><b class="grow">Session ${alive ? '(live)' : t.status === 'ended' ? '(exited)' : ''}</b>${attached}
-      ${t.status === 'building' ? `<button class="btn" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''} title="Your terminal on this session (crowmark attach)">Open in terminal</button>` : ''}</div>
-      ${t.status === 'building' ? `<div class="row" style="margin:4px 0 6px">${termSwitch()}</div>${termCmdView()}` : ''}
+    const sc = S.screen, live = t.status === 'building';
+    const tm = live ? termFor(t) : null, inTerm = tm && !tm.failed;
+    // Terminals attached besides this page's own.
+    const others = sc && sc.alive ? (sc.attached || 0) - (inTerm && tm.ready ? 1 : 0) : 0;
+    const attached = others > 0 ? `<span class="chip t-run" title="crowmark attach">${E(others)} terminal${others > 1 ? 's' : ''}</span>` : '';
+    const head = `<div class="row"><b class="grow">Session ${live ? '(live)' : t.status === 'ended' ? '(exited)' : ''}</b>${attached}
+      ${live ? `<button class="btn" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''} title="Your terminal on this session (crowmark attach)">Open in terminal</button>` : ''}</div>
+      ${live ? `<div class="row" style="margin:4px 0 6px">${termSwitch()}</div>${termCmdView()}` : ''}`;
+    if (inTerm) {
+      // The terminal itself isn't part of this HTML: termMount() puts it in the slot.
+      return `<div class="box" id="session">${head}<div class="term-slot" id="term-slot"></div>
+        <div class="row" style="margin-top:6px"><span class="mute grow" style="font-size:12px">Keys go to the session while the terminal has focus (click it); click outside it to leave.</span><button class="btn bad" data-act="cancel">Cancel</button></div></div>`;
+    }
+    return `<div class="box" id="session">${head}
+      ${live ? `<div class="warn" id="term-fallback">The terminal couldn't connect (${E(tm.failed)}), so this is the text view: Send types your message and presses Enter. Arrow keys, Esc and Ctrl+C need the terminal. <button class="btn" data-act="term-retry" id="term-retry">Retry terminal</button></div>` : ''}
       <div class="pre screen" id="screen">${E(sc ? sc.text : 'loading…')}</div>
-      ${t.status === 'building' ? `<textarea class="ta" id="send" data-draft="send" placeholder="Type to the session; Send presses Enter">${E(draft('send'))}</textarea>
+      ${live ? `<textarea class="ta" id="send" data-draft="send" placeholder="Type to the session; Send presses Enter">${E(draft('send'))}</textarea>
       <div class="row" style="margin-top:6px"><button class="btn pri" data-act="send" id="send-btn">Send</button><button class="btn bad" data-act="cancel">Cancel</button></div>`
       : `<div class="row" style="margin-top:6px"><button class="btn pri" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn" data-act="reopen">Reopen session</button><button class="btn bad" data-act="finish" data-outcome="failed">Mark failed</button></div>`}</div>`;
   }
+
+  // ── the session's terminal: xterm.js on the attach WebSocket ─────────
+  // The same connection `crowmark attach` uses (your browser session, Origin
+  // checked), so every key reaches the session as a terminal sends it. One
+  // terminal for the live session on show. Its element lives outside the
+  // re-rendered pane: each render puts the same element back in the Session
+  // box's slot, so live updates never reset it; and while it has focus the
+  // pane isn't re-rendered at all (see editing()). If it can't connect, the
+  // Session box falls back to the text view.
+  let T = null;
+  const TERM_THEME = { background: '#16120d', foreground: '#efe7d6', cursor: '#d9b97a', cursorAccent: '#16120d', selectionBackground: '#4a3e2f' };
+  const enc = new TextEncoder();
+  function termFor(t) {
+    if (T && (T.card !== t.id || T.pane !== t.pane)) termDrop();
+    if (T) return T;
+    if (!window.Terminal || !window.FitAddon) { T = { card: t.id, pane: t.pane, failed: 'the terminal didn\'t load' }; return T; }
+    const el = document.createElement('div'); el.className = 'term'; el.id = 'term';
+    const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME,
+      fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' });
+    const fit = new window.FitAddon.FitAddon(); term.loadAddon(fit);
+    // Ctrl+V (⌘V) pastes, and Ctrl+Shift+C (⌘C) copies a selection, as in a
+    // terminal app: left to the browser (xterm.js then pastes as the
+    // program asked, bracketed or not) instead of sent as control keys.
+    term.attachCustomKeyEventHandler(e => {
+      if (e.type !== 'keydown' || e.altKey) return true;
+      const k = (e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && k === 'v') return false;
+      if (((e.ctrlKey && e.shiftKey) || e.metaKey) && k === 'c' && term.hasSelection()) return false;
+      return true;
+    });
+    T = { card: t.id, pane: t.pane, el, term, fit, ws: null, opened: false, ready: false, ended: '', failed: '' };
+    return T;
+  }
+  function termDrop() {
+    const t = T; T = null; if (!t) return;
+    if (t.ws) { t.ws.onclose = null; try { t.ws.close(); } catch { /* gone */ } }
+    if (t.ro) t.ro.disconnect();
+    if (t.term) { try { t.term.dispose(); } catch { /* gone */ } }
+    if (t.el) t.el.remove();
+  }
+  function termFail(t, why) {
+    if (T !== t || t.failed) return;
+    if (t.term && t.el.contains(document.activeElement)) t.term.blur();
+    if (t.ws) { t.ws.onclose = null; try { t.ws.close(); } catch { /* gone */ } }
+    if (t.ro) t.ro.disconnect();
+    if (t.term) { try { t.term.dispose(); } catch { /* gone */ } }
+    if (t.el) t.el.remove();
+    Object.assign(t, { failed: why, term: null, el: null, ws: null });
+    refresh(true);
+  }
+  function termFit() {
+    const t = T; if (!t || !t.term || !t.el.isConnected || !t.el.offsetParent) return;
+    const d = t.fit.proposeDimensions();
+    if (d && d.cols > 0 && d.rows > 0 && (d.cols !== t.term.cols || d.rows !== t.term.rows)) t.term.resize(d.cols, d.rows);
+  }
+  // After each render of the right pane: the terminal into its slot (opened
+  // and connected the first time); dropped once its session isn't the one shown.
+  function termMount() {
+    if (!T) return;
+    const t = S.task;
+    if (!(t && S.sel === T.card && t.pane === T.pane && t.status === 'building')) { termDrop(); return; }
+    const slot = $('#term-slot'); if (!slot || T.failed) return;
+    if (T.el.parentNode !== slot) slot.appendChild(T.el);
+    if (!T.opened) {
+      T.opened = true;
+      T.term.open(T.el);
+      termFit();
+      T.ro = new ResizeObserver(() => termFit()); T.ro.observe(T.el);
+      termConnect(T);
+    }
+  }
+  function termConnect(t) {
+    const url = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/cm/tasks/${encodeURIComponent(t.card)}/attach?rows=${t.term.rows}&cols=${t.term.cols}`;
+    let ws; try { ws = new WebSocket(url); } catch (e) { termFail(t, e.message); return; }
+    ws.binaryType = 'arraybuffer'; t.ws = ws;
+    const open = () => ws.readyState === WebSocket.OPEN && !t.ended && T === t;
+    ws.onmessage = ev => {
+      if (T !== t || !t.term) return;
+      if (typeof ev.data !== 'string') { t.term.write(new Uint8Array(ev.data)); return; }
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type === 'hello') { t.ready = true; return; }
+      if (m.type === 'ended' || m.type === 'closed') {
+        t.ended = m.message || 'the session ended';
+        t.term.options.disableStdin = true;
+        t.term.write(`\r\n\x1b[2m[${t.ended.replace(/[\x00-\x1f]/g, '')}]\x1b[0m\r\n`);
+        // Let go of the keyboard so the pane can show what happens next.
+        if (t.el.contains(document.activeElement)) t.term.blur();
+        refresh(true);
+      }
+    };
+    ws.onclose = ev => {
+      if (T !== t || t.ended) return;
+      termFail(t, t.ready ? 'the connection was lost' : `the server didn't accept it${ev.code && ev.code !== 1006 ? `, code ${ev.code}` : ''}`);
+    };
+    t.term.onData(d => { if (open()) ws.send(enc.encode(d)); });
+    t.term.onBinary(d => { if (open()) ws.send(Uint8Array.from(d, c => c.charCodeAt(0) & 255)); });
+    t.term.onResize(({ rows, cols }) => { if (open()) ws.send(JSON.stringify({ resize: { rows, cols } })); });
+  }
+  const termText = () => {
+    if (!T || !T.term) return '';
+    const b = T.term.buffer.active, out = [];
+    for (let i = 0; i < b.length; i++) out.push(b.getLine(i).translateToString(true));
+    return out.join('\n');
+  };
 
   function bubbles(r) {
     if (!r) return '<div class="mute">No transcript yet.</div>';
@@ -495,6 +610,7 @@
       const fallback = () => { const r = document.createRange(); r.selectNodeContents($('#term-cmd-text')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); try { document.execCommand('copy'); done(); } catch { toast('Select the command and copy it'); } };
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(c.command).then(done, fallback); else fallback();
     },
+    'term-retry': () => { termDrop(); renderRight(); },
     send: () => act('send', () => call('POST', `/api/cm/tasks/${id()}/send`, { text: $('#send').value }), 'Sent').then(clearDrafts('send')).catch(() => {}),
     push: () => act('push', () => call('POST', `/api/cm/tasks/${id()}/push`, {}), r => `Pushed ${r.branch}`).catch(e => {
       if (e.info && e.info.secrets && confirm(`${e.message}\n\n${e.info.secrets.map(f => `${f.kind} in ${f.file}:${f.line}`).join('\n')}\n\nPush anyway?`)) {
@@ -538,7 +654,7 @@
     const cid = e.dataTransfer.getData('text/plain'); const c = S.cards.find(x => x.id === cid);
     if (c && c.column !== col.dataset.col) call('PUT', '/api/tasks/' + encodeURIComponent(cid), { column: col.dataset.col }).then(() => refresh(true)).catch(err => toast(err.message));
   });
-  window.CM = { select, refresh: () => refresh(true), state: S };
+  window.CM = { select, refresh: () => refresh(true), state: S, termText, term: () => T };
 
   // ── refresh: live events, plus a slow poll as a safety net ───────────
   async function refreshTask() {
@@ -577,6 +693,7 @@
   setInterval(() => {
     const t = S.task;
     if (document.hidden || !t || !t.pane || t.status !== 'building' || S.tab !== 'card' || S.sub !== 'overview') return;
+    if (T && !T.failed && T.card === t.id) return; // the terminal shows it as it happens
     call('GET', `/api/cm/tasks/${id()}/screen?lines=300`).then(sc => { S.screen = sc; const el = $('#screen'); if (el) { el.textContent = sc.text; el.scrollTop = el.scrollHeight; } }).catch(() => {});
   }, 1000);
   setInterval(() => { if (!document.hidden) refresh(); }, 15000);

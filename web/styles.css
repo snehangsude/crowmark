@@ -96,6 +96,10 @@ label.f { display: block; font-size: 12px; color: var(--mute); margin: 10px 0 4p
 .h { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--mute); margin: 14px 0 6px; display: flex; gap: 6px; align-items: center; }
 .pre { font: 12px/1.45 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 460px; overflow: auto; margin: 6px 0; }
 .screen { background: #0f0d0a; color: #e9e2d2; border-color: #0f0d0a; min-height: 220px; }
+/* The session's terminal (xterm.js): fills its slot; the fit addon sizes it in rows and columns. */
+.term-slot { height: clamp(260px, 56vh, 640px); background: #16120d; border-radius: 8px; padding: 6px 4px 6px 8px; overflow: hidden; }
+.term { width: 100%; height: 100%; }
+.term-slot:focus-within { outline: 2px solid var(--acc); outline-offset: 1px; }
 table.t { border-collapse: collapse; width: 100%; }
 table.t td { padding: 4px 4px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .tool { display: inline-block; font: 11px var(--mono); border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; margin: 2px 4px 2px 0; color: var(--mute); }

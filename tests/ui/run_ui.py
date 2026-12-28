@@ -66,7 +66,8 @@ def main():
     shots.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["node", str(HERE / "ui.test.mjs")], cwd=PW_DIR, capture_output=True, text=True, timeout=600,
                        env={**os.environ, "SY_URL": M.URL, "SY_TOKEN": M.TOKEN, "SY_IDS": json.dumps(ids),
-                            "SY_SHOTS": str(shots), "PW_DIR": str(PW_DIR)})
+                            "SY_SHOTS": str(shots), "PW_DIR": str(PW_DIR),
+                            "SY_STATE": str(M.sbx_state)})
     print(r.stdout)
     if r.returncode:
         print(r.stderr[-3000:])

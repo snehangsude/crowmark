@@ -26,7 +26,9 @@ Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lin
   (❯ No, exit / Yes, I trust this repository; arrow keys + Enter, Esc cancels) unless
   ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json has projects[<folder>].hasTrustDialogAccepted
   for its folder, its main clone (from a worktree) or a folder above; No/Esc → exit 1,
-  Yes records it there. Each time it's shown it's logged to $FAKE_SBX_STATE/trust_dialogs.log. A card titled [stubborn] ignores Ctrl+C and hangups
+  Yes records it there. Each time it's shown it's logged to $FAKE_SBX_STATE/trust_dialogs.log.
+  If $FAKE_SBX_STATE/ask_choice exists, after starting it asks "Pick a colour" (same
+  keys) and prints "you picked: <colour>". A card titled [stubborn] ignores Ctrl+C and hangups
   and keeps running after its terminal goes (only TERM/KILL stop it); its pid
   is in $FAKE_SBX_STATE/stubborn-<tree>.pid.
 $FAKE_SCENE (optional, for the docs screenshots): a JSON file of card title →
@@ -153,6 +155,10 @@ if "-p" not in argv:
         (state / f"stubborn-{tree}.pid").write_text(str(os.getpid()))
     act = scene.get(sess_file.read_text() if sess_file and sess_file.is_file() else "", {})
     print(act["intro"].replace("{tree}", tree) if "intro" in act else f"FAKE CLAUDE in trees/{tree}", end="" if "intro" in act else "\n", flush=True)
+    if (state / "ask_choice").exists() and sys.stdin.isatty():
+        colours = ["red", "green", "blue"]
+        pick = menu(["Pick a colour"], colours)
+        print("you picked: " + (colours[pick] if pick is not None else "nothing (cancelled)"), flush=True)
     try:
         for line in sys.stdin:
             line = line.rstrip("\n")

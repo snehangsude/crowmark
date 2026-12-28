@@ -150,7 +150,9 @@ The CLI talks to the running server (`CROWMARK_URL`, default the `listen`
 address) with your admin token. `crowmark <command> --help` for the rest.
 
 **Modes.** *Manual*: you drive an interactive Claude Code session in the
-card's pane (it ends when Crowmark stops; **Reopen session** continues it).
+card's pane, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
+and colours work; click it to type, click outside to leave). It ends when
+Crowmark stops; **Reopen session** continues it.
 *Assisted* (default): it builds alone and stops for every question.
 *Auto*: it also answers bounded technical questions (logged), and needs at
 least one real check in the plan. Product calls always come to you.

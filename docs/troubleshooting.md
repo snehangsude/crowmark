@@ -100,6 +100,16 @@ the planning run timed out or hit its cost cap (`plan_minutes`,
 or the reply had no plan in it. **Retry (plan again)** starts over. Full
 transcripts of every run are in the project folder's `runs/`.
 
+## The Session box shows a text view instead of a terminal
+
+It says the terminal couldn't connect, and why. The terminal is a WebSocket
+to Crowmark (`/api/cm/tasks/<card>/attach`); a proxy in between that drops
+WebSockets or rewrites the Host header (the browser's Origin must match it)
+stops it.
+The text view still works (Send types a line and presses Enter), but keys
+like the arrows and Esc need the terminal: **Retry terminal**, or **Open in
+terminal**.
+
 ## Open in terminal doesn't open a window
 
 When Crowmark can't open a window it says why in the Session box and shows

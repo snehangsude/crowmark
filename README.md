@@ -205,7 +205,7 @@ open one by itself; off by default (`[defaults] open_sessions_in_terminal`).
 **Approval** binds `(task, plan_hash, base_sha, mode, criteria_hash, budget,
 models)`; the server recomputes it and refuses any change. The budget
 (turns, minutes, dollars for the whole build) is optional; with no time
-limit one run still stops after 12 hours. Pick a model per step (the **?**
+limit one run still stops after 12 hours. Pick a model per step under **Models & budget** (the ⓘ
 explains each); the ± figure is a rough estimate against the defaults.
 
 **Master agent** (Fleet → Open): looks at running cards every

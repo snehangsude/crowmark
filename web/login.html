@@ -23,14 +23,14 @@ code{font:13px ui-monospace,Menlo,monospace;background:light-dark(#ececf2,#20202
 <body>
 <main>
   <h1><img src="/static/favicon-32x32.png" alt="" width="24" height="24" style="vertical-align:-3px;margin-right:8px">Crowmark</h1>
-  <p>Paste the admin token once. This browser stays signed in for 30 days.</p>
+  <p>Paste the admin token to sign in.</p>
   <form id="f">
     <label for="token">Admin token</label>
     <input id="token" name="token" type="password" autocomplete="off" required>
     <button type="submit">Sign in</button>
     <div id="err" role="alert"></div>
   </form>
-  <p style="margin-top:18px;font-size:14px">Print it with <code>crowmark token show</code> (in Docker: <code>docker compose exec crowmark crowmark token show</code>).</p>
+  <p style="margin-top:18px;font-size:14px">Get it with <code>crowmark token show</code> (Docker: <code>docker compose exec crowmark crowmark token show</code>).</p>
 </main>
 <script>
 {

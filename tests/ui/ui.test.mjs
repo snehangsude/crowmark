@@ -109,8 +109,10 @@ await step('new card with a plan model', async () => {
   await page.click('#move-todo');
   // No reload: the live stream brings the plan in.
   await page.waitForSelector('#approval', { timeout: 30000 });
-  const head = await page.textContent('#drawer');
-  check('planned with the card\'s model, shown live', head.includes('planned by claude-fable-5-2'), head.slice(0, 300));
+  check('planned with the card\'s model, shown live', (await page.textContent('#approval .mtable')).includes('claude-fable-5-2'));
+  await sub('details');
+  const facts = await page.textContent('#drawer .dbody');
+  check('Details says which model planned it', /Planned by\s*claude-fable-5-2/.test(facts), facts.slice(0, 300));
   check('card moved to To do', (await page.locator(`#board .lane[data-col=todo] [data-card="${id}"]`).count()) === 1);
   await api('POST', `/api/cm/tasks/${id}/cancel`, {});
 });
@@ -184,8 +186,9 @@ await step('approval', async () => {
   check('the approval says where it will run', /Runs on .*crow-e2e-1-1/.test(await page.textContent('#consequence')));
   await page.click('#approval .mode[data-v=manual]');
   check('manual offers "Open manual sessions in my terminal"', await page.locator('#approval #term-auto').count() === 1);
-  await page.click('#yourcall [data-act=mode][data-v=auto]');
-  check('the mode bar and the mode cards agree', (await page.getAttribute('#approval .mode[data-v=auto]', 'aria-checked')) === 'true');
+  check('the approve bar says what to do next, by Approve', /Approve to start building/.test(await page.textContent('#yourcall')) && await page.locator('#yourcall #approve').count() === 1);
+  await page.click('#approval .mode[data-v=auto]');
+  check('the mode control picks one mode', (await page.getAttribute('#approval .mode[data-v=auto]', 'aria-checked')) === 'true' && await page.locator('#approval .mode[aria-checked=true]').count() === 1);
   await page.click('#models summary');
   check('auto says to read the changes before pushing', await page.locator('#auto-note').isVisible() && /read the changes before you push/.test(await page.textContent('#auto-note')));
   await page.selectOption('#m-build', 'claude-haiku-5-5');
@@ -236,7 +239,7 @@ await step('question, drafts per card', async () => {
   await page.waitForSelector('#answer');
   check('the draft is kept on its own card', (await page.inputValue('#answer')) === 'Green please');
   await page.click('#answer-btn');
-  await toastHas(/carries on/);
+  await toastHas(/Answered/);
   await waitStatus(IDS.question, ['approved', 'building', 'ready']);
   check('answer sends it on', true);
 });

@@ -85,8 +85,8 @@ Read the plan, then choose:
 - **Mode**: *manual* (you drive the session), *assisted* (it builds and stops
   at every question), or *auto* (it also answers small technical questions
   itself; needs at least one real check).
-- **Models per step**: the ⓘ next to each explains it.
-- **Budget**: optional. Leave empty for no limit.
+- **Models & budget** (folded): a model per step (the ⓘ next to each
+  explains it) and an optional budget. Leave it empty for no limit.
 
 ![Approving a plan](images/2-approve.png)
 

@@ -18,17 +18,18 @@
   // Rough list prices (USD per M tokens, in/out), only for the +/- estimate.
   const PRICE = { 'claude-fable-5-2': [8, 40], 'claude-opus-5-5': [4, 20], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5] };
   const STEPS = [
-    { k: 'plan', name: 'Plan', share: 0.15, help: 'Reads the code and writes the plan (read-only). Picked on the card; already ran.' },
-    { k: 'build', name: 'Build', share: 0.55, help: 'The main agent that edits code in the card\'s worktree. Most of the spend.' },
-    { k: 'sub', name: 'Sub-agents', share: 0.15, help: 'Helpers the build agent starts for searches and side tasks. If you take over, they finish and report back.' },
-    { k: 'auto', name: 'Auto-answer', share: 0.05, help: 'Auto mode only: answers bounded technical questions from the plan and code. Product calls always come to you.' },
-    { k: 'review', name: 'Review', share: 0.10, help: 'Reads the final diff in its own read-only worktree; approves or asks for changes.' },
+    { k: 'plan', name: 'Plan', share: 0.15, help: 'Writes the plan, read-only. Already ran.' },
+    { k: 'build', name: 'Build', share: 0.55, help: 'Edits the code. Most of the cost.' },
+    { k: 'sub', name: 'Sub-agents', share: 0.15, help: 'Helpers the builder starts for side tasks.' },
+    { k: 'auto', name: 'Auto-answer', share: 0.05, help: 'Auto mode only: answers technical questions.' },
+    { k: 'review', name: 'Review', share: 0.10, help: 'Reads the diff; approves or asks for changes.' },
   ];
   const STATUS = {
     queued: ['Queued', 'idle'], blocked: ['Blocked', 'bad'], planning: ['Planning', 'run'], awaiting_approval: ['Approve plan', 'you'],
     approved: ['Approved', 'idle'], building: ['Building', 'run'], ended: ['Session ended', 'you'], needs_you: ['Needs you', 'you'],
     ready: ['Ready', 'you'], done: ['Done', 'ok'], failed: ['Failed', 'bad'], cancelled: ['Cancelled', 'idle'],
   };
+  const EMPTY = { backlog: 'Add a card with +', todo: 'Drag a card here to plan it', in_progress: 'Nothing running', done: 'Nothing done yet' };
   const STAGES = ['Plan', 'Approve', 'Build', 'Checks', 'Review', 'Ready', 'Push'];
   const KIND = { plan: 'Plan', build: 'Build', review: 'Review', auto_answer: 'Auto-answer', checks: 'Checks', manual: 'Manual', external: 'Your session' };
   const svg = (w, body, fill) => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="${fill ? 'currentColor' : 'none'}" stroke="${fill ? 'none' : 'currentColor'}" stroke-width="2" aria-hidden="true">${body}</svg>`;
@@ -52,32 +53,17 @@
     out: svg(16, '<path d="M15 4 L19 4 L19 20 L15 20"></path><path d="M10 8 L6 12 L10 16"></path><path d="M6 12 L15 12"></path>'),
     search: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"></circle><path d="M15 15 L20 20"></path></svg>',
   };
+  // ⓘ only where a term isn't obvious; one short line each.
   const TIPS = {
-    fleet: ['Fleet', 'The sandboxes of this project, what each one is running now, and how much room is left. Click a session to open its card; the terminal icon shows it live under Sessions.'],
-    crow: ['Crow', 'One sandbox\u2019s worth of working copies: a clone of each of the project\u2019s repos, the cards\u2019 worktrees, and the agent sandboxes that work in them.'],
-    sandbox: ['Agent sandbox', 'A Docker sbx micro\u2011VM named crow-<prefix>-<crow>-<n>. Claude Code runs inside it with the crow\u2019s clones mounted. A card goes to the agent with room and stays there.'],
-    cpu: ['CPU', 'How busy this sandbox\u2019s processors are, from Crowmark\u2019s last sample. 100% means all of its vCPUs are in use. High CPU with no new output for a long time can mean a stuck run.'],
-    cpuna: ['CPU', 'Not measured: this Crowmark doesn\u2019t sample CPU yet, or the sandbox has no sample yet.'],
-    memlive: ['Memory', 'Memory in use inside the sandbox, from the last sample, out of what it was given.'],
-    sessions: ['Sessions', 'Claude Code sessions open in this sandbox: plans, builds and reviews, plus terminals you opened by hand. When every sandbox is full, new cards wait in To do until a slot frees up.'],
-    held: ['Held', 'You stopped this crow\u2019s sandboxes. Its cards wait in their columns and nothing new starts here until you press Start. Other crows keep running.'],
-    pause: ['Pause dispatch', 'Stops Crowmark from starting anything new (plans, builds, checks, reviews) in every crow. Sessions already running carry on.'],
-    master: ['Master agent', 'Looks at running cards every few minutes, or when you ask. It can pause dispatch or stop a stuck headless run. It can\u2019t approve, answer questions, type into sessions or push.'],
-    livesessions: ['Sessions', 'The live sessions in this project\u2019s sandboxes. A manual session is a real terminal: click it to type, click outside to leave. Headless runs show their activity as it happens. Show one, two or four at a time.'],
-    takeover: ['Take over', 'Turns this headless build into a manual session you drive: the same Claude, now with you typing. If a run is going, you take over when it and its helpers finish.'],
-    openterm: ['Open in terminal', 'Opens your terminal app attached to this same session (crowmark attach). Typing in either goes to the same Claude. Ctrl+] detaches and leaves it running.'],
-    stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Push. Violet: an agent is working. Amber: it\u2019s your move. Green: finished. Red: failed or blocked.'],
-    modes: ['Modes', 'Manual: you drive an interactive session. Assisted: it builds alone and stops for every question. Auto: it also answers bounded technical questions (logged); it needs at least one real check, and product calls still come to you.'],
-    ball: ['Who has the ball', 'The right\u2011hand label on each card says who acts next: Agent (violet) is working, You (amber) need to approve, answer or push, Done (green) needs nothing.'],
-    needs: ['Needs you', 'Everything waiting on you, oldest first, with how long it has waited. Nothing on this list moves until you act.'],
-    update: ['Update', 'Fast\u2011forwards this crow\u2019s clones from your repos (git pull). It also runs by itself before each plan. Your own repos are never changed here.'],
-    modecap: ['Mode cap', 'The most automatic build mode this crow allows. Terraform always runs manual. Workspaces set in crowmark.toml keep the cap written there.'],
-    maxsbx: ['Max sandboxes', 'Crowmark adds agent sandboxes to this crow by itself when every one is full and cards are waiting, up to this many, and removes the extra ones once they sit idle.'],
-    autosbx: ['Added for room', 'Crowmark created this sandbox because the others were full. It removes it again once it has sat idle for a while.'],
-    budget: ['Budget', 'Optional limits for the whole build (all runs, answers and the review). Leave a field empty for no limit. When a limit runs out it stops and asks you. With no time limit one run still stops after 12 hours.'],
-    termauto: ['Open manual sessions in my terminal', 'When a manual session starts (a manual build, Take over, Reopen), Crowmark opens your terminal app attached to it, as Open in terminal does. Off: the session stays in this page until you open it.'],
-    models: ['Models per step', 'Pick a model for each step. The \u00b1 figure is a rough estimate against the defaults: list prices \u00d7 the typical share of each step.'],
-    ext: ['Your session', 'A terminal you opened in this sandbox yourself (crowmark start). It counts toward the sandbox\u2019s sessions; Crowmark can\u2019t show it here.'],
+    crow: ['Crow', 'A set of clones and sandboxes for this project.'],
+    held: ['Held', 'Stopped by you. Its cards wait until you press Start.'],
+    master: ['Master agent', 'Watches running cards. Can pause dispatch or stop a stuck run; can\u2019t approve, answer or push.'],
+    openterm: ['Open in terminal', 'Attaches your terminal app to this session. Ctrl+] detaches.'],
+    stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Push. Amber: your move.'],
+    modes: ['Modes', 'Manual: you drive. Assisted: stops for every question. Auto: answers technical questions itself (needs a real check).'],
+    modecap: ['Mode cap', 'The most automatic build mode this crow allows.'],
+    maxsbx: ['Max sandboxes', 'Added when cards wait, up to this many; idle extras are removed.'],
+    budget: ['Budget', 'Empty = no limit. When one runs out, it stops and asks you.'],
   };
   const tipT = (title, text) => `<button class="info" type="button" data-tip="${A(text)}" data-tip-title="${A(title)}" aria-label="About: ${A(title)}">${ICON.info}</button>`;
   const tip = k => tipT(TIPS[k][0], TIPS[k][1]);
@@ -297,15 +283,11 @@
   }
 
   // ── fleet ─────────────────────────────────────────────────────────────
-  function memTip(w) {
-    const m = w.memory || {};
-    return tipT('Memory (estimated)', `Crowmark counts ${m.base_gb ?? 0.8} GB for the sandbox plus ${m.per_session_gb ?? 0.6} GB per session, and starts a new session only while that stays under ${m.limit_gb ?? '?'} GB and under ${m.max_sessions ?? '?'} sessions. An estimate for admission, not a live reading.`);
-  }
   function slotRow(s) {
     const t = s.task ? syTask(s.task) : null, you = isYou(s);
     const title = s.kind === 'external' ? `Your session${s.task ? ` in ${sid(s.task)} ${(t && t.title) || s.title || ''}` : ' (opened by hand)'}` : `${sid(s.task)} ${(t && t.title) || s.title || ''}`;
     const mode = s.mode || (t && t.mode);
-    const bits = s.kind === 'external' ? [s.task ? 'opened by hand' : 'Not a card', s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.kind === 'plan' ? 'read\u2011only' : '', s.stage === 'taken over' ? 'taken over' : '', rel(s.since || (t && t.updated_at))];
+    const bits = s.kind === 'external' ? [s.task ? 'opened by hand' : 'Not a card', s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.stage === 'taken over' ? 'taken over' : '', rel(s.since || (t && t.updated_at))];
     const sub = bits.filter(Boolean).join(' \u00b7 ');
     return `<div class="slot ${you ? 'you' : ''}"><span class="g" aria-hidden="true"></span>
       ${s.task ? `<button class="open" type="button" data-act="select" data-id="${A(s.task)}"><span class="stt">${E(title)}</span><span class="sub">${E(sub)}</span></button>`
@@ -324,13 +306,13 @@
     const free = typeof a.free === 'number' ? a.free : Math.max(0, max - n);
     const waiting = S.sy.tasks.filter(t => t.workspace === w.id && ['queued', 'approved'].includes(t.status));
     return `<div class="sbx" data-sandbox="${A(a.sandbox)}">
-      <div class="sbxhead"><span class="sbxname">${E(a.sandbox)}</span>${tip('sandbox')}${a.auto ? `<span class="chip idle">added for room</span>${tip('autosbx')}` : ''}<span class="sp"></span>${st}</div>
-      <div class="metric"><span class="k">CPU</span>${cpu == null ? '<span class="meter none" aria-hidden="true"></span>' : `<span class="meter" aria-hidden="true"><i class="${cpu > 80 ? 'hot' : ''}" style="width:${cpu}%"></i></span>`}<span class="v">${cpu == null ? '\u2014' : cpu + '%'}</span>${tip(cpu == null ? 'cpuna' : 'cpu')}</div>
-      <div class="metric"><span class="k">Memory</span><span class="meter" aria-hidden="true"><i class="${pct > 90 ? 'full' : 'mem'}" style="width:${pct}%"></i></span><span class="v">${(+used).toFixed(1)} / ${(+total).toFixed(1)} GB</span>${live ? tip('memlive') : memTip(w)}</div>
-      <div class="metric"><span class="k">Sessions</span><span class="pips" aria-hidden="true">${pips}</span><span class="v">${n} of ${max}</span>${tip('sessions')}</div>
-      ${a.idle_since && !n ? `<div class="mu" style="font-size:12px">Idle for ${E(rel(a.idle_since))}${a.auto ? '; removed if it stays idle' : ''}.</div>` : ''}
-      ${held ? `<div class="heldnote">Stopped by you. Nothing new starts here.${waiting.length ? ` Waiting: ${waiting.map(t => `<button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="select" data-id="${A(t.id)}">${E(sid(t.id))}</button>`).join(' ')}` : ''}</div>`
-        : `<div class="slots">${ss.map(slotRow).join('')}${free > 0 ? `<div class="slot free"><span class="g" aria-hidden="true"></span><span class="sub" style="padding:2px 0">${free} free ${free === 1 ? 'slot' : 'slots'}</span></div>` : ''}${!ss.length && !free ? '<div class="slot free"><span class="sub">No slots</span></div>' : ''}</div>`}
+      <div class="sbxhead"><span class="sbxname">${E(a.sandbox)}</span>${a.auto ? '<span class="chip idle" title="Added for waiting cards; removed when idle">extra</span>' : ''}<span class="sp"></span>${st}</div>
+      <div class="metric"><span class="k">CPU</span>${cpu == null ? '<span class="meter none" aria-hidden="true"></span>' : `<span class="meter" aria-hidden="true"><i class="${cpu > 80 ? 'hot' : ''}" style="width:${cpu}%"></i></span>`}<span class="v">${cpu == null ? '\u2014' : cpu + '%'}</span></div>
+      <div class="metric"><span class="k">Memory</span><span class="meter" aria-hidden="true"><i class="${pct > 90 ? 'full' : 'mem'}" style="width:${pct}%"></i></span><span class="v" ${live ? '' : 'title="Estimated"'}>${live ? '' : '~'}${(+used).toFixed(1)} / ${(+total).toFixed(1)} GB</span></div>
+      <div class="metric"><span class="k">Sessions</span><span class="pips" aria-hidden="true">${pips}</span><span class="v">${n} of ${max}</span></div>
+      ${a.idle_since && !n ? `<div class="mu" style="font-size:12px">Idle ${E(rel(a.idle_since))}</div>` : ''}
+      ${held ? (waiting.length ? `<div class="heldnote">Waiting: ${waiting.map(t => `<button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="select" data-id="${A(t.id)}">${E(sid(t.id))}</button>`).join(' ')}</div>` : '')
+        : `<div class="slots">${ss.map(slotRow).join('')}${free > 0 ? `<div class="slot free"><span class="g" aria-hidden="true"></span><span class="sub" style="padding:2px 0">${free} free</span></div>` : ''}${!ss.length && !free ? '<div class="slot free"><span class="sub">No slots</span></div>' : ''}</div>`}
     </div>`;
   }
   function crowBlock(w, first) {
@@ -338,15 +320,15 @@
     const capCtl = w.from_config ? `<span class="mono">${E(w.mode_cap)}</span>` : `<select class="sel sm" data-act="cap" data-ws="${A(w.id)}" aria-label="Mode cap of ${A(w.id)}">${['manual', 'assisted', 'auto'].map(m => `<option ${m === w.mode_cap ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
     const mx = typeof sw.max_sandboxes === 'number' ? sw.max_sandboxes : null;
     const cfg = w.from_config || sw.from_config;
-    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${tip('maxsbx')}<span class="mu">set in crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${tip('maxsbx')}<span class="mu">(${agents.length} now)</span></div>`;
+    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${tip('maxsbx')}<span class="mu mono">crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${tip('maxsbx')}<span class="mu">(${agents.length} now)</span></div>`;
     return `<section class="crow" aria-label="Crow ${A(w.crow)}" data-ws="${A(w.id)}">
       <div class="crowhead"><span class="nm">Crow ${E(w.crow)}</span>${first ? tip('crow') : ''}<span class="sp"></span>
-        <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos in crow ${A(w.crow)}">${ICON.sync} Update</button>${first ? tip('update') : ''}
+        <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos in crow ${A(w.crow)}">${ICON.sync} Update</button>
         ${held ? `<button class="btn sm pri" type="button" data-act="start" data-ws="${A(w.id)}" aria-label="Start crow ${A(w.crow)}\u2019s sandboxes">${ICON.play} Start</button>`
           : `<button class="btn sm" type="button" data-act="stop" data-ws="${A(w.id)}" aria-label="Stop crow ${A(w.crow)}\u2019s sandboxes">${ICON.stop} Stop</button>`}
       </div>
       <div class="crowopts"><div class="r"><span class="k">Workspace</span><span class="ws">${E(w.id)}</span></div><div class="r"><span class="k">Mode cap</span>${capCtl}${first ? tip('modecap') : ''}</div>${maxCtl}
-        ${sw.growing ? '<div class="r grow"><span class="live" aria-hidden="true"></span><span class="t2">Adding a sandbox for waiting cards\u2026</span></div>' : ''}</div>
+        ${sw.growing ? '<div class="r grow"><span class="live" aria-hidden="true"></span><span class="t2">Adding a sandbox\u2026</span></div>' : ''}</div>
       ${agents.map(a => sbxBlock(a, w, sw)).join('') || '<div class="sbx"><span class="mu">No sandboxes yet.</span></div>'}
     </section>`;
   }
@@ -356,7 +338,7 @@
     if (!last) return '';
     const d = last.data || {};
     const txt = d.error ? d.error : String(d.summary || '').replace(/[#*_`>]/g, '').replace(/\s+/g, ' ').trim();
-    return txt ? `<div class="note2"><b style="color:var(--tx)">Last look ${E(rel(last.at))} ago:</b> ${E(txt.length > 170 ? txt.slice(0, 170) + '\u2026' : txt)}</div>` : '';
+    return txt ? `<div class="note2"><b style="color:var(--tx)">${E(rel(last.at))} ago:</b> ${E(txt.length > 170 ? txt.slice(0, 170) + '\u2026' : txt)}</div>` : '';
   }
   function renderFleet() {
     const el = $('#fleet'); if (!el) return;
@@ -372,17 +354,17 @@
     }
     const nsb = g ? g.ws.reduce((k, w) => k + (syWs(w.id).agents || []).length, 0) : 0;
     keepScroll(el, () => {
-      el.innerHTML = `<div class="colhead"><h2>Fleet</h2>${tip('fleet')}<span class="sp"></span>
-        <button class="btn sm ${S.sy.paused ? 'amb' : ''}" type="button" data-act="${S.sy.paused ? 'resume' : 'pause'}" id="pause" aria-pressed="${!!S.sy.paused}">${S.sy.paused ? ICON.play + ' Resume' : ICON.pause + ' Pause'}</button>${tip('pause')}
+      el.innerHTML = `<div class="colhead"><h2>Fleet</h2><span class="sp"></span>
+        <button class="btn sm ${S.sy.paused ? 'amb' : ''}" type="button" data-act="${S.sy.paused ? 'resume' : 'pause'}" id="pause" aria-pressed="${!!S.sy.paused}" title="${S.sy.paused ? 'Resume dispatch' : 'Pause dispatch: nothing new starts'}">${S.sy.paused ? ICON.play + ' Resume' : ICON.pause + ' Pause'}</button>
         <button class="ib colapse" type="button" data-act="lcol" aria-label="Collapse the fleet" id="lcol">${ICON.left}</button></div>
       <div class="scroll" data-keep="fleet"><div class="fleet-body">
-        ${!g ? '<div class="empty">No project yet. Add one with Add project.</div>' : `
+        ${!g ? '<div class="empty">Add a project to start.</div>' : `
         <div class="projrow"><span class="nm">${E(g.name)}</span><span class="mu">\u00b7 ${g.ws.length} crow${g.ws.length === 1 ? '' : 's'} \u00b7 ${nsb} sandbox${nsb === 1 ? '' : 'es'}</span></div>
         <div class="repos">${repoNames(g).map(r => `<span class="repo">${E(r)}</span>`).join('')}</div>
-        ${g.ws.length ? g.ws.map((w, i) => crowBlock(w, i === 0)).join('') : '<div class="note">This project has no sandbox: add its repo under Add project.</div>'}`}
+        ${g.ws.length ? g.ws.map((w, i) => crowBlock(w, i === 0)).join('') : '<div class="note">No sandbox. Add its repo with Add project.</div>'}`}
         <section class="master" aria-label="Master agent">
-          <div class="h"><span class="live" aria-hidden="true"></span><b>Master agent</b>${tip('master')}<span class="sp"></span><button class="btn sm" type="button" data-act="master" id="master-open">Open</button></div>
-          <div class="note2">${S.master.watch_minutes ? `Watching every ${E(S.master.watch_minutes)} min` : 'Looks when you ask'}${S.master.model ? ` \u00b7 <span class="mono">${E(S.master.model)}</span>` : ''}</div>
+          <div class="h"><span class="live" aria-hidden="true"></span><b>Master agent</b><span class="sp"></span><button class="btn sm" type="button" data-act="master" id="master-open">Open</button></div>
+          <div class="note2">${S.master.watch_minutes ? `Every ${E(S.master.watch_minutes)} min` : 'On request'}${S.master.model ? ` \u00b7 <span class="mono">${E(S.master.model)}</span>` : ''}</div>
           ${masterNote()}
         </section>
       </div></div>`;
@@ -403,14 +385,14 @@
       <span class="row1"><span class="cid">${E(sid(c.id))}</span>${repo ? `<span class="repo">${E(repo)}</span>` : ''}${t || c.column === 'done' ? `<span class="ball ${s.ball[0]}"><i aria-hidden="true"></i>${E(ball)}</span>` : ''}</span>
       <span class="ttl">${E(c.title)}</span>
       ${t && s.i >= 0 && s.i < 7 ? trackHTML(s) : ''}
-      ${t ? `<span class="row3">${s.i < 7 ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label + mode)}</span>` : `<span class="chip ok" data-status="${A(t.status)}">Done</span>`}${where ? `<span class="mu">${E(where)}</span>` : ''}${t.pushed ? `<span class="mu mono">pushed ${E(short(t.pushed.sha, 7))}</span>` : ''}${t.secrets ? '<span class="chip bad">credentials?</span>' : ''}${c.plan_model ? `<span class="mu mono">${E(c.plan_model.replace('claude-', ''))}</span>` : ''}</span>` : c.plan_model ? `<span class="row3"><span class="mu mono">plan: ${E(c.plan_model.replace('claude-', ''))}</span></span>` : ''}
+      ${t ? `<span class="row3">${s.i < 7 ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label + mode)}</span>` : `<span class="chip ok" data-status="${A(t.status)}">Done</span>`}${where ? `<span class="mu">${E(where)}</span>` : ''}${t.pushed ? `<span class="mu mono">pushed ${E(short(t.pushed.sha, 7))}</span>` : ''}${t.secrets ? '<span class="chip bad">credentials?</span>' : ''}</span>` : ''}
       ${q ? `<span class="q">\u201c${E(q.length > 160 ? q.slice(0, 160) + '\u2026' : q)}\u201d</span>` : ''}
     </article>`;
   }
   function newCardForm(k) {
     const g = group(); const repos = g ? g.repos : [];
     return `<div class="newcard"><input class="in full" id="nc-title" placeholder="Title" maxlength="300" aria-label="Title" value="${A(S.draft['new|title'] || '')}">
-      <textarea class="ta" id="nc-body" placeholder="What should change? (markdown)" aria-label="Description">${E(S.draft['new|body'] || '')}</textarea>
+      <textarea class="ta" id="nc-body" placeholder="Description (markdown)" aria-label="Description">${E(S.draft['new|body'] || '')}</textarea>
       ${repos.length > 1 ? `<select class="sel" id="nc-repo" aria-label="Repo">${repos.map(r => `<option value="${A(r.id)}">${E(r.name)}${r.crow > 1 ? ` (crow ${E(r.crow)})` : ''}</option>`).join('')}</select>` : ''}
       <div class="row"><select class="sel" id="nc-model" aria-label="Plan model"><option value="">plan: default</option>${MODELS.map(m => `<option>${m}</option>`).join('')}</select>
       <span class="sp"></span><button class="btn sm quiet" type="button" data-act="nc-cancel">Cancel</button><button class="btn sm pri" type="button" data-act="nc-save" data-col="${k}">Add</button></div></div>`;
@@ -421,7 +403,7 @@
     if (editing(el) || S.dragging) { dirty.board = true; return; }
     dirty.board = false;
     if (!S.projects.length) {
-      el.innerHTML = `<div class="first"><h2>Add your first project</h2><p>Point Crowmark at a git repo (it creates a sandbox), or import a folder you use with the slot tool.</p>
+      el.innerHTML = `<div class="first"><h2>Add your first project</h2><p>Point it at a git repo to start.</p>
         <button class="btn pri" type="button" data-act="add-open">Add project</button></div>`;
       return;
     }
@@ -430,21 +412,21 @@
     const minL = phone() ? [] : S.minLanes;
     const lanes = COLS.map(([k, name]) => {
       const cs = S.cards.filter(c => c.column === k);
-      const body = `<div class="lanebody" data-keep="lane-${k}">${S.newcard === k ? newCardForm(k) : ''}${cs.map(cardHTML).join('') || (S.newcard === k ? '' : '<div class="empty">Nothing here</div>')}</div>`;
+      const body = `<div class="lanebody" data-keep="lane-${k}">${S.newcard === k ? newCardForm(k) : ''}${cs.map(cardHTML).join('') || (S.newcard === k ? '' : `<div class="empty">${EMPTY[k]}</div>`)}</div>`;
       if (minL.includes(k)) return `<section class="lane min ${S.pcol === k ? '' : 'hidep'}" data-col="${k}" aria-label="${A(name)}, collapsed"><div class="lanehead"><button class="ib" type="button" data-act="lane" data-v="${k}" aria-label="Show the ${A(name)} column" id="lane-open-${k}">${k === 'backlog' ? ICON.right : ICON.left}</button><span class="vlabel">${E(name)} \u00b7 ${cs.length}</span></div>${body}</section>`;
-      return `<section class="lane ${S.pcol === k ? '' : 'hidep'}" data-col="${k}" aria-label="${A(name)}"><div class="lanehead"><b>${E(name)}</b><span class="ct">${cs.length}</span>${k === 'todo' ? tip('stages') : k === 'in_progress' ? tip('ball') : ''}<span class="sp"></span>
+      return `<section class="lane ${S.pcol === k ? '' : 'hidep'}" data-col="${k}" aria-label="${A(name)}"><div class="lanehead"><b>${E(name)}</b><span class="ct">${cs.length}</span>${k === 'todo' ? tip('stages') : ''}<span class="sp"></span>
         ${k === 'backlog' || k === 'todo' ? `<button class="ib" type="button" data-act="nc-open" data-col="${k}" aria-label="New card in ${A(name)}">${ICON.plus}</button>` : ''}
         ${k === 'backlog' || k === 'done' ? `<button class="ib" type="button" data-act="lane" data-v="${k}" aria-label="Collapse the ${A(name)} column">${k === 'backlog' ? ICON.left : ICON.right}</button>` : ''}</div>${body}</section>`;
     }).join('');
     const openCards = S.cards.filter(c => c.column !== 'done').length;
     keepScroll(el, () => {
       el.innerHTML = `<div class="boardview" ${open ? 'hidden' : ''}>
-        <div class="boardbar"><h1>Board</h1><span class="mu">${openCards} open card${openCards === 1 ? '' : 's'} \u00b7 ${sessions.length} session${sessions.length === 1 ? '' : 's'} running</span><span class="sp"></span>
+        <div class="boardbar"><h1>Board</h1><span class="mu">${openCards} open \u00b7 ${sessions.length} running</span><span class="sp"></span>
           <button class="btn sm pri" type="button" data-act="nc-open" data-col="backlog" id="new-card">${ICON.plus} New card</button></div>
         ${S.sy.sbx_error ? `<div class="errbar" id="sbx-notice"><b>sbx needs a restart.</b><span>${E(S.sy.sbx_error)}</span></div>` : ''}
         ${S.sy.dispatch_error ? `<div class="errbar"><b>Dispatcher error.</b><span>${E(S.sy.dispatch_error)}</span></div>` : ''}
-        ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Dispatch paused. Nothing new starts; the sessions already running carry on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume dispatch</button></div>` : ''}
-        ${nl.length ? `<div class="needs" aria-label="Needs you"><span class="lb">Needs you</span>${tip('needs')}${(S.needsAll ? nl : nl.slice(0, 6)).map(({ t, a }) => `<button class="nchip" type="button" data-act="select" data-id="${A(t.id)}"><span class="a">${E(a)}</span><span>${E(sid(t.id))} ${E(t.title)}</span><span class="w">${E(relS(t.updated_at))}</span></button>`).join('')}${nl.length > 6 ? `<button class="btn sm quiet" type="button" data-act="needs-all" id="needs-more">${S.needsAll ? 'Fewer' : `+${nl.length - 6} more`}</button>` : ''}</div>` : ''}
+        ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Dispatch paused. Running sessions carry on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume</button></div>` : ''}
+        ${nl.length ? `<div class="needs" aria-label="Needs you"><span class="lb">Needs you</span>${(S.needsAll ? nl : nl.slice(0, 6)).map(({ t, a }) => `<button class="nchip" type="button" data-act="select" data-id="${A(t.id)}"><span class="a">${E(a)}</span><span>${E(sid(t.id))} ${E(t.title)}</span><span class="w">${E(relS(t.updated_at))}</span></button>`).join('')}${nl.length > 6 ? `<button class="btn sm quiet" type="button" data-act="needs-all" id="needs-more">${S.needsAll ? 'Fewer' : `+${nl.length - 6} more`}</button>` : ''}</div>` : ''}
         <div class="phonecols" role="tablist" aria-label="Columns">${COLS.map(([k, n]) => `<button class="tab" role="tab" type="button" data-act="pcol" data-v="${k}" aria-selected="${S.pcol === k}">${E(n)} <span class="ct">${S.cards.filter(c => c.column === k).length}</span></button>`).join('')}</div>
         <div class="lanes" id="lanes" style="grid-template-columns:${COLS.map(([k]) => minL.includes(k) ? '44px' : 'minmax(176px,1fr)').join(' ')}">${lanes}</div></div>
         ${open ? (S.drawer === 'master' ? masterHTML() : cardDrawer()) : ''}`;
@@ -466,27 +448,7 @@
     return parts.length ? `<div class="mu">Budget left: ${parts.join(' \u00b7 ')}</div>` : '';
   }
   const hasBudget = t => { const b = t.approval && t.approval.budget; return !!(b && (b.turns != null || b.minutes != null || b.dollars != null)); };
-  const PHASE = { build: 'Building on its own', checks: 'Running the plan\u2019s checks', review: 'The reviewer is reading the diff', auto_answer: 'Answering a technical question itself' };
-  const SRC = { agent: 'The builder asks', checks: 'Checks failed', review: 'The reviewer asked for changes', terraform: 'Terraform', budget: 'Budget used up', secrets: 'Possible credentials in the changes', error: 'Something went wrong' };
-  function sentence(t, c) {
-    if (!t) return c && c.column === 'done' ? 'Done.' : c && c.column === 'todo' ? 'Getting a worktree and a planner\u2026' : 'Not started. Move it to To do and the planner writes a plan; nothing changes until you approve.';
-    const sess = sessOfTask(t.id), where = t.sandbox ? ` \u00b7 ${t.sandbox}` : '';
-    switch (t.status) {
-      case 'queued': return `Waiting to plan${t.waiting ? `: ${t.waiting}` : ''}.`;
-      case 'blocked': return `Blocked: ${t.note || 'see the log'}`;
-      case 'planning': return `The planner is reading the repo, read\u2011only${where}${sess ? ` \u00b7 started ${rel(sess.since || t.updated_at)} ago` : ''}.`;
-      case 'awaiting_approval': return 'The plan is ready. Pick a mode and approve, or send it back with a note.';
-      case 'approved': return `Approved \u00b7 ${t.approval ? t.approval.mode : t.mode || ''}. ${t.waiting ? `Waiting: ${t.waiting}.` : 'Starting\u2026'}`;
-      case 'building': return t.phase ? `${PHASE[t.phase] || 'Working'} \u00b7 ${t.mode || (t.approval && t.approval.mode) || ''}${where}.` : `You\u2019re driving a manual session${where}. The terminal is under Sessions.`;
-      case 'ended': return 'The session ended. Mark it done, reopen it, or mark it failed.';
-      case 'needs_you': { const q = t.question || {}; return q.source === 'terraform' ? 'It changed terraform: that only goes out after a session you drive.' : q.source === 'budget' ? 'The budget ran out. Add some and answer to carry on.' : q.source === 'secrets' ? 'Possible credentials in the changes. Nothing moves until you decide.' : q.source === 'checks' ? 'Checks failed. Tell it what to do, take over, or mark it failed.' : 'It stopped with a question. Nothing moves until you answer.'; }
-      case 'ready': return t.pushed ? `Pushed ${short(t.pushed.sha, 7)}${t.pushed.to ? ` to ${t.pushed.to}` : ''}. Mark it done to remove the worktree.` : 'Built, checked and reviewed. Push branch sends it to your repo.';
-      case 'done': return `Done${t.pushed ? ` \u00b7 pushed ${short(t.pushed.sha, 7)}` : ''}. Worktree removed.`;
-      case 'failed': return `Failed${t.note ? `: ${t.note}` : '.'}`;
-      case 'cancelled': return `Cancelled${t.note ? `: ${t.note}` : '.'}`;
-      default: return t.note || '';
-    }
-  }
+  const SRC = { agent: 'Question', checks: 'Checks failed', review: 'Review: changes wanted', terraform: 'Terraform: manual only', budget: 'Budget used up', secrets: 'Possible credentials', error: 'Error' };
   const ownTab = t => !t ? 'details' : t.status === 'awaiting_approval' ? 'plan' : t.status === 'ready' ? 'changes' : 'activity';
   function cardDrawer() {
     const c = S.cards.find(x => x.id === S.sel), lt = syTask(S.sel), t = S.task && S.task.id === S.sel ? { ...lt, ...S.task } : lt;
@@ -506,11 +468,10 @@
     return `<section class="drawer" id="drawer" aria-label="Card ${A(sid(S.sel))}">
       <div class="dhead">
         <div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="mono mu" title="${A(S.sel)}">${E(sid(S.sel))}</span>${repo ? `<span class="repo">${E(repo)}</span>` : ''}${t ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label)}</span>` : c ? `<span class="chip idle">${E((COLS.find(x => x[0] === c.column) || [, c.column])[1])}</span>` : ''}
-          ${t && t.sandbox ? `<span class="mu">crow ${E(crowOf(t.workspace) ?? '?')} \u00b7 <span class="mono">${E(t.sandbox)}</span></span>` : ''}${t && t.plan_model ? `<span class="mu">planned by <span class="mono">${E(t.plan_model)}</span></span>` : ''}</div>
+          ${t && t.sandbox ? `<span class="mu">crow ${E(crowOf(t.workspace) ?? '?')} \u00b7 <span class="mono">${E(t.sandbox)}</span></span>` : ''}</div>
         <h1 id="card-title">${E(title)}</h1>
-        <div class="sentence">${E(sentence(t, c))}</div>
         ${t && t.late_edit ? '<div class="note" id="late-edit">Edited after approval: this build uses the earlier text.</div>' : ''}
-        ${t && s.i >= 0 ? `<div class="strip" aria-label="Stages">${STAGES.map((n, i) => `<span class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"><i></i><em>${n}</em></span>`).join('')}</div><div class="stagenote">Stage ${Math.min(s.i + 1, 7)} of 7 \u00b7 ${STAGES[Math.min(s.i, 6)]}</div>` : ''}
+        ${t && s.i >= 0 ? `<div class="strip" aria-label="Stages">${STAGES.map((n, i) => `<span class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"><i></i><em>${n}</em></span>`).join('')}</div><div class="stagenote">${Math.min(s.i + 1, 7)}/7 \u00b7 ${STAGES[Math.min(s.i, 6)]}</div>` : ''}
         ${tabs}
       </div>
       <div class="dbody" data-keep="dbody-${A(S.sel)}-${S.sub}">${body}</div>
@@ -532,46 +493,45 @@
     const cancel = '<button class="btn bad" type="button" data-act="cancel">Cancel</button>';
     const lb = l => `<span class="lb">${E(l)}</span>`;
     if (!t) {
-      if (!c) return lb('Card') + '<span class="txt">This card isn\u2019t on this project\u2019s board.</span>';
-      if (c.column === 'backlog') return `${lb('Your call')}<span class="txt">Move it to To do and the planner starts when there\u2019s room.</span><button class="btn pri" type="button" data-act="move" data-col="todo" id="move-todo">Move to To do</button>`;
-      return `${lb(c.column === 'done' ? 'Done' : 'Starting')}<span class="txt">${c.column === 'done' ? 'Nothing to decide.' : 'Planning starts as soon as a sandbox has room.'}</span>`;
+      if (!c) return lb('Card') + '<span class="txt">Not on this board.</span>';
+      if (c.column === 'backlog') return `${lb('Your call')}<span class="txt">Move to To do to get a plan.</span><button class="btn pri" type="button" data-act="move" data-col="todo" id="move-todo">Move to To do</button>`;
+      return c.column === 'done' ? lb('Done') : `${lb('Starting')}<span class="txt">Waiting for a sandbox.</span>`;
     }
     switch (t.status) {
-      case 'queued': return `${lb('Queued')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}.` : 'It plans as soon as a sandbox has room.')}</span>${cancel}`;
+      case 'queued': return `${lb('Queued')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Waiting for a sandbox.')}</span>${cancel}`;
       case 'blocked': return `${lb('Blocked')}<span class="txt">${E(t.note || '')}</span><button class="btn pri" type="button" data-act="retry">Retry</button>${cancel}`;
-      case 'planning': return `${lb('Planning')}<span class="txt"><span class="mono">${E(t.plan_model || '')}</span> is writing the plan, read\u2011only.</span>${show}${cancel}`;
+      case 'planning': return `${lb('Planning')}<span class="txt">Writing the plan\u2026</span>${show}${cancel}`;
       case 'awaiting_approval': {
-        const p = t.proposal, b = p && p.binding, cur = b ? dv('mode', b.mode) : '';
-        return `${lb('Your call')}${p ? `<span class="seg" role="group" aria-label="Mode">${(p.modes || []).map(m => `<button type="button" data-act="mode" data-v="${A(m.requested)}" aria-pressed="${cur === m.requested}" ${m.available ? '' : 'disabled'}>${E(cap1(m.requested))}</button>`).join('')}</span>` : ''}<span class="sp"></span>${cancel}<button class="btn" type="button" data-act="reject" id="reject">Send back</button><button class="btn pri" type="button" data-act="approve" id="approve" ${S.busy ? 'disabled' : ''}>Approve &amp; run</button>`;
+        return `${lb('Your call')}<span class="txt">Approve to start building.</span>${cancel}<button class="btn" type="button" data-act="reject" id="reject">Send back</button><button class="btn pri" type="button" data-act="approve" id="approve" ${S.busy ? 'disabled' : ''}>Approve &amp; run</button>`;
       }
-      case 'approved': return `${lb('Approved')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}.` : 'Starting\u2026')}</span>${cancel}`;
+      case 'approved': return `${lb('Approved')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Starting\u2026')}</span>${cancel}`;
       case 'building':
-        if (!t.phase) return `${lb('You\u2019re driving')}<span class="txt">Type in the terminal under Sessions. When you exit, mark it done or reopen it.</span>${show}<button class="btn" type="button" data-act="open-term">${ICON.term} Open in terminal</button>${cancel}`;
-        return `${lb(cap1(stage(t).label))}<span class="txt">${t.mode === 'auto' ? 'Auto: it answers bounded technical questions itself; product calls come to you.' : 'Assisted: it stops and asks if it needs you.'}</span>${show}${t.take_over ? '<span class="chip you">taking over when this run ends</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>`}${cancel}`;
-      case 'ended': return `${lb('Your call')}<span class="txt">The session ended.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
+        if (!t.phase) return `${lb('Your call')}<span class="txt">Type in the terminal under Sessions.</span>${show}${cancel}`;
+        return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">taking over after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>`}${cancel}`;
+      case 'ended': return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
         const tf = t.question && t.question.source === 'terraform';
-        return `${lb('Your call')}<span class="txt">${tf ? 'Take over to continue in a session you drive, or mark it failed.' : 'It carries on as soon as you answer.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
+        return `${lb('Your call')}<span class="txt">${tf ? 'Take over to continue.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
       }
       case 'ready':
-        if (t.pushed) return `${lb('Your call')}<span class="txt">Pushed <span class="mono">${E(short(t.pushed.sha, 7))}</span>. Done removes the worktree.</span><button class="btn" type="button" data-act="push">Push again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
-        return `${lb('Your call')}<span class="txt">Push branch <span class="mono">${E(t.tree || '')}</span> into your repo, fast\u2011forward only.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="takeover">Take over</button><button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Push branch</button>`;
-      case 'done': return `${lb('Done')}<span class="txt">Nothing to decide.</span>`;
-      case 'failed': return `${lb('Failed')}<span class="txt">Retry plans it again.</span><button class="btn pri" type="button" data-act="retry">Retry (plan again)</button>`;
-      case 'cancelled': return `${lb('Cancelled')}<span class="txt">Nothing running.</span>`;
+        if (t.pushed) return `${lb('Your call')}<span class="txt">Pushed <span class="mono">${E(short(t.pushed.sha, 7))}</span>. Mark done to clean up.</span><button class="btn" type="button" data-act="push">Push again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
+        return `${lb('Your call')}<span class="txt">Review the changes, then push.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="takeover">Take over</button><button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Push branch</button>`;
+      case 'done': return lb('Done');
+      case 'failed': return `${lb('Failed')}<span class="sp"></span><button class="btn pri" type="button" data-act="retry">Plan again</button>`;
+      case 'cancelled': return lb('Cancelled');
       default: return lb(t.status);
     }
   }
 
   // Activity: the card's journal, with each run's transcript in readable rows.
   function activityTab(t, c) {
-    if (!t) return `<div class="box"><h3>Description</h3><div class="md">${MD((c && c.body) || '*(no description)*')}</div></div><div class="box"><p class="t2">Not started yet. Nothing has run.</p></div>`;
+    if (!t) return `<div class="box"><h3>Description</h3><div class="md">${MD((c && c.body) || '*(no description)*')}</div></div>`;
     let top = '';
     if (ownTab(t) === 'activity') {
       if (t.status === 'needs_you') top = questionBox(t) + pushBox(t);
       else if (t.status === 'ended') top = endedBox(t) + pushBox(t);
       else if (t.status === 'building' && !t.phase) top = drivingBox(t);
-      else if (t.status === 'building') top = (budgetLeft(t) || t.take_over) ? `<div class="box" id="running">${budgetLeft(t)}${t.take_over ? '<div class="t2">You take over when this run and its helpers finish.</div>' : ''}</div>` : '';
+      else if (t.status === 'building') top = budgetLeft(t) ? `<div class="box" id="running">${budgetLeft(t)}</div>` : '';
       else if (t.status === 'blocked' || t.status === 'failed') top = `<div class="box badb"><h3 class="bad">${E(STATUS[t.status][0])}</h3><p>${E(t.note || '')}</p></div>`;
       else if (t.status === 'done') top = pushBox(t);
     }
@@ -616,7 +576,7 @@
       case 'session.killed': return ev('\u25a0', '<div class="t2">Session stopped</div>', at);
       case 'session.terminal_opened': return ev('$', '<div class="t2">Opened in your terminal</div>', at);
       case 'takeover.requested': return ev('\u21b3', '<div>You asked to take over</div>', at);
-      case 'task.ready': return ev('\u2713', '<div>Ready: built, checked and reviewed</div>', at, '', 'okc');
+      case 'task.ready': return ev('\u2713', '<div>Ready</div>', at, '', 'okc');
       case 'branch.pushed': return ev('\u2191', `<div>Pushed <span class="mono">${E(d.branch || '')}</span> \u00b7 <span class="mono">${E(short(d.sha, 7))}</span>${d.to ? ` to <span class="mono">${E(d.to)}</span>` : ''}</div>`, at, '', 'okc');
       case 'task.finished': return ev(d.outcome === 'done' ? '\u2713' : '\u2717', `<div>Marked ${E(d.outcome || '')}</div>`, at, '', d.outcome === 'done' ? 'okc' : 'badc');
       case 'task.cancelled': return ev('\u2717', `<div>Cancelled${d.reason ? `: ${E(d.reason)}` : ''}</div>`, at);
@@ -686,7 +646,7 @@
     const r = S.runs[rid], kind = runKind(rid);
     const name = { plan: 'Planner', build: 'Builder', answer: 'Auto-answerer', review: 'Reviewer' }[kind] || 'Run';
     const init = r && r.lines.find(l => l.type === 'system' && l.subtype === 'init'), ia = (init && init.args) || [], model = init && (init.model || (ia.indexOf('--model') >= 0 ? ia[ia.indexOf('--model') + 1] : ''));
-    const head = `<div class="runhead"><span>${E(name)}</span>${model ? `<span class="mono">${E(model)}</span>` : ''}<span class="mono mu" title="${A(rid)}">${E(rid.replace(/^cm-[a-z]+-/, ''))}</span></div>${r && r.prompt ? `<details class="prompt"><summary>The prompt Crowmark sent</summary><div class="md">${MD(r.prompt)}</div></details>` : ''}`;
+    const head = `<div class="runhead"><span>${E(name)}</span>${model ? `<span class="mono">${E(model)}</span>` : ''}<span class="mono mu" title="${A(rid)}">${E(rid.replace(/^cm-[a-z]+-/, ''))}</span></div>${r && r.prompt ? `<details class="prompt"><summary>Prompt</summary><div class="md">${MD(r.prompt)}</div></details>` : ''}`;
     if (!r) return head + '<div class="mu">Loading\u2026</div>';
     if (S.raw) return head + r.lines.map(l => `<div class="ev raw"><div class="bd">${E((l.type === 'crowmark.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div></div>`).join('');
     const evs = runEvents(r); let said = false; const out = [];
@@ -727,40 +687,38 @@
     const tf = q.source === 'terraform';
     return `<div class="box you" id="question"><div class="row"><span class="chip you">${E(SRC[q.source] || 'Stopped')}</span>${q.kind ? `<span class="chip idle">${E(q.kind === 'product' ? 'Product call' : q.kind)}</span>` : ''}<span class="mu">\u00b7 waiting ${E(rel(t.updated_at))}</span></div>
       <div class="question">${E(q.text || '')}</div>${extra}${budgetLeft(t)}
-      ${tf ? '<div class="t2">Terraform always runs manually: take over to continue in a session you drive, or mark it failed.</div>' : `
-      <label class="f" for="answer">Your answer</label><textarea class="ta" id="answer" data-draft="answer" rows="3" placeholder="Answer, or tell it what to do next">${E(draft('answer'))}</textarea>
+      ${tf ? '' : `
+      <label class="f" for="answer">Your answer</label><textarea class="ta" id="answer" data-draft="answer" rows="3" placeholder="Answer or next step">${E(draft('answer'))}</textarea>
       ${hasBudget(t) ? `<div class="budget"><span class="mu">Add budget:</span><label>turns <input class="in num" id="add-turns" data-draft="add-turns" type="number" min="0" value="${A(dv('add-turns', 0))}"></label><label>min <input class="in num" id="add-min" data-draft="add-min" type="number" min="0" value="${A(dv('add-min', 0))}"></label><label>$ <input class="in num" id="add-usd" data-draft="add-usd" type="number" min="0" step="0.5" value="${A(dv('add-usd', 0))}"></label></div>` : ''}`}</div>`;
   }
   function endedBox(t) {
     const sc = S.screen[t.id];
-    return `<div class="box you" id="session-ended"><div class="row"><span class="chip you">Session ended</span><span class="mu">Its last screen, read\u2011only.</span></div><pre class="pre screen" id="screen" data-keep="screen" data-stick="1">${E(sc ? sc.text : 'loading\u2026')}</pre></div>`;
+    return `<div class="box you" id="session-ended"><div class="row"><span class="chip you">Session ended</span><span class="mu">Last screen</span></div><pre class="pre screen" id="screen" data-keep="screen" data-stick="1">${E(sc ? sc.text : 'loading\u2026')}</pre></div>`;
   }
-  const termSwitch = () => `<label class="switch"><input type="checkbox" data-act="term-auto" id="term-auto" ${S.settings.open_sessions_in_terminal ? 'checked' : ''}><span>Open manual sessions in my terminal</span>${tip('termauto')}</label>`;
+  const termSwitch = () => `<label class="switch"><input type="checkbox" data-act="term-auto" id="term-auto" ${S.settings.open_sessions_in_terminal ? 'checked' : ''}><span>Open manual sessions in my terminal</span></label>`;
   function termCmdView(id, withIds) {
     const c = S.termCmd[id]; if (!c) return '';
-    return `<div class="note" ${withIds ? 'id="term-cmd"' : ''}><div>${E(c.why)}. Run this in a terminal instead:</div>
-      <pre class="pre" ${withIds ? 'id="term-cmd-text"' : ''} style="margin:6px 0">${E(c.command)}</pre><div class="row"><button class="btn sm" type="button" data-act="copy-cmd" data-id="${A(id)}" ${withIds ? 'id="copy-cmd"' : ''}>Copy</button><span class="mu">Ctrl+] detaches; the session keeps running.</span></div></div>`;
+    return `<div class="note" ${withIds ? 'id="term-cmd"' : ''}><div>${E(c.why)}. Run this instead:</div>
+      <pre class="pre" ${withIds ? 'id="term-cmd-text"' : ''} style="margin:6px 0">${E(c.command)}</pre><div class="row"><button class="btn sm" type="button" data-act="copy-cmd" data-id="${A(id)}" ${withIds ? 'id="copy-cmd"' : ''}>Copy</button><span class="mu">Ctrl+] detaches.</span></div></div>`;
   }
   function drivingBox(t) {
-    const sess = sessOfTask(t.id), d = S.detail[t.id] || {}, T = TT.get(t.id);
+    const d = S.detail[t.id] || {}, T = TT.get(t.id);
     const others = d.viewers != null ? d.viewers - (T && T.ready ? 1 : 0) : 0;
-    return `<div class="box you" id="driving"><div class="row"><span class="chip you">You\u2019re driving</span><span class="mu">The terminal is under Sessions.${others > 0 ? ` ${others} other terminal${others > 1 ? 's' : ''} attached.` : ''}</span></div>
-      <div class="row"><button class="btn pri" type="button" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''}>${ICON.term} Open in terminal</button>${tip('openterm')}${sess ? `<button class="btn" type="button" data-act="showsess" data-key="${A(sess.key)}">Show live</button>` : ''}</div>
+    return `<div class="box you" id="driving">
+      <div class="row"><button class="btn pri" type="button" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''}>${ICON.term} Open in terminal</button>${tip('openterm')}${others > 0 ? `<span class="mu">+${others} terminal${others > 1 ? 's' : ''} attached</span>` : ''}</div>
       ${termSwitch()}${termCmdView(t.id, true)}</div>`;
   }
   function pushBox(t) {
     const p = t.pushed;
-    return `<div class="box" id="push"><div class="row"><b>Branch <span class="mono">${E(t.tree || '')}</span></b>${p ? `<span class="chip ok t-ok">pushed ${E(short(p.sha, 10))}</span>` : ''}<span class="sp"></span><button class="btn sm" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Push again' : 'Push branch'}</button></div>
-      <div class="mu" style="font-size:12px">Sends this card's branch to your repo${p && p.to ? ` (<span class="mono">${E(p.to)}</span>)` : ''}. Only Crowmark pushes; agents can't.</div></div>`;
+    return `<div class="box" id="push"><div class="row"><b>Branch <span class="mono">${E(t.tree || '')}</span></b>${p ? `<span class="chip ok t-ok">pushed ${E(short(p.sha, 10))}</span>` : ''}${p && p.to ? `<span class="mu mono">\u2192 ${E(p.to)}</span>` : ''}<span class="sp"></span><button class="btn sm" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Push again' : 'Push branch'}</button></div></div>`;
   }
 
-  const AUTO_NOTE = 'Auto: checks and the review run code the build can change, so read the changes before you push.';
-  const MODE_TXT = { manual: 'You drive a Claude Code terminal.', assisted: 'Builds alone, stops for every question.', auto: 'Also answers bounded technical questions.' };
+  const AUTO_NOTE = 'Auto: read the changes before you push.';
   function planTab(t) {
-    if (!t) return '<div class="box"><p class="t2">No plan yet. The planner writes one when this card reaches To do and a sandbox has room.</p></div>';
+    if (!t) return '<div class="box"><p class="t2">No plan yet. Move the card to To do to get one.</p></div>';
     if (t.status === 'awaiting_approval') return approvalView(t);
     const plan = t.plan;
-    if (!plan) return `<div class="box"><p class="t2">${t.status === 'planning' ? 'The plan is being written (read\u2011only). It shows up here when it\u2019s done.' : 'No plan yet.'}</p></div>`;
+    if (!plan) return `<div class="box"><p class="t2">${t.status === 'planning' ? 'Writing the plan\u2026' : 'No plan yet.'}</p></div>`;
     return `<div class="box"><h3>${t.approval ? 'Approved plan' : 'Plan'} <span class="mono" style="text-transform:none;letter-spacing:0">${E(short(plan.hash, 10))}</span>${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}</h3>${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>`;
   }
   function approvalView(t) {
@@ -774,17 +732,17 @@
     return `<div id="approval" style="display:flex;flex-direction:column;gap:12px">
       <div class="box you"><h3>Plan ${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}${p.terraform ? '<span class="chip bad">terraform \u2192 manual only</span>' : ''}</h3>
         ${secretsWarn(p.secrets)}${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>
-      <div class="box" id="approve-box"><h3>Mode ${tip('modes')}</h3>
-        <div class="modes" role="radiogroup" aria-label="Mode">${(p.modes || []).map(x => `<button class="mode" type="button" role="radio" aria-checked="${cur === x.requested}" data-act="mode" data-v="${A(x.requested)}" ${x.available ? '' : 'disabled'}><b>${E(cap1(x.requested))}</b><span>${E(MODE_TXT[x.requested] || '')}${x.effective !== x.requested ? ` Runs as ${E(x.effective)}.` : ''}${x.available ? '' : ' Not available here.'}</span></button>`).join('')}</div>
+      <div class="box" id="approve-box"><div class="row"><h3>Mode ${tip('modes')}</h3>
+        <span class="seg modes" role="radiogroup" aria-label="Mode">${(p.modes || []).map(x => `<button class="mode" type="button" role="radio" aria-checked="${cur === x.requested}" data-act="mode" data-v="${A(x.requested)}" ${x.available ? '' : 'disabled'} ${x.available ? (x.effective !== x.requested ? `title="Runs as ${A(x.effective)}"` : '') : 'title="Not available here"'}>${E(cap1(x.requested))}${x.available && x.effective !== x.requested ? ` \u2192 ${E(x.effective)}` : ''}</button>`).join('')}</span></div>
         ${(p.why || []).length ? `<div class="mu">${E(p.why.join('; '))}</div>` : ''}
         <div class="t2" id="auto-note" ${cur === 'auto' ? '' : 'hidden'}>${E(AUTO_NOTE)}</div>
         ${cur === 'manual' ? termSwitch() : ''}
-        <details class="models" id="models" ${S.modelsOpen ? 'open' : ''}><summary data-act="models-toggle">Models per step ${tip('models')} <span id="est" class="mu" style="font-weight:400"></span></summary>
-          <div class="mtable">${rows}</div></details>
+        ${ag ? `<div class="conseq" id="consequence">Runs on <b>crow ${E(ws ? ws.crow : '?')} \u00b7 ${E(t.sandbox)}</b> \u00b7 session ${n + 1}/${E(max ?? '?')} \u00b7 ~${est.toFixed(1)}/${E(m.limit_gb ?? '?')} GB</div>` : ''}
+        <details class="models" id="models" ${S.modelsOpen ? 'open' : ''}><summary data-act="models-toggle">Models &amp; budget <span id="est" class="mu" style="font-weight:400"></span></summary>
+          <div class="mtable">${rows}</div>
         <div class="budget"><span class="t2" style="display:inline-flex;align-items:center;gap:4px">Budget ${tip('budget')}</span><label>turns <input class="in num" id="b-turns" data-draft="b-turns" type="number" min="1" placeholder="no limit" value="${A(dv('b-turns', b.budget.turns))}"></label><label>minutes <input class="in num" id="b-min" data-draft="b-min" type="number" min="1" placeholder="no limit" value="${A(dv('b-min', b.budget.minutes))}"></label><label>$ <input class="in num" id="b-usd" data-draft="b-usd" type="number" min="0.01" step="0.01" placeholder="no limit" value="${A(dv('b-usd', b.budget.dollars))}"></label></div>
-        ${ag ? `<div class="conseq" id="consequence">Runs on <b>crow ${E(ws ? ws.crow : '?')} \u00b7 ${E(t.sandbox)}</b> as session ${n + 1} of ${E(max ?? '?')}, about ${est.toFixed(1)} of ${E(m.limit_gb ?? '?')} GB once it starts.${cur === 'manual' ? ' A terminal opens under Sessions for you to drive.' : ''}</div>` : ''}
-        <div class="binds">approving binds plan ${E(short(b.plan_hash, 12))} \u00b7 base ${E(short(b.base_sha, 10))} \u00b7 ${E(cur)} \u00b7 models \u00b7 budget</div></div>
-      <div class="box"><h3>Or send it back</h3><textarea class="ta" id="feedback" data-draft="feedback" placeholder="What should the planner change?">${E(draft('feedback'))}</textarea></div></div>`;
+        <div class="binds">plan ${E(short(b.plan_hash, 12))} \u00b7 base ${E(short(b.base_sha, 10))}</div></details></div>
+      <div class="box"><h3>Send back</h3><textarea class="ta" id="feedback" data-draft="feedback" placeholder="What should the planner change?">${E(draft('feedback'))}</textarea></div></div>`;
   }
   function estimate() {
     const el = $('#est'); if (!el || !S.task || !S.task.proposal) return;
@@ -793,20 +751,20 @@
     const cost = m => { const p = PRICE[m] || PRICE['claude-sonnet-5-5']; return p[0] * 0.8 + p[1] * 0.2; };
     const f = x => STEPS.reduce((a, s) => a + s.share * cost(x[s.k]), 0);
     const pct = Math.round((f(ms) / f(d) - 1) * 100);
-    el.innerHTML = pct === 0 ? '\u00b7 same estimated cost as the defaults' : `\u00b7 <b class="${pct > 0 ? 'bad' : 'ok'}">${pct > 0 ? '+' : '\u2212'}${Math.abs(pct)}%</b> estimated token cost vs the defaults`;
+    el.innerHTML = pct === 0 ? '' : `\u00b7 <b class="${pct > 0 ? 'bad' : 'ok'}">${pct > 0 ? '+' : '\u2212'}${Math.abs(pct)}%</b> est. cost`;
   }
 
   function changesTab(t) {
-    if (!t) return '<div class="box"><p class="t2">No changes yet. The card gets a worktree when it reaches To do.</p></div>';
+    if (!t) return '<div class="box"><p class="t2">No changes yet.</p></div>';
     let top = '';
     if (t.status === 'ready') {
       const r = t.review || {}, c = t.checks;
-      top = `<div class="box okb" id="ready"><h3>Built, checked and reviewed</h3>
-        ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks in the plan.</div>'}
+      top = `<div class="box okb" id="ready"><h3>Checks &amp; review</h3>
+        ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks</div>'}
         <div class="krow"><span class="${r.approved === false ? 'bad' : 'ok'}">${r.approved === false ? '\u2717' : '\u2713'}</span><span class="grow"><b>Review</b></span></div><div class="md">${MD(r.notes || '(no notes)')}</div></div>`;
     }
     const push = ['ready', 'needs_you', 'ended', 'done'].includes(t.status) ? pushBox(t) : '';
-    if (['queued', 'blocked', 'planning', 'awaiting_approval', 'approved'].includes(t.status) && !t.tree) return top + '<div class="box"><p class="t2">No changes yet: the worktree stays read\u2011only until you approve the plan.</p></div>';
+    if (['queued', 'blocked', 'planning', 'awaiting_approval', 'approved'].includes(t.status) && !t.tree) return top + '<div class="box"><p class="t2">No changes yet.</p></div>';
     const d = S.diff;
     let diff;
     if (!d) diff = '<div class="box mu">Loading changes\u2026</div>';
@@ -825,13 +783,13 @@
   function detailsTab(t, c) {
     const editable = c && (c.column === 'backlog' || c.column === 'todo');
     const pm = c ? dv('ce-model', c.plan_model) : '';
-    const card = !c ? '<div class="box mu">This card isn\u2019t on this project\u2019s board.</div>' : editable ? `<div class="box" id="card-edit"><h3>Card</h3>
+    const card = !c ? '<div class="box mu">Not on this board.</div>' : editable ? `<div class="box" id="card-edit"><h3>Card</h3>
       <label class="f" for="ce-title" style="margin-top:0">Title</label><input class="in full" id="ce-title" data-draft="ce-title" maxlength="300" value="${A(dv('ce-title', c.title))}">
       <label class="f" for="ce-body">Description</label><textarea class="ta" id="ce-body" data-draft="ce-body" style="min-height:140px">${E(dv('ce-body', c.body))}</textarea>
-      <label class="f" for="ce-model">Plan model ${tipT('Plan model', 'Which model writes this card\u2019s plan. Default: ' + ((S.models && S.models.defaults.plan) || ''))}</label>
-      <select class="sel" id="ce-model" data-draft="ce-model"><option value="">default</option>${MODELS.map(m => `<option ${m === pm ? 'selected' : ''}>${m}</option>`).join('')}</select>
-      <div class="row" style="margin-top:6px"><button class="btn pri" type="button" data-act="ce-save">Save</button>${c.column === 'backlog' ? '<button class="btn" type="button" data-act="move" data-col="todo">Move to To do (plan it)</button>' : ''}<span class="sp"></span><button class="btn bad" type="button" data-act="ce-delete">Delete card</button></div></div>`
-      : `<div class="box"><h3>Description</h3><div class="md">${MD(c.body || '*(no description)*')}</div><div class="mu">Cards can be edited in Backlog or To do.</div></div>`;
+      <label class="f" for="ce-model">Plan model</label>
+      <select class="sel" id="ce-model" data-draft="ce-model"><option value="">default${S.models && S.models.defaults.plan ? ` (${A(S.models.defaults.plan)})` : ''}</option>${MODELS.map(m => `<option ${m === pm ? 'selected' : ''}>${m}</option>`).join('')}</select>
+      <div class="row" style="margin-top:6px"><button class="btn pri" type="button" data-act="ce-save">Save</button>${c.column === 'backlog' ? '<button class="btn" type="button" data-act="move" data-col="todo">Move to To do</button>' : ''}<span class="sp"></span><button class="btn bad" type="button" data-act="ce-delete">Delete card</button></div></div>`
+      : `<div class="box"><h3>Description</h3><div class="md">${MD(c.body || '*(no description)*')}</div><div class="mu">Editable in Backlog or To do.</div></div>`;
     if (!t) return card;
     const ws = S.cmws.find(w => w.id === t.workspace);
     const facts = `<div class="box"><h3>Details</h3>
@@ -839,6 +797,7 @@
       <div class="krow"><span class="k">Sandbox</span><span class="grow mono">${E(t.sandbox || '\u2014')}</span></div>
       <div class="krow"><span class="k">Workspace</span><span class="grow mono">${E(t.workspace || '\u2014')}${ws ? ` \u00b7 crow ${E(ws.crow)}` : ''}</span></div>
       ${ws && t.tree ? `<div class="krow"><span class="k">Worktree</span><span class="grow mono">${E(`${ws.root}/crow-${ws.crow}/trees/${t.tree}`)}</span></div>` : ''}
+      ${t.plan_model ? `<div class="krow"><span class="k">Planned by</span><span class="grow mono">${E(t.plan_model)}</span></div>` : ''}
       ${t.plan ? `<div class="krow"><span class="k">Plan</span><span class="grow mono">${E(short(t.plan.hash, 12))}${t.base_sha ? ` \u00b7 base ${E(short(t.base_sha, 10))}` : ''}</span></div>` : ''}
       ${t.approval ? `<div class="krow"><span class="k">Mode</span><span class="grow">${E(t.approval.mode)} \u00b7 build <span class="mono">${E(t.approval.models.build)}</span> \u00b7 review <span class="mono">${E(t.approval.models.review)}</span></span></div>` : ''}
       ${t.spent ? `<div class="krow"><span class="k">Spent</span><span class="grow">${E(t.spent.turns)} turns \u00b7 ${E(Math.round((t.spent.seconds || 0) / 60))} min \u00b7 $${(+t.spent.dollars || 0).toFixed(2)}</span></div>` : ''}</div>`;
@@ -853,14 +812,14 @@
       if (h.kind === 'master.asked') return `<div class="bub you"><div class="who">you \u00b7 ${E(hhmm(h.at))}</div>${E(h.data.text)}</div>`;
       const d = h.data || {};
       const acts = (d.actions || []).map(a => `<span class="chip ${a.allowed ? 'run' : 'idle'}" title="${A(a.why || (a.action && a.action.why) || '')}">${E(a.action && a.action.do)}${a.action && a.action.task ? ' ' + E(a.action.task) : ''}${a.allowed ? '' : ' \u00b7 refused'}</span>`).join(' ');
-      return `<div class="bub"><div class="who">master \u00b7 ${E(d.trigger === 'watch' ? 'routine check' : 'reply')} \u00b7 ${E(hhmm(h.at))}</div>${d.error ? `<span class="bad">${E(d.error)}</span>` : `<div class="md">${MD(d.summary || '')}</div>`}${acts ? `<div style="margin-top:4px">${acts}</div>` : ''}</div>`;
+      return `<div class="bub"><div class="who">master \u00b7 ${E(d.trigger === 'watch' ? 'check' : 'reply')} \u00b7 ${E(hhmm(h.at))}</div>${d.error ? `<span class="bad">${E(d.error)}</span>` : `<div class="md">${MD(d.summary || '')}</div>`}${acts ? `<div style="margin-top:4px">${acts}</div>` : ''}</div>`;
     }).join('');
     return `<section class="drawer" id="drawer" aria-label="Master agent">
-      <div class="dhead"><div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="live" aria-hidden="true"></span><span class="mu">${m.watch_minutes ? `Watching every ${E(m.watch_minutes)} min` : 'Looks when you ask'} \u00b7 <span class="mono">${E(m.model)}</span></span></div>
-        <h1>Master agent</h1><div class="sentence">It can pause dispatch or stop a stuck headless run. It can\u2019t approve, answer, type into sessions or push.</div></div>
+      <div class="dhead"><div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="live" aria-hidden="true"></span><span class="mu">${m.watch_minutes ? `Every ${E(m.watch_minutes)} min` : 'On request'} \u00b7 <span class="mono">${E(m.model)}</span></span></div>
+        <h1 class="row" style="gap:6px">Master agent ${tip('master')}</h1></div>
       <div class="dbody" data-keep="master" data-stick="1"><div id="master-chat">${items || '<div class="mu">No messages yet.</div>'}</div>
-        <div class="box"><label for="ask" class="mu">Ask it about what\u2019s running</label><textarea class="ta" id="ask" data-draft="ask" rows="2" placeholder="e.g. is anything stuck?">${E(S.draft['|ask'] || '')}</textarea></div></div>
-      <div class="yourcall"><span class="lb">Master</span><span class="txt">It answers here, and says what it would do.</span><button class="btn pri" type="button" data-act="ask" id="ask-btn" ${S.busy ? 'disabled' : ''}>${S.busy === 'ask' ? 'Asking\u2026' : 'Ask'}</button></div></section>`;
+        <div class="box"><label for="ask" class="mu">Ask</label><textarea class="ta" id="ask" data-draft="ask" rows="2" placeholder="e.g. is anything stuck?">${E(S.draft['|ask'] || '')}</textarea></div></div>
+      <div class="yourcall"><span class="lb">Master</span><span class="sp"></span><button class="btn pri" type="button" data-act="ask" id="ask-btn" ${S.busy ? 'disabled' : ''}>${S.busy === 'ask' ? 'Asking\u2026' : 'Ask'}</button></div></section>`;
   }
 
   // ── sessions ──────────────────────────────────────────────────────────
@@ -975,7 +934,7 @@
   // A headless run as a terminal would show it: tool calls and replies.
   function streamHTML(t) {
     const rid = t && t.current_run, r = rid && S.runs[rid];
-    const head = `<span class="dim">${E(t ? `headless ${stage(t).label.toLowerCase()} \u00b7 live activity \u00b7 read\u2011only` : '')}</span>\n\n`;
+    const head = `<span class="dim">${E(t ? `${stage(t).label.toLowerCase()} \u00b7 read\u2011only` : '')}</span>\n\n`;
     if (!r) return head + '<span class="dim">waiting for output\u2026</span>';
     const out = [];
     for (const e of runEvents(r)) {
@@ -1006,7 +965,7 @@
   function paneHTML(s, all) {
     const ext = s.kind === 'external', t = s.task && !ext ? syTask(s.task) : null, you = isYou(s), solo = S.sfocus && S.layout === 1;
     const kind = s.kind, mode = s.mode || (t && t.mode);
-    const who = s.task && !ext ? `${{ plan: 'Planner \u00b7 read\u2011only', build: `Builder${mode ? ' \u00b7 ' + mode : ''}`, review: 'Reviewer', auto_answer: 'Auto-answerer', checks: 'Checks', manual: 'You\u2019re driving' }[kind] || cap1(kind)}` : `Your session \u00b7 ${s.sandbox}`;
+    const who = s.task && !ext ? `${{ plan: 'Planner', build: `Builder${mode ? ' \u00b7 ' + mode : ''}`, review: 'Reviewer', auto_answer: 'Auto-answerer', checks: 'Checks', manual: 'You\u2019re driving' }[kind] || cap1(kind)}` : `Your session \u00b7 ${s.sandbox}`;
     const term = kind === 'manual' && liveTerm(t);
     const headless = !you && !!t;
     let body, foot;
@@ -1018,22 +977,21 @@
         if (T.failed) {
           const sc = S.screen[t.id];
           body = `<pre class="term-out screen-text" data-keep="p:${A(s.key)}" data-stick="1">${E(sc ? sc.text : 'loading\u2026')}</pre>`;
-          foot = `<div class="pfoot"><div class="warn term-fallback" style="width:100%">The terminal couldn't connect (${E(T.failed)}), so this is the text view: Send types your message and presses Enter. Arrow keys, Esc and Ctrl+C need the terminal. <button class="btn sm" type="button" data-act="term-retry" data-id="${A(t.id)}">Retry terminal</button></div>
-            <input class="in send" type="text" data-draft="send-${A(t.id)}" data-id="${A(t.id)}" aria-label="Type to the session" placeholder="Type here \u00b7 Send presses Enter" value="${A(S.draft['|send-' + t.id] || '')}"><button class="btn sm pri" type="button" data-act="send" data-id="${A(t.id)}">Send</button></div>`;
+          foot = `<div class="pfoot"><div class="warn term-fallback" style="width:100%">The terminal couldn't connect (${E(T.failed)}). Text mode: Send presses Enter. <button class="btn sm" type="button" data-act="term-retry" data-id="${A(t.id)}">Retry terminal</button></div>
+            <input class="in send" type="text" data-draft="send-${A(t.id)}" data-id="${A(t.id)}" aria-label="Type to the session" placeholder="Type here" value="${A(S.draft['|send-' + t.id] || '')}"><button class="btn sm pri" type="button" data-act="send" data-id="${A(t.id)}">Send</button></div>`;
         } else {
           body = `<div class="term-slot" data-id="${A(t.id)}"></div>`;
-          foot = `<div class="pfoot"><span class="txt">Click the terminal to type; click outside it to leave.</span>${S.sel === t.id ? '' : termCmdView(t.id, false)}</div>`;
+          foot = S.sel === t.id || !S.termCmd[t.id] ? '' : `<div class="pfoot">${termCmdView(t.id, false)}</div>`;
         }
       }
     } else if (headless) {
       body = `<pre class="term-out" data-keep="p:${A(s.key)}" data-stick="1" data-stream="${A(t.id)}">${streamHTML(t)}</pre>`;
-      foot = kind === 'build' || kind === 'auto_answer' ? `<div class="pfoot"><span class="txt">Runs on its own. Take over to type into it.</span>${tip('takeover')}</div>`
-        : `<div class="pfoot"><span class="txt">${kind === 'plan' ? 'Read\u2011only plan. Nothing changes until you approve.' : kind === 'review' ? 'Headless review. Read\u2011only.' : 'Headless. Read\u2011only.'}</span></div>`;
+      foot = '';
     } else if (t) {
-      body = `<pre class="term-out"><span class="dim">${E(t.status === 'ended' ? 'The session ended. Its last screen is on the card.' : 'Not running.')}</span></pre>`; foot = '';
+      body = `<pre class="term-out"><span class="dim">${E(t.status === 'ended' ? 'Session ended.' : 'Not running.')}</span></pre>`; foot = '';
     } else {
-      body = `<pre class="term-out"><span class="dim">A terminal you opened yourself in ${E(s.sandbox)}${s.folder ? ` (${E(s.folder)})` : ''}.\nCrowmark can't show it here: it's in the terminal you opened it from.</span></pre>`;
-      foot = `<div class="pfoot"><span class="txt">Opened by hand. It counts toward this sandbox's sessions.</span>${tip('ext')}</div>`;
+      body = `<pre class="term-out"><span class="dim">Opened by hand in ${E(s.sandbox)}${s.folder ? ` (${E(s.folder)})` : ''}.\nNot viewable here.</span></pre>`;
+      foot = '';
     }
     return `<section class="pane ${you ? 'you' : ''} ${S.focusPane === s.key ? 'focus' : ''}" data-key="${A(s.key)}" ${t ? `data-task="${A(t.id)}"` : ''} aria-label="Session ${A(s.task ? sid(s.task) : 'yours')}">
       <div class="phead"><div class="r1">${you ? '<span class="youdot" aria-hidden="true"></span>' : '<span class="live" aria-hidden="true"></span>'}
@@ -1066,12 +1024,12 @@
     }
     const shown = shownPanes(all);
     keepScroll(el, () => {
-      el.innerHTML = `<div class="colhead"><button class="ib colapse" type="button" data-act="rcol" aria-label="Collapse the sessions" id="rcol">${ICON.right}</button><h2>Sessions</h2>${tip('livesessions')}<span class="ct">${all.length}</span><span class="sp"></span>
+      el.innerHTML = `<div class="colhead"><button class="ib colapse" type="button" data-act="rcol" aria-label="Collapse the sessions" id="rcol">${ICON.right}</button><h2>Sessions</h2><span class="ct">${all.length}</span><span class="sp"></span>
         <span class="seg lay" role="group" aria-label="Panes">${[1, 2, 4].map(n => `<button type="button" data-act="layout" data-v="${n}" aria-pressed="${S.layout === n}" id="layout-${n}" aria-label="${n === 1 ? 'One pane' : n === 2 ? 'Two panes' : 'Four panes'}">${n === 4 ? '2\u00d72' : n}</button>`).join('')}</span>
         <button class="ib lay" type="button" data-act="sfocus" aria-label="${S.sfocus ? 'Give the board its column back' : 'Widen the sessions over the board'}" id="sfocus">${S.sfocus ? ICON.shrink : ICON.expand}</button></div>
       ${all.length ? `<div class="stabs" role="group" aria-label="Choose sessions">${all.map(s => `<button class="stab ${isYou(s) ? (s.kind === 'external' ? 'you ext' : 'you') : ''}" type="button" data-act="showsess" data-key="${A(s.key)}" aria-pressed="${shown.some(x => x.key === s.key)}"><i aria-hidden="true"></i>${E(s.kind === 'external' ? 'Your session' : `${sid(s.task)} ${KIND[s.kind] || cap1(s.kind)}`)}</button>`).join('')}</div>
       <div class="panes l${S.layout} n${shown.length}">${shown.map(s => paneHTML(s, all)).join('') || '<div class="empty">No pane open. Pick a session above.</div>'}</div>`
-        : '<div class="empty">No sessions running. Manual builds and take\u2011overs open here as terminals; headless plans, builds and reviews show their activity as it happens.</div>'}`;
+        : '<div class="empty">No sessions running.</div>'}`;
     });
     termMount();
   }
@@ -1104,20 +1062,20 @@
     const a = S.adding; const d = $('#add'); if (!d) return;
     const wsOpts = S.cmws.map(w => `<option value="${A(w.id)}">${E(w.id)}</option>`).join('');
     d.innerHTML = `<h2>Add project</h2>
-      <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Repo into a workspace'], ['import', 'Import from slot']].map(([k, l]) => `<button type="button" aria-pressed="${a.kind === k}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.cmws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
-      ${a.kind === 'import' ? `<p class="t2">A folder you use with the slot tool (it has a <span class="mono">sandbox.toml</span>). Crowmark only reads it: it makes its own project in <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span> with the same repos, secrets and hooks, and its own sandbox. The slot folder, its clones and sandboxes stay as they are.</p>
-        <label class="f" for="ap-import">Slot folder or its sandbox.toml (full path)</label><input class="in full" id="ap-import" placeholder="/home/you/my-slot">`
-      : `<label class="f" for="ap-repo">Git repo (full path on this machine)</label><input class="in full" id="ap-repo" placeholder="/home/you/code/my-app">
+      <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Into workspace'], ['import', 'Import from slot']].map(([k, l]) => `<button type="button" aria-pressed="${a.kind === k}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.cmws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
+      ${a.kind === 'import' ? `<p class="t2">Crowmark only reads it, and makes a new project in <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span>.</p>
+        <label class="f" for="ap-import">Slot folder or sandbox.toml (full path)</label><input class="in full" id="ap-import" placeholder="/home/you/my-slot">`
+      : `<label class="f" for="ap-repo">Git repo (full path)</label><input class="in full" id="ap-repo" placeholder="/home/you/code/my-app">
         <label class="f" for="ap-name">Name (optional)</label><input class="in full" id="ap-name" placeholder="my-app">
-        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace (cloned into each of its crows)</label><select class="sel" id="ap-ws">${wsOpts}</select>`
+        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace</label><select class="sel" id="ap-ws">${wsOpts}</select>`
         : `<label class="f" for="ap-mem">Sandbox memory</label><select class="sel" id="ap-mem">${['4g', '6g', '8g', '12g', '16g'].map(m => `<option>${m}</option>`).join('')}</select>
-        <p class="t2">Creates <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span>, clones the repo there and starts a sandbox. Cards get their own worktrees and branches in it.</p>`}`}
+        <p class="t2">Creates <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span> with its own sandbox.</p>`}`}
       ${a.log ? `<pre class="pre" id="add-log">${E(a.log.join('\n'))}</pre>` : ''}
-      ${a.skipped && a.skipped.length ? `<div class="warn" id="add-skipped"><b>Skipped ${a.skipped.length} project(s) that can't be cloned</b> (not in the new workspace):
+      ${a.skipped && a.skipped.length ? `<div class="warn" id="add-skipped"><b>Skipped ${a.skipped.length} project(s)</b>:
         <ul>${a.skipped.map(p => `<li><b>${E(p.name)}</b>: ${E(p.reason)}<br><span class="t2">To add it: ${E(p.fix)}</span></li>`).join('')}</ul></div>` : ''}
       ${a.warnings && a.warnings.length ? `<div class="note" id="add-warnings">${a.warnings.map(w => E(w)).join('<br>')}</div>` : ''}
       ${a.error ? `<div class="warn" id="add-error" style="white-space:pre-wrap">${E(a.error)}</div>` : ''}
-      <div class="row" style="margin-top:12px"><span class="sp"></span><button class="btn quiet" type="button" data-act="add-close">Close</button><button class="btn pri" type="button" data-act="add-go" id="add-go" ${S.busy ? 'disabled' : ''}>${S.busy === 'add' ? 'Adding\u2026 (a sandbox can take a minute)' : 'Add'}</button></div>`;
+      <div class="row" style="margin-top:12px"><span class="sp"></span><button class="btn quiet" type="button" data-act="add-close">Close</button><button class="btn pri" type="button" data-act="add-go" id="add-go" ${S.busy ? 'disabled' : ''}>${S.busy === 'add' ? 'Adding\u2026 (up to a minute)' : 'Add'}</button></div>`;
   }
 
   // ── actions ───────────────────────────────────────────────────────────
@@ -1149,11 +1107,11 @@
     project: el => { S.pid = el.value; lsSet('cm-project', S.pid); S.sel = null; S.drawer = null; S.panes = []; loadCards().then(render); },
     theme: el => { S.theme = el.dataset.v; lsSet('cm-theme', S.theme === 'system' ? null : S.theme); render(); },
     cap: el => act('cap', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/mode_cap`, { mode_cap: el.value }), 'Mode cap saved').catch(() => {}),
-    maxsbx: el => act('maxsbx', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/max_sandboxes`, { max_sandboxes: +el.dataset.v }), `Up to ${el.dataset.v} sandbox${el.dataset.v === '1' ? '' : 'es'} in this crow`).catch(() => {}),
+    maxsbx: el => act('maxsbx', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/max_sandboxes`, { max_sandboxes: +el.dataset.v }), `Max sandboxes: ${el.dataset.v}`).catch(() => {}),
     pull: el => act('pull', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/pull`), r => r.results.map(x => `${x.project}: ${x.message}`).join(' \u00b7 ')).catch(() => {}),
-    stop: el => { if (confirm('Stop this crow\'s sandboxes? Sessions you opened in them stop too. Its cards wait until you start it again.')) act('stop', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/stop`), 'Sandboxes stopped').catch(() => {}); },
-    start: el => act('start', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/start`), 'Started: its cards carry on').catch(() => {}),
-    pause: () => act('pause', () => call('POST', '/api/cm/dispatch/pause'), 'Dispatch paused: nothing new starts').catch(() => {}),
+    stop: el => { if (confirm('Stop this crow\'s sandboxes? Your sessions in them stop too.')) act('stop', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/stop`), 'Sandboxes stopped').catch(() => {}); },
+    start: el => act('start', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/start`), 'Started').catch(() => {}),
+    pause: () => act('pause', () => call('POST', '/api/cm/dispatch/pause'), 'Dispatch paused').catch(() => {}),
     resume: () => act('resume', () => call('POST', '/api/cm/dispatch/resume'), 'Dispatch resumed').catch(() => {}),
     signout: () => call('DELETE', '/api/session').finally(() => location.reload()),
     'add-open': () => { S.adding = { kind: 'new' }; addDialog(); $('#add').showModal(); },
@@ -1205,7 +1163,7 @@
     },
     'ce-save': () => act('ce', () => call('PUT', '/api/tasks/' + tid(), { title: $('#ce-title').value, body: $('#ce-body').value, plan_model: $('#ce-model').value || null }), 'Saved').then(clearDrafts('ce-title', 'ce-body', 'ce-model')).catch(() => {}),
     'ce-delete': () => { if (confirm('Delete this card?')) act('del', () => call('DELETE', '/api/tasks/' + tid()), 'Deleted').then(() => closeDrawer()).catch(() => {}); },
-    move: el => act('move', () => call('PUT', '/api/tasks/' + tid(), { column: el.dataset.col }), 'Moved to To do: planning starts when there\'s room').catch(() => {}),
+    move: el => act('move', () => call('PUT', '/api/tasks/' + tid(), { column: el.dataset.col }), 'Moved to To do').catch(() => {}),
     mode: el => {
       setDraft('mode', el.dataset.v);
       $$('[data-act=mode]').forEach(b => { if (b.getAttribute('role') === 'radio') b.setAttribute('aria-checked', String(b.dataset.v === el.dataset.v)); else b.setAttribute('aria-pressed', String(b.dataset.v === el.dataset.v)); });
@@ -1227,14 +1185,14 @@
       act('reject', () => call('POST', `/api/cm/tasks/${tid()}/reject`, { feedback: fb }), 'Sent back to the planner').then(clearDrafts('feedback', ...APPROVAL)).catch(() => {});
     },
     retry: () => act('retry', () => call('POST', `/api/cm/tasks/${tid()}/retry`), 'Queued again').catch(() => {}),
-    cancel: el => { if (confirm('Cancel this card? Its run stops and the card goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
+    cancel: el => { if (confirm('Cancel this card? It goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
     answer: () => {
       const add = { turns: num('#add-turns'), minutes: num('#add-min'), dollars: num('#add-usd') };
       const text = ($('#answer') || {}).value ?? draft('answer');
       const body = { text, ...(add.turns || add.minutes || add.dollars ? { add_budget: add } : {}) };
-      act('answer', () => call('POST', `/api/cm/tasks/${tid()}/answer`, body), 'Answered: it carries on').then(clearDrafts('answer', 'add-turns', 'add-min', 'add-usd')).catch(() => {});
+      act('answer', () => call('POST', `/api/cm/tasks/${tid()}/answer`, body), 'Answered').then(clearDrafts('answer', 'add-turns', 'add-min', 'add-usd')).catch(() => {});
     },
-    takeover: el => { const card = (el.dataset.id) || S.sel; act('takeover', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/takeover`), r => r.pending ? 'You take over when the current run finishes' : 'Session opened').then(r => { if (r && !r.pending) { showSess('t:' + card); render(); } }).catch(() => {}); },
+    takeover: el => { const card = (el.dataset.id) || S.sel; act('takeover', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/takeover`), r => r.pending ? 'Taking over after this run' : 'Session opened').then(r => { if (r && !r.pending) { showSess('t:' + card); render(); } }).catch(() => {}); },
     finish: el => act('finish', () => call('POST', `/api/cm/tasks/${tid()}/finish`, { outcome: el.dataset.outcome }), el.dataset.outcome === 'done' ? 'Done' : 'Marked failed').catch(() => {}),
     reopen: () => { const card = S.sel; act('reopen', () => call('POST', `/api/cm/tasks/${tid()}/reopen`), 'Session reopened').then(() => { showSess('t:' + card); render(); }).catch(() => {}); },
     'open-term': el => {

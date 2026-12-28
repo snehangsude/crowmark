@@ -75,11 +75,11 @@ didn't make is never touched: you get "already exists".
 ## A card stays in To do
 
 The reason is shown under the card on the board, and in the card's
-**Activity** ("Waiting to plan: …"). `crowmark status` prints it too.
+**Your call** bar ("Waiting: …"). `crowmark status` prints it too.
 
 - **sandbox stopped**: someone pressed Stop on its crow. Press **Start**
   on the crow in the Fleet column, or `crowmark start-sandbox <workspace>`.
-- **dispatch is paused**: press **Resume dispatch** above the board (or
+- **dispatch is paused**: press **Resume** above the board (or
   Resume in the Fleet column). The master agent can pause it too; its page
   (Fleet → Master agent → Open) says why.
 - **sessions already running** / **one more session would use about N GB**
@@ -125,7 +125,7 @@ Its **Activity** shows what the planner did, and **Details** lists every
 step of the log, with the error (`plan.failed`). Common causes:
 the planning run timed out or hit its cost cap (`plan_minutes`,
 `plan_dollars` in crowmark.toml), Claude Code in the sandbox couldn't run,
-or the reply had no plan in it. **Retry (plan again)** starts over. Full
+or the reply had no plan in it. **Plan again** starts over. Full
 transcripts of every run are in the project folder's `runs/`.
 
 ## A session's pane shows a text view instead of a terminal

@@ -78,6 +78,15 @@ target_triple() {
     esac
 }
 
+platform_name() {
+    case "$1" in
+        *-apple-darwin) echo macOS ;;
+        x86_64-*-linux-*) echo "Linux x64" ;;
+        aarch64-*-linux-*) echo "Linux arm64" ;;
+        *) echo "$1" ;;
+    esac
+}
+
 main() {
     releases=${CROWMARK_RELEASES_URL:-https://github.com/snehangsude/crowmark/releases}
     dir=${CROWMARK_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
@@ -106,10 +115,16 @@ main() {
     trap 'exit 130' INT TERM
 
     say "Downloading Crowmark $tag for $target"
-    fetch "$releases/download/$tag/$asset" "$tmp/$asset" || die "download failed: $releases/download/$tag/$asset"
-    fetch "$releases/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $releases/download/$tag/SHA256SUMS"
-
+    fetch "$releases/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" ||
+        die "download failed: $releases/download/$tag/SHA256SUMS (is there a release $tag?)"
     want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS")
+    if [ -n "$want" ]; then
+        fetch "$releases/download/$tag/$asset" "$tmp/$asset" || die "download failed: $releases/download/$tag/$asset"
+    elif ! fetch "$releases/download/$tag/$asset" "$tmp/$asset" 2>/dev/null; then
+        # SHA256SUMS lists what the release has attached. The macOS build is
+        # attached after the others, sometimes much later.
+        die "the $(platform_name "$target") build for $tag isn't attached to the release yet ($releases/tag/$tag); try again later, or build from source"
+    fi
     [ -n "$want" ] || die "$asset isn't listed in SHA256SUMS; not installing it"
     got=$(sha256 "$tmp/$asset")
     if [ "$got" != "$want" ]; then

@@ -54,13 +54,15 @@ def archive(tag: str) -> bytes:
 release: dict = {}
 
 
-def publish(tag: str, tamper: bool = False, list_it: bool = True):
+def publish(tag: str, tamper: bool = False, list_it: bool = True, attach: bool = True):
+    """attach=False: a release that doesn't have this platform's archive yet
+    (as when the macOS build is still to come): neither attached nor listed."""
     asset = f"crowmark-{tag}-{target()}.tar.gz"
     data = archive(tag)
-    sums = f"{hashlib.sha256(b'other' if tamper else data).hexdigest()}  {asset}\n" if list_it else ""
+    sums = f"{hashlib.sha256(b'other' if tamper else data).hexdigest()}  {asset}\n" if list_it and attach else ""
     sums += f"{'0' * 64}  crowmark-{tag}-x86_64-pc-windows-msvc.zip\n"
     release["latest"] = tag
-    release[tag] = {asset: data, "SHA256SUMS": sums.encode()}
+    release[tag] = {"SHA256SUMS": sums.encode(), **({asset: data} if attach else {})}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -92,6 +94,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{server.server_address[1]}/r/releases"
+
+
+def platform_name() -> str:
+    return {"aarch64-apple-darwin": "macOS", "x86_64-unknown-linux-gnu": "Linux x64",
+            "aarch64-unknown-linux-gnu": "Linux arm64"}[target()]
 
 
 def run(shell: str, home: Path, **env):
@@ -140,8 +147,24 @@ def check(shell: str):
     r = run(shell, home)
     assert r.returncode != 0 and "isn't listed in SHA256SUMS" in r.stderr, r.stdout + r.stderr
 
+    # The release is out but this platform's archive isn't attached yet: said
+    # so, not "no release" or a bare download failure; the old one stays.
+    publish("v0.4.0", attach=False)
+    for env in ({}, {"CROWMARK_VERSION": "v0.4.0"}):
+        r = run(shell, home, **env)
+        assert r.returncode != 0, r.stdout + r.stderr
+        assert f"the {platform_name()} build for v0.4.0 isn't attached to the release yet" in r.stderr, r.stderr
+        assert "try again later, or build from source" in r.stderr and "none published yet" not in r.stderr, r.stderr
+    assert subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip() == "crowmark 0.2.0"
+    # Listed in SHA256SUMS but the download fails: a plain download failure.
+    publish("v0.4.1")
+    del release["v0.4.1"][f"crowmark-v0.4.1-{target()}.tar.gz"]
+    r = run(shell, home)
+    assert r.returncode != 0 and "download failed" in r.stderr and "isn't attached" not in r.stderr, r.stderr
+
+    # No such release at all.
     r = run(shell, home, CROWMARK_VERSION="v9.9.9")
-    assert r.returncode != 0 and "download failed" in r.stderr, r.stderr
+    assert r.returncode != 0 and "download failed" in r.stderr and "is there a release v9.9.9" in r.stderr, r.stderr
     r = run(shell, home, CROWMARK_VERSION="latest")
     assert r.returncode != 0 and "should look like v0.1.0" in r.stderr, r.stderr
     r = run(shell, home, CROWMARK_VERSION="v1/../x")

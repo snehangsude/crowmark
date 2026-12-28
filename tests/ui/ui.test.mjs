@@ -20,7 +20,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];
 const external = [];
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)/.test(m.text())) errors.push('console: ' + m.text()); });
+// 4xx answers are shown as toasts; a terminal whose session ended just before it connected is refused (409) and the pane says so.
+page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)|Unexpected response code: 409/.test(m.text())) errors.push('console: ' + m.text()); });
 page.on('request', r => { const u = new URL(r.url()); if (!['127.0.0.1', 'localhost'].includes(u.hostname) && u.protocol.startsWith('http')) external.push(r.url()); });
 page.on('dialog', d => d.accept());
 
@@ -43,6 +44,7 @@ const open = async id => {
 };
 const sub = async name => { await page.click(`#drawer #tab-${name}`); };
 const pane = id => `#sess .pane[data-task="${id}"]`;
+const newCardForm = async () => { if (await page.locator('#close-drawer').count()) await page.click('#close-drawer'); await page.click('#board .lane[data-col=backlog] [data-act=nc-open]'); await page.waitForSelector('#nc-title'); };
 const toastHas = async re => { await page.waitForFunction(r => new RegExp(r).test(document.querySelector('#toast').textContent), re.source, { timeout: 10000 }); return true; };
 
 // ── sign in ───────────────────────────────────────────────
@@ -95,7 +97,7 @@ await step('board', async () => {
 });
 
 await step('new card with a plan model', async () => {
-  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
+  await newCardForm();
   await page.fill('#nc-title', '[m] UI made this');
   await page.fill('#nc-body', 'Make the **thing** work');
   await page.selectOption('#nc-model', 'claude-fable-5-2');
@@ -114,7 +116,7 @@ await step('new card with a plan model', async () => {
 });
 
 await step('edit a card', async () => {
-  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
+  await newCardForm();
   await page.fill('#nc-title', 'Edit me');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
@@ -134,7 +136,7 @@ await step('edit a card', async () => {
 });
 
 await step('drag a card', async () => {
-  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
+  await newCardForm();
   await page.fill('#nc-title', 'Drag me');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
@@ -148,7 +150,7 @@ await step('drag a card', async () => {
 await step('a live update mid-drag keeps the drag', async () => {
   // Start a drag, let a refresh land (as live events do), then drop: the card
   // being dragged must not be redrawn away, and the drop must still move it.
-  await page.click('#board .lane[data-col=backlog] [data-act=nc-open]');
+  await newCardForm();
   await page.fill('#nc-title', 'Drag through an update');
   await page.click('[data-act=nc-save]');
   await page.waitForSelector('#ce-title');
@@ -390,6 +392,7 @@ await step('transcript', async () => {
   check('no Open in terminal without a live session', await page.locator('#open-term').count() === 0);
   await sub('activity');
   await page.waitForSelector('#feed .ev.say');
+  await page.waitForFunction(() => !/Loading/.test(document.querySelector('#feed').textContent), null, { timeout: 10000 });
   const n = await page.locator('#feed .ev').count();
   const txt = await page.textContent('#feed');
   check('the activity reads as rows: runs, messages, checks, review', n >= 6 && /Planner/.test(txt) && /Checks passed/.test(txt) && /Reviewer/.test(txt), txt.slice(0, 300));

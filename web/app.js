@@ -236,7 +236,8 @@
   }
 
   // ── render ────────────────────────────────────────────────────────────
-  function editing(root) { const a = document.activeElement; return a && root && root.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); }
+  // Typing in a field (or a terminal) holds off redrawing its column; a ticked box doesn't.
+  function editing(root) { const a = document.activeElement; return !!(a && root && root.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && !/^(checkbox|radio|button)$/.test(a.type)); }
   const dirty = { fleet: false, board: false, sess: false };
   // Scrolled boxes keep their place through a redraw; data-stick ones follow the end.
   function keepScroll(root, fn) {
@@ -337,7 +338,7 @@
     const capCtl = w.from_config ? `<span class="mono">${E(w.mode_cap)}</span>` : `<select class="sel sm" data-act="cap" data-ws="${A(w.id)}" aria-label="Mode cap of ${A(w.id)}">${['manual', 'assisted', 'auto'].map(m => `<option ${m === w.mode_cap ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
     const mx = typeof sw.max_sandboxes === 'number' ? sw.max_sandboxes : null;
     const cfg = w.from_config || sw.from_config;
-    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${tip('maxsbx')}<span class="mu">set in crowmark.toml \u00b7 ${agents.length} now</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${tip('maxsbx')}<span class="mu">(${agents.length} now)</span></div>`;
+    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${tip('maxsbx')}<span class="mu">set in crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${tip('maxsbx')}<span class="mu">(${agents.length} now)</span></div>`;
     return `<section class="crow" aria-label="Crow ${A(w.crow)}" data-ws="${A(w.id)}">
       <div class="crowhead"><span class="nm">Crow ${E(w.crow)}</span>${first ? tip('crow') : ''}<span class="sp"></span>
         <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos in crow ${A(w.crow)}">${ICON.sync} Update</button>${first ? tip('update') : ''}
@@ -443,7 +444,7 @@
         ${S.sy.sbx_error ? `<div class="errbar" id="sbx-notice"><b>sbx needs a restart.</b><span>${E(S.sy.sbx_error)}</span></div>` : ''}
         ${S.sy.dispatch_error ? `<div class="errbar"><b>Dispatcher error.</b><span>${E(S.sy.dispatch_error)}</span></div>` : ''}
         ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Dispatch paused. Nothing new starts; the sessions already running carry on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume dispatch</button></div>` : ''}
-        ${nl.length ? `<div class="needs" aria-label="Needs you"><span class="lb">Needs you</span>${tip('needs')}${nl.map(({ t, a }) => `<button class="nchip" type="button" data-act="select" data-id="${A(t.id)}"><span class="a">${E(a)}</span><span>${E(sid(t.id))} ${E(t.title)}</span><span class="w">${E(relS(t.updated_at))}</span></button>`).join('')}</div>` : ''}
+        ${nl.length ? `<div class="needs" aria-label="Needs you"><span class="lb">Needs you</span>${tip('needs')}${(S.needsAll ? nl : nl.slice(0, 6)).map(({ t, a }) => `<button class="nchip" type="button" data-act="select" data-id="${A(t.id)}"><span class="a">${E(a)}</span><span>${E(sid(t.id))} ${E(t.title)}</span><span class="w">${E(relS(t.updated_at))}</span></button>`).join('')}${nl.length > 6 ? `<button class="btn sm quiet" type="button" data-act="needs-all" id="needs-more">${S.needsAll ? 'Fewer' : `+${nl.length - 6} more`}</button>` : ''}</div>` : ''}
         <div class="phonecols" role="tablist" aria-label="Columns">${COLS.map(([k, n]) => `<button class="tab" role="tab" type="button" data-act="pcol" data-v="${k}" aria-selected="${S.pcol === k}">${E(n)} <span class="ct">${S.cards.filter(c => c.column === k).length}</span></button>`).join('')}</div>
         <div class="lanes" id="lanes" style="grid-template-columns:${COLS.map(([k]) => minL.includes(k) ? '44px' : 'minmax(176px,1fr)').join(' ')}">${lanes}</div></div>
         ${open ? (S.drawer === 'master' ? masterHTML() : cardDrawer()) : ''}`;
@@ -1018,7 +1019,7 @@
             <input class="in send" type="text" data-draft="send-${A(t.id)}" data-id="${A(t.id)}" aria-label="Type to the session" placeholder="Type here \u00b7 Send presses Enter" value="${A(S.draft['|send-' + t.id] || '')}"><button class="btn sm pri" type="button" data-act="send" data-id="${A(t.id)}">Send</button></div>`;
         } else {
           body = `<div class="term-slot" data-id="${A(t.id)}"></div>`;
-          foot = `<div class="pfoot"><span class="txt">Click the terminal to type; click outside it to leave.</span>${termCmdView(t.id, false)}</div>`;
+          foot = `<div class="pfoot"><span class="txt">Click the terminal to type; click outside it to leave.</span>${S.sel === t.id ? '' : termCmdView(t.id, false)}</div>`;
         }
       }
     } else if (headless) {
@@ -1163,6 +1164,7 @@
         .then(r => { Object.assign(S.adding, { log: r.log, skipped: r.skipped || [], warnings: r.warnings || [], done: true }); addDialog(); })
         .catch(e => { if (S.adding) { S.adding.error = e.message; addDialog(); } });
     },
+    'needs-all': () => { S.needsAll = !S.needsAll; renderBoard(); },
     jump: () => { const n = needList()[0]; if (n) select(n.t.id); },
     master: () => { S.drawer = 'master'; S.sel = null; S.task = null; S.ptab = 'board'; S.sfocus = false; render(); loadMaster().then(renderBoard).catch(() => {}); },
     sub: el => { S.sub = el.dataset.sub; S.subPicked = true; renderBoard(); refreshTask().then(renderBoard); },
@@ -1302,7 +1304,10 @@
     const cid = e.dataTransfer.getData('text/plain'); const c = S.cards.find(x => x.id === cid);
     if (c && c.column !== col.dataset.col) call('PUT', '/api/tasks/' + encodeURIComponent(cid), { column: col.dataset.col }).then(() => refresh(true)).catch(err => toast(err.message));
   });
-  addEventListener('resize', () => { clearTimeout(window.__cmRs); window.__cmRs = setTimeout(render, 120); });
+  // Folding the side columns by hand holds until the window crosses a size step.
+  const wcat = () => innerWidth <= 700 ? 0 : innerWidth < 960 ? 1 : innerWidth < 1180 ? 2 : 3;
+  let lastCat = wcat();
+  addEventListener('resize', () => { clearTimeout(window.__cmRs); window.__cmRs = setTimeout(() => { if (wcat() !== lastCat) { lastCat = wcat(); S.lcol = S.rcol = null; } render(); }, 120); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => render());
   window.CM = { select, refresh: () => refresh(true), state: S, termText, term: id => (id ? TT.get(id) : [...TT.values()].find(x => x.term)), showSess: k => { showSess(k); render(); } };
 

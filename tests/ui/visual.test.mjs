@@ -203,7 +203,7 @@ for (const vp of VIEWPORTS) {
       const page = await ctx.newPage();
       const errors = [], external = [];
       page.on('pageerror', e => errors.push(e.message));
-      page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)/.test(m.text())) errors.push(m.text()); });
+      page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)|Unexpected response code: 409/.test(m.text())) errors.push(m.text()); });
       page.on('request', r => { const u = new URL(r.url()); if (!['127.0.0.1', 'localhost'].includes(u.hostname) && /^(https?|wss?):$/.test(u.protocol)) external.push(r.url()); });
       if (spec.aug) await page.route('**/api/cm/state', async route => { const res = await route.fetch(); const j = await res.json(); for (const a of spec.aug) AUG[a](j); await route.fulfill({ response: res, json: j }); });
       try {

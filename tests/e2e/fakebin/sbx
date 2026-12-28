@@ -16,13 +16,39 @@ with open(state / "calls.jsonl", "a") as f:
 def save():
     db.write_text(json.dumps(boxes))
 
+def claude_procs(name, box):
+    """Claude processes "inside the sandbox" as `pid<TAB>ppid<TAB>cwd`: the test
+    sets them (real processes here aren't the sandbox's). claude_procs-<name>
+    lists them; else claude_count-<name> (or claude_count) says how many, all
+    in the sandbox's folder."""
+    f = state / f"claude_procs-{name}"
+    if f.exists():
+        return [l for l in f.read_text().splitlines() if l.strip()]
+    f = state / f"claude_count-{name}"
+    f = f if f.exists() else state / "claude_count"
+    n = int(f.read_text().strip() or 0) if f.exists() else 0
+    return [f"{1000 + i}\t1\t{box['workspace']}" for i in range(n)]
+
+
 def shell(name, cmd, stdin_ok, tty=False):
     box = boxes[name]
     if cmd.startswith("pgrep -xc claude"):
-        # Sessions "inside the sandbox": the test sets this (real processes here aren't the sandbox's).
-        f = state / f"claude_count-{name}"
-        f = f if f.exists() else state / "claude_count"
-        print(f.read_text().strip() if f.exists() else "0"); sys.exit(0)
+        print(len(claude_procs(name, box))); sys.exit(0)
+    if cmd.startswith(": crowmark-sample"):
+        # Crowmark's usage sample (src/usage.rs): plausible numbers, and the
+        # claude processes above. usage-<name> may hold "cpu_busy mem_used_kb".
+        busy, used = 25, 1572864
+        u = state / f"usage-{name}"
+        if u.exists():
+            busy, used = (int(x) for x in u.read_text().split())
+        print("@stat\ncpu  1000 0 1000 8000 0 0 0 0 0 0")
+        print(f"cpu  {1000 + busy} 0 1000 {8000 + 100 - busy} 0 0 0 0 0 0")
+        print(f"@mem\nMemTotal:        4194304 kB\nMemFree:          100000 kB\nMemAvailable:    {4194304 - used} kB")
+        print("@ours")
+        print("@procs")
+        for l in claude_procs(name, box):
+            print(l)
+        sys.exit(0)
     # A slow in-sandbox kill (as on a loaded CI machine): the test turns it on
     # to make a cancelled run's cleanup land after Stop sandbox.
     delay = state / "kill_delay"

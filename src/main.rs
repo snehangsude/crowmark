@@ -365,8 +365,24 @@ fn status(c: &Client) {
     for w in p["workspaces"].as_array().into_iter().flatten() {
         println!("{}  (crow {}, cap {}, {}){}", w["id"].as_str().unwrap_or(""), w["crow"], w["mode_cap"].as_str().unwrap_or(""), w["root"].as_str().unwrap_or(""),
             if w["held"] == true { "  sandbox stopped: `crowmark start-sandbox` to continue" } else { "" });
+        if w["max_sandboxes"].as_u64().unwrap_or(1) > 1 || w["growing"] == true {
+            println!("  up to {} agent sandboxes{}", w["max_sandboxes"], if w["growing"] == true { " (making another…)" } else { "" });
+        }
         for a in w["agents"].as_array().into_iter().flatten() {
-            println!("  sandbox {:<24} {:<10} {} of ours, {} others", a["sandbox"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""), a["running"], a["external"]);
+            let usage = match (a["cpu_pct"].as_f64(), a["mem_used_gb"].as_f64(), a["mem_total_gb"].as_f64()) {
+                (Some(c), Some(u), Some(t)) => format!(", cpu {c:.0}%, mem {u:.1}/{t:.1} GB"),
+                _ => String::new(),
+            };
+            println!("  sandbox {:<24} {:<10} {} of ours, {} others{usage}{}", a["sandbox"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""), a["running"], a["external"],
+                if a["auto"] == true { " (made by Crowmark)" } else { "" });
+            for x in a["sessions"].as_array().into_iter().flatten() {
+                let what = match (x["task"].as_str(), x["title"].as_str()) {
+                    (Some(id), Some(t)) => format!("{id} {t}"),
+                    _ => String::new(),
+                };
+                println!("    {:<12} {:<10} {}{}", x["kind"].as_str().unwrap_or(""), x["stage"].as_str().unwrap_or(""), what,
+                    x["folder"].as_str().map(|f| format!("  in {f}")).unwrap_or_default());
+            }
         }
         for r in w["projects"].as_array().into_iter().flatten() {
             println!("  project {:<24} on {} (cards start from {})", r["name"].as_str().unwrap_or(""), r["branch"].as_str().unwrap_or("?"), r["base"].as_str().unwrap_or("?"));

@@ -489,8 +489,10 @@ impl App {
         // A cancelled run may still be stopping its process inside the
         // sandbox; that would start the sandbox again after we stop it.
         // Wait until every run of this workspace has finished.
+        // So must a usage sample (`sample_agents`) being taken in one of them.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while self.runs_in_flight(ws_id) > 0 {
+        let sandboxes: Vec<String> = self.agents_of(&ws).into_iter().map(|a| a.sandbox).collect();
+        while self.runs_in_flight(ws_id) > 0 || self.sampling_any(&sandboxes) {
             if std::time::Instant::now() > deadline {
                 if !was_held {
                     self.record(None, "workspace.released", "crowmark", json!({"workspace": ws_id, "reason": "runs still stopping"})).map_err(ApiError::Internal)?;
@@ -540,9 +542,7 @@ impl App {
         for ws in self.workspaces() {
             let agents: Vec<Value> = {
                 let st = self.state.lock().unwrap();
-                self.agents_of(&ws).iter().map(|a| json!({
-                    "n": a.n, "sandbox": a.sandbox, "status": a.status, "running": st.running_on(&a.sandbox), "external": self.external_cached(&a.sandbox),
-                })).collect()
+                self.agents_of(&ws).iter().map(|a| self.agent_view(&ws, a, &st)).collect()
             };
             let ws2 = ws.clone();
             let repos = tokio::task::spawn_blocking(move || {
@@ -562,7 +562,7 @@ impl App {
                 "id": ws.id, "root": ws.root, "crow": ws.crow, "mode_cap": ws.mode_cap, "imported_from": ws.imported_from,
                 "from_config": self.cfg.workspaces.iter().any(|w| w.id == ws.id),
                 "memory": ws.memory, "agents": agents, "projects": repos,
-                "running": running, "held": held,
+                "running": running, "held": held, "max_sandboxes": ws.max_sandboxes, "growing": self.growing(&ws.id).is_some(),
             }));
         }
         json!({"workspaces": out, "projects_dir": self.cfg.defaults.projects_dir})

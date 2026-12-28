@@ -11,7 +11,7 @@
 //!   → assisted / auto: headless steps in `auto.rs` (questions → Needs You, checks, review → Ready)
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,6 +28,7 @@ use crate::board::Board;
 use crate::runner;
 use crate::state::{State, Status, Task};
 use crate::term::Terminals;
+use crate::usage::{self, Sample};
 
 /// Why an approval was refused or withdrawn: you dragged the card out of To do.
 const MOVED_ON_BOARD: &str = "the card was moved on the board";
@@ -67,6 +68,18 @@ pub struct App {
     pub(crate) cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// sandbox → (when counted, Claude sessions in it we didn't start).
     external: Mutex<HashMap<String, (Instant, usize)>>,
+    /// sandbox → (when, rfc3339, its last sample; None if sampling failed). See `usage`.
+    samples: Mutex<HashMap<String, (Instant, String, Option<Sample>)>>,
+    /// Sandboxes being sampled right now (one sample at a time each).
+    sampling: Mutex<HashSet<String>>,
+    /// Sandboxes being stopped for idleness right now: no card is sent there.
+    stopping: Mutex<HashSet<String>>,
+    /// Extra sandboxes idle since (instant, rfc3339).
+    idle: Mutex<HashMap<String, (Instant, String)>>,
+    /// workspace → the agent sandbox being made for it (at most one per crow).
+    growing: Mutex<HashMap<String, String>>,
+    /// workspace → (when, why) making one last failed: not tried again for a while.
+    grow_failed: Mutex<HashMap<String, (Instant, String)>>,
     /// Serialises changes to the workspace list (add project, mode cap).
     pub(crate) ws_edit: tokio::sync::Mutex<()>,
     /// workspace/tree → held while a card's worktree is made or removed, so
@@ -107,6 +120,8 @@ impl App {
             journal, state: Mutex::new(state), board: BoardLink(board), wake: Notify::new(), ws_edit: tokio::sync::Mutex::new(()),
             tree_locks: Mutex::new(HashMap::new()),
             cursor: AtomicU64::new(cursor), cursor_path, cancels: Mutex::new(HashMap::new()), external: Mutex::new(HashMap::new()),
+            samples: Mutex::new(HashMap::new()), sampling: Mutex::new(HashSet::new()), stopping: Mutex::new(HashSet::new()),
+            idle: Mutex::new(HashMap::new()), growing: Mutex::new(HashMap::new()), grow_failed: Mutex::new(HashMap::new()),
             last_poll_error: Mutex::new(None),
             sbx_error: Mutex::new(None),
             term: Terminals::default(),
@@ -192,6 +207,12 @@ impl App {
         let mut agents = self.agents_of(ws);
         if agents.is_empty() {
             return Err(format!("{}: no crow.toml, or no sandbox for crow {}", ws.root.display(), ws.crow));
+        }
+        // Not one that's being stopped for idleness this moment.
+        let stopping = self.stopping.lock().unwrap().clone();
+        agents.retain(|a| !stopping.contains(&a.sandbox));
+        if agents.is_empty() {
+            return Err("an idle sandbox is stopping: it's used again in a moment".into());
         }
         let st = self.state.lock().unwrap();
         agents.sort_by_key(|a| (!crate::slot::sbx::status_running(&a.status), st.running_on(&a.sandbox) + self.external_cached(&a.sandbox), a.n));
@@ -407,7 +428,11 @@ impl App {
             let ws_id = t.workspace.clone().unwrap();
             let Some(ws) = self.workspace(&ws_id) else { continue };
             // Stays queued if no agent has room; re-checked when a session ends.
-            let Ok(sandbox) = self.pick_sandbox(&ws) else { continue };
+            // If every one is full, the crow may get another (`max_sandboxes`).
+            let Ok(sandbox) = self.pick_sandbox(&ws) else {
+                self.maybe_grow(&ws);
+                continue;
+            };
             let run_id = runner::new_run_id("plan");
             let model = t.plan_model.clone().unwrap_or_else(|| self.cfg.defaults.models.plan.clone());
             if self.record(Some(&t.id), "plan.started", "crowmark", json!({"run_id": run_id, "model": model, "sandbox": sandbox})).is_err() {
@@ -446,7 +471,16 @@ impl App {
         if t.status == Status::Approved {
             return self.room_on(&ws, &self.sandbox_of(t)?).err();
         }
-        self.pick_sandbox(&ws).err()
+        let why = self.pick_sandbox(&ws).err()?;
+        if self.growing.lock().unwrap().contains_key(&ws.id) {
+            return Some(GROWING.into());
+        }
+        if let Some((at, e)) = self.grow_failed.lock().unwrap().get(&ws.id) {
+            if at.elapsed() < usage::GROW_BACKOFF {
+                return Some(format!("{why}; couldn't make another sandbox: {e}"));
+            }
+        }
+        Some(why)
     }
 
     /// The worktree lock of one card's tree (see `tree_locks`).
@@ -736,25 +770,210 @@ impl App {
         Ok(())
     }
 
-    /// Claude sessions in each agent sandbox that Crowmark didn't start
-    /// (the sessions you open by hand), recounted at most every 15 s.
-    pub async fn count_external(&self, ws: &Workspace) {
-        if !ws.count_external_sessions {
-            return;
-        }
+    /// Sample each running agent sandbox of the workspace (at most every
+    /// `usage::sample_every()`): CPU, memory and its claude processes, in
+    /// one `sbx exec`. From that, the Claude sessions in it that Crowmark
+    /// didn't start (the sessions you open by hand). Never a stopped
+    /// sandbox, nor one of a held workspace: `sbx exec` would start it.
+    pub fn sample_agents(self: &Arc<Self>, ws: &Workspace) {
+        let held = self.state.lock().unwrap().is_held(Some(&ws.id));
         for a in self.agents_of(ws) {
-            let fresh = self.external.lock().unwrap().get(&a.sandbox).map(|(at, _)| at.elapsed() < Duration::from_secs(15)).unwrap_or(false);
-            if fresh || !crate::slot::sbx::status_running(&a.status) {
-                continue; // a stopped sandbox runs nothing; don't wake it to count
+            if held || !crate::slot::sbx::status_running(&a.status) {
+                // A stopped sandbox runs nothing: forget what it ran.
+                self.external.lock().unwrap().remove(&a.sandbox);
+                self.samples.lock().unwrap().remove(&a.sandbox);
+                continue;
             }
-            let sb = a.sandbox.clone();
-            let total = tokio::task::spawn_blocking(move || {
-                let o = crate::slot::sbx::exec(&sb, "pgrep -xc claude || true").ok()?;
-                String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok()
-            }).await.ok().flatten().unwrap_or(0);
-            let ours = self.state.lock().unwrap().running_on(&a.sandbox);
-            self.external.lock().unwrap().insert(a.sandbox.clone(), (Instant::now(), external_count(total, ours)));
+            let fresh = self.samples.lock().unwrap().get(&a.sandbox).map(|(at, _, _)| at.elapsed() < usage::sample_every()).unwrap_or(false);
+            if fresh || self.stopping.lock().unwrap().contains(&a.sandbox) || !self.sampling.lock().unwrap().insert(a.sandbox.clone()) {
+                continue;
+            }
+            let (me, ws) = (self.clone(), ws.clone());
+            tokio::spawn(async move {
+                // Stopped meanwhile (Stop sandbox holds the workspace first)?
+                if !me.state.lock().unwrap().is_held(Some(&ws.id)) {
+                    let sb = a.sandbox.clone();
+                    let sample = tokio::task::spawn_blocking(move || {
+                        let (o, _) = crate::slot::sbx::exec_capped(&sb, usage::SAMPLE_SCRIPT, usage::SAMPLE_CAP, false).ok()?;
+                        o.status.success().then(|| usage::parse_sample(&String::from_utf8_lossy(&o.stdout)))
+                    }).await.ok().flatten();
+                    let ours = me.state.lock().unwrap().running_on(&a.sandbox);
+                    let ext = sample.as_ref().map(|s| visible_external(s, ours)).unwrap_or(0);
+                    let counted = if ws.count_external_sessions { ext } else { 0 };
+                    me.external.lock().unwrap().insert(a.sandbox.clone(), (Instant::now(), counted));
+                    me.samples.lock().unwrap().insert(a.sandbox.clone(), (Instant::now(), crate::journal::now_rfc3339(), sample));
+                }
+                me.sampling.lock().unwrap().remove(&a.sandbox);
+            });
         }
+    }
+
+    /// Is a sample of any of these sandboxes being taken right now?
+    pub(crate) fn sampling_any(&self, sandboxes: &[String]) -> bool {
+        let s = self.sampling.lock().unwrap();
+        sandboxes.iter().any(|x| s.contains(x))
+    }
+
+    /// A queued card found no room: make the crow another agent sandbox if
+    /// every one it has is full and it may have more (see `usage::grow`).
+    fn maybe_grow(self: &Arc<Self>, ws: &Workspace) {
+        let listed = self.agents.lock().unwrap().get(&ws.id).map(|(_, a)| a.clone());
+        let agents = listed.clone().unwrap_or_default();
+        let stopping = self.stopping.lock().unwrap().clone();
+        let check = {
+            let st = self.state.lock().unwrap();
+            usage::GrowCheck {
+                max_sandboxes: ws.max_sandboxes,
+                existing: agents.iter().map(|a| a.n).collect(),
+                all_full: !agents.is_empty() && agents.iter().all(|a| !stopping.contains(&a.sandbox)
+                    && matches!(admit(&ws.memory, st.running_on(&a.sandbox), self.external_cached(&a.sandbox)), Admit::No { .. })),
+                held: st.is_held(Some(&ws.id)),
+                paused: st.paused,
+                listing_unsure: listed.is_none() || self.sbx_error.lock().unwrap().is_some(),
+                in_flight: self.growing.lock().unwrap().contains_key(&ws.id),
+                backing_off: self.grow_failed.lock().unwrap().get(&ws.id).is_some_and(|(at, _)| at.elapsed() < usage::GROW_BACKOFF),
+            }
+        };
+        let Some(n) = usage::grow(&check) else { return };
+        let Ok(cfg) = crate::slot::config::SlotConfig::load(&ws.root) else { return };
+        let name = crate::slot::paths::sandbox_name(&cfg.prefix, ws.crow, n);
+        {
+            let mut g = self.growing.lock().unwrap();
+            if g.contains_key(&ws.id) {
+                return;
+            }
+            g.insert(ws.id.clone(), name.clone());
+        }
+        let _ = self.live.send(json!({"kind": "workspaces"}));
+        let (me, ws) = (self.clone(), ws.clone());
+        tokio::spawn(async move {
+            test_hold("grow").await;
+            let (root, crow) = (ws.root.clone(), ws.crow);
+            let made = tokio::task::spawn_blocking(move || crate::slot::ops::create_agent(&root, &cfg, crow, n, &mut |_| {}))
+                .await.unwrap_or_else(|e| Err(e.to_string()));
+            match made {
+                Ok(sb) => {
+                    me.grow_failed.lock().unwrap().remove(&ws.id);
+                    let _ = me.record(None, "sandbox.created", "crowmark", json!({
+                        "workspace": ws.id, "sandbox": sb, "n": n, "auto": true, "reason": "every agent sandbox was full and a card was waiting",
+                    }));
+                    // You stopped the workspace's sandboxes while it was made: this one too.
+                    if me.state.lock().unwrap().is_held(Some(&ws.id)) {
+                        let sb2 = sb.clone();
+                        let _ = tokio::task::spawn_blocking(move || crate::slot::sbx::stop(&sb2)).await;
+                    }
+                }
+                Err(e) => {
+                    me.grow_failed.lock().unwrap().insert(ws.id.clone(), (Instant::now(), e.clone()));
+                    let _ = me.record(None, "sandbox.create_failed", "crowmark", json!({"workspace": ws.id, "sandbox": name, "n": n, "error": e}));
+                }
+            }
+            me.refresh_agents(true).await;
+            me.growing.lock().unwrap().remove(&ws.id);
+            let _ = me.live.send(json!({"kind": "workspaces"}));
+            me.wake.notify_one();
+        });
+    }
+
+    /// Stop extra agent sandboxes (2+, see `usage::idle_stoppable`) that ran
+    /// no Claude session (ours or yours) for `usage::idle_stop_after()`.
+    /// They're only stopped, never removed: the next card sent there starts
+    /// it again. Agent 1 is never stopped; nor anything in a held workspace
+    /// (already stopped), nor a sandbox that isn't running.
+    pub fn stop_idle(self: &Arc<Self>) {
+        let threshold = usage::idle_stop_after();
+        for ws in self.workspaces() {
+            let held = self.state.lock().unwrap().is_held(Some(&ws.id));
+            for a in self.agents_of(&ws) {
+                let (ours, auto) = {
+                    let st = self.state.lock().unwrap();
+                    (st.running_on(&a.sandbox), st.auto_sandboxes.contains(&a.sandbox))
+                };
+                let sampled = self.samples.lock().unwrap().get(&a.sandbox).and_then(|(_, _, s)| s.as_ref().map(|s| s.claude_total()));
+                let candidate = !held && crate::slot::sbx::status_running(&a.status) && usage::idle_stoppable(a.n, auto, ws.max_sandboxes);
+                if !candidate || !usage::is_idle(ours, sampled) {
+                    self.idle.lock().unwrap().remove(&a.sandbox);
+                    continue;
+                }
+                let since = self.idle.lock().unwrap().entry(a.sandbox.clone()).or_insert_with(|| (Instant::now(), crate::journal::now_rfc3339())).clone();
+                if since.0.elapsed() < threshold || self.sampling.lock().unwrap().contains(&a.sandbox) || !self.stopping.lock().unwrap().insert(a.sandbox.clone()) {
+                    continue;
+                }
+                let (me, ws_id) = (self.clone(), ws.id.clone());
+                tokio::spawn(async move {
+                    let sb = a.sandbox.clone();
+                    // Looked at again first: a session may have started since the last sample.
+                    let still_idle = me.state.lock().unwrap().running_on(&sb) == 0 && {
+                        let sb2 = sb.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let o = crate::slot::sbx::exec(&sb2, "pgrep -xc claude || true").ok()?;
+                            String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok()
+                        }).await.ok().flatten() == Some(0)
+                    } && me.state.lock().unwrap().running_on(&sb) == 0;
+                    if still_idle {
+                        let sb2 = sb.clone();
+                        match tokio::task::spawn_blocking(move || crate::slot::sbx::stop(&sb2)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                            Ok(()) => {
+                                let _ = me.record(None, "sandbox.idle_stopped", "crowmark", json!({
+                                    "workspace": ws_id, "sandbox": sb, "idle_since": since.1, "idle_seconds": since.0.elapsed().as_secs(),
+                                }));
+                                me.samples.lock().unwrap().remove(&sb);
+                                me.external.lock().unwrap().remove(&sb);
+                                me.refresh_agents(true).await;
+                            }
+                            Err(e) => eprintln!("crowmark: stopping idle sandbox {sb}: {e}"),
+                        }
+                    }
+                    me.idle.lock().unwrap().remove(&sb);
+                    me.stopping.lock().unwrap().remove(&sb);
+                    me.wake.notify_one();
+                });
+            }
+        }
+    }
+
+    /// One agent sandbox for the UI: status, load, sessions and usage (the
+    /// API contract in docs/api.md).
+    pub fn agent_view(&self, ws: &Workspace, a: &Agent, st: &State) -> Value {
+        let running = st.running_on(&a.sandbox);
+        let external = self.external_cached(&a.sandbox);
+        let sample = self.samples.lock().unwrap().get(&a.sandbox).cloned();
+        let cap = usage::capacity(&ws.memory);
+        let mut ours: Vec<&Task> = st.tasks.values().filter(|t| t.status.is_running() && t.sandbox.as_deref() == Some(a.sandbox.as_str())).collect();
+        ours.sort_by(|x, y| x.running_since.cmp(&y.running_since));
+        let mut sessions: Vec<Value> = ours.iter().map(|t| {
+            let (kind, stage) = session_kind(t);
+            json!({"kind": kind, "task": t.id, "title": t.title, "stage": stage, "mode": t.approval.as_ref().map(|b| b.mode.clone()),
+                   "since": t.running_since, "folder": t.tree})
+        }).collect();
+        if let Some((_, _, Some(s))) = &sample {
+            for p in s.not_ours().into_iter().take(visible_external(s, running)) {
+                let folder = p.cwd.as_deref().map(|c| usage::folder_name(c, ws.crow));
+                // In a card's worktree (`crowmark start --card`): that card.
+                let card = folder.as_deref().and_then(|f| st.tasks.values().filter(|t| t.workspace.as_deref() == Some(ws.id.as_str()))
+                    .filter(|t| t.tree.as_deref().map(crate::slot::paths::sanitize_ref).as_deref() == Some(f))
+                    .max_by_key(|t| (!t.status.is_terminal(), t.queued_seq)));
+                sessions.push(json!({"kind": "external", "task": card.map(|t| &t.id), "title": card.map(|t| &t.title), "stage": null, "mode": null,
+                                     "since": null, "folder": folder}));
+            }
+        }
+        let (cpu, used, total, at) = match &sample {
+            Some((_, at, Some(s))) => (json!(s.cpu_pct), json!(s.mem_used_gb), json!(s.mem_total_gb), json!(at)),
+            _ => (Value::Null, Value::Null, Value::Null, Value::Null),
+        };
+        json!({
+            "n": a.n, "sandbox": a.sandbox, "status": a.status, "running": running, "external": external,
+            "est_gb": ws.memory.base_gb + ws.memory.per_session_gb * (running + external) as f64,
+            "cpu_pct": cpu, "mem_used_gb": used, "mem_total_gb": total, "sampled_at": at,
+            "max_sessions": cap, "free": cap.saturating_sub(running + external), "sessions": sessions,
+            "auto": st.auto_sandboxes.contains(&a.sandbox),
+            "idle_since": self.idle.lock().unwrap().get(&a.sandbox).map(|(_, at)| at.clone()),
+        })
+    }
+
+    /// The agent sandbox being made for this workspace, if one is.
+    pub fn growing(&self, ws_id: &str) -> Option<String> {
+        self.growing.lock().unwrap().get(ws_id).cloned()
     }
 
     pub fn external_cached(&self, sandbox: &str) -> usize {
@@ -785,8 +1004,9 @@ impl App {
             }
             self.refresh_agents(false).await;
             for ws in self.workspaces() {
-                self.count_external(&ws).await;
+                self.sample_agents(&ws);
             }
+            self.stop_idle();
             self.schedule();
             self.check_sessions().await;
             self.schedule_builds().await;
@@ -862,7 +1082,67 @@ pub fn plan_prompt(t: &Task) -> String {
 /// Why a card waits in a workspace whose sandboxes you stopped.
 pub const HELD: &str = "sandbox stopped: start it to continue";
 
+/// Why a card waits while its crow gets another sandbox.
+pub const GROWING: &str = "making another sandbox…";
+
+/// What kind of Claude session a running card holds, and its stage.
+pub fn session_kind(t: &Task) -> (&'static str, Option<String>) {
+    match t.status {
+        Status::Planning => ("plan", Some("planning".into())),
+        _ if t.pane.is_some() => ("manual", Some(if t.take_over { "taken over" } else { "session" }.into())),
+        _ => match t.phase.as_deref() {
+            Some("review") => ("review", t.phase.clone()),
+            Some("auto_answer") => ("auto_answer", t.phase.clone()),
+            _ => ("build", t.phase.clone().or_else(|| Some("build".into()))),
+        },
+    }
+}
+
+/// Sessions in a sandbox we didn't start: claude processes outside our
+/// pidfiles, and never more than all of them minus the ones we hold (a
+/// stale pidfile can't make one of ours look like yours).
+pub fn visible_external(s: &Sample, ours: usize) -> usize {
+    s.not_ours().len().min(s.claude_total().saturating_sub(ours))
+}
+
 /// Sessions we didn't start: everything running claude minus ours.
 pub fn external_count(total: usize, ours: usize) -> usize {
     total.saturating_sub(ours)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Entry;
+
+    fn replay(kinds: &[(&str, Value)]) -> Task {
+        let es: Vec<Entry> = kinds.iter().enumerate().map(|(i, (k, d))| Entry {
+            seq: i as u64 + 1, at: format!("t{i}"), task_id: Some("a".into()), kind: k.to_string(), actor: "x".into(), data: d.clone(),
+        }).collect();
+        State::replay(&es).tasks["a"].clone()
+    }
+
+    #[test]
+    fn kinds_of_session() {
+        let q = ("task.queued", json!({"title": "A", "workspace": "w"}));
+        let t = replay(&[q.clone(), ("plan.started", json!({"run_id": "p1"}))]);
+        assert_eq!(session_kind(&t), ("plan", Some("planning".into())));
+        let approved = ("task.approved", json!({"digest": "d"}));
+        let t = replay(&[q.clone(), approved.clone(), ("build.started", json!({"pane": "%1", "session_run": "s1"}))]);
+        assert_eq!(session_kind(&t), ("manual", Some("session".into())));
+        for (phase, kind) in [("build", "build"), ("checks", "build"), ("review", "review"), ("auto_answer", "auto_answer")] {
+            let t = replay(&[q.clone(), approved.clone(), ("step.started", json!({"phase": phase, "run_id": "r"}))]);
+            assert_eq!(session_kind(&t), (kind, Some(phase.into())), "{phase}");
+        }
+    }
+
+    #[test]
+    fn sessions_of_yours() {
+        let s = usage::parse_sample("@ours\n10\n@procs\n10\t1\t/x\n11\t1\t/y\n12\t1\t/z\n");
+        assert_eq!(visible_external(&s, 1), 2);
+        // A pidfile went missing: never more than all of them minus ours.
+        let s = usage::parse_sample("@procs\n10\t1\t/x\n11\t1\t/y\n");
+        assert_eq!(visible_external(&s, 1), 1);
+        assert_eq!(visible_external(&s, 5), 0);
+    }
 }

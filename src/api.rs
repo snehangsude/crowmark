@@ -90,13 +90,11 @@ async fn state(State(ctx): State<Ctx>) -> Json<Value> {
     let workspaces: Vec<Value> = {
         let st = app.state.lock().unwrap();
         app.workspaces().iter().map(|w| {
-            let agents: Vec<Value> = app.agents_of(w).iter().map(|a| {
-                let running = st.running_on(&a.sandbox);
-                json!({"sandbox": a.sandbox, "status": a.status, "running": running, "external": app.external_cached(&a.sandbox),
-                       "est_gb": w.memory.base_gb + w.memory.per_session_gb * (running + app.external_cached(&a.sandbox)) as f64})
-            }).collect();
+            let agents: Vec<Value> = app.agents_of(w).iter().map(|a| app.agent_view(w, a, &st)).collect();
             json!({"id": w.id, "crow": w.crow, "mode_cap": w.mode_cap, "running": st.running_in(&w.id), "max_sessions": w.memory.max_sessions, "held": st.is_held(Some(&w.id)),
-                   "limit_gb": w.memory.limit_gb, "agents": agents, "projects": w.projects})
+                   "limit_gb": w.memory.limit_gb, "agents": agents, "projects": w.projects,
+                   "max_sandboxes": w.max_sandboxes, "growing": app.growing(&w.id).is_some(),
+                   "from_config": app.cfg.workspaces.iter().any(|c| c.id == w.id)})
         }).collect()
     };
     Json(json!({

@@ -130,6 +130,7 @@ DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "TERMINAL", "DBUS_SESSION_BUS_ADDRESS")
 def env():
     e = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_") and k not in DESKTOP}
     e.update(FAKE_SBX_STATE=str(sbx_state), CROWMARK_SKIP_KVM_CHECK="1", NO_COLOR="1", CROWMARK_TEST_HOLD=str(tmp / "hold"),
+             CROWMARK_SAMPLE_SECS="1", CROWMARK_IDLE_STOP_SECS="3",
              PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}")
     return e
 
@@ -1200,6 +1201,140 @@ def main():
         ws_ids = [w["id"] for w in call("GET", "/api/cm/state")[1]["workspaces"]]
         assert ws_ids == ["builds", "shop", "shop-c2"], ws_ids
         assert [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == "shop"][0]["mode_cap"] == "auto"
+
+    @scenario
+    def sandboxes_grow_when_full():  # noqa: C901
+        boxes = lambda: json.loads((sbx_state / "sandboxes.json").read_text())
+        st = lambda: call("GET", "/api/cm/state")[1]
+        shop_ws = lambda: [w for w in st()["workspaces"] if w["id"] == "shop"][0]
+        waiting = lambda tid: [x for x in st()["tasks"] if x["id"] == tid][0]
+        feed = lambda: call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]
+        shop = [p for p in call("GET", "/api/projects")[1] if p["name"] == "shop"][0]["id"]
+        count = lambda sb, n: (sbx_state / f"claude_count-{sb}").write_text(str(n))
+        def shop_card(title):
+            code, c = call("POST", "/api/tasks", {"title": title, "project_id": shop, "column": "todo"})
+            assert code in (200, 201), c
+            return c["id"]
+        # Settable for added workspaces only (crowmark.toml ones there), 1–8.
+        assert shop_ws()["max_sandboxes"] == 1 and shop_ws()["growing"] is False, "one sandbox per crow unless you say"
+        assert call("POST", "/api/cm/workspaces/builds/max_sandboxes", {"max_sandboxes": 2})[0] == 409
+        for bad in (0, 9):
+            assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": bad})[0] == 422
+        assert call("POST", "/api/cm/workspaces/nope/max_sandboxes", {"max_sandboxes": 2})[0] == 404
+        cfg = ["--config", str(tmp / "crowmark.toml")]
+        r = subprocess.run([str(BIN), "set", "shop", "--max-sandboxes", "2", *cfg], env=env(), capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "up to 2" in r.stdout, r.stdout + r.stderr
+        r = subprocess.run([str(BIN), "set", "shop", "--max-sandboxes", "9", *cfg], env=env(), capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0, r.stdout
+        assert shop_ws()["max_sandboxes"] == 2
+        assert [e for e in feed() if e["kind"] == "workspace.max_sandboxes"][-1]["data"] == {"workspace": "shop", "max_sandboxes": 2, "was": 1}
+        try:
+            # Agent 1 is full of your own sessions: the card waits while a
+            # second sandbox is made (same folder, same memory), then plans there.
+            count("crow-shop-1-1", 9)
+            wait_for(lambda: shop_ws()["agents"][0]["external"] >= 4, "agent 1 full", 25)
+            hold = tmp / "hold"
+            hold.mkdir(exist_ok=True)
+            (hold / "grow").write_text("")
+            try:
+                a = shop_card("[slow] Needs a second sandbox")
+                wait_for(lambda: (hold / "grow.reached").exists(), "making a sandbox")
+                t = waiting(a)
+                assert (t["status"], t["waiting"]) == ("queued", "making another sandbox…"), t
+                assert shop_ws()["growing"] is True
+            finally:
+                (hold / "grow").unlink()
+            t = status_is(a, "planning")
+            assert t["sandbox"] == "crow-shop-1-2", t["sandbox"]
+            b = boxes()["crow-shop-1-2"]
+            assert b["workspace"] == str(tmp / "projects" / "shop" / "crow-1") and b["memory"] == "6g", b
+            made = [e for e in feed() if e["kind"] == "sandbox.created"]
+            assert len(made) == 1 and made[0]["data"]["sandbox"] == "crow-shop-1-2" and made[0]["data"]["auto"] is True, made
+            ag = wait_for(lambda: len(shop_ws()["agents"]) == 2 and shop_ws()["agents"][1], "second agent listed", 25)
+            assert (ag["n"], ag["auto"], shop_ws()["agents"][0]["auto"]) == (2, True, False), ag
+            ses = wait_for(lambda: [x for x in shop_ws()["agents"][1]["sessions"] if x["task"] == a] or None, "its planning session listed")
+            assert ses[0]["kind"] == "plan" and ses[0]["stage"] == "planning" and ses[0]["since"] and ses[0]["folder"] == task(a)["tree"], ses
+            # At the max, both full: the next card waits; no third sandbox.
+            count("crow-shop-1-2", 9)
+            wait_for(lambda: shop_ws()["agents"][1]["external"] >= 3, "agent 2 full", 25)
+            c = shop_card("[m] Waits at the max")
+            time.sleep(2)
+            t = waiting(c)
+            assert t["status"] == "queued" and "full" in t["waiting"], t
+            assert "crow-shop-1-3" not in boxes()
+            # Paused: no new sandbox, even with room to grow.
+            assert call("POST", "/api/cm/dispatch/pause")[0] == 200
+            assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 3})[0] == 200
+            time.sleep(2)
+            assert waiting(c)["waiting"] == "dispatch is paused" and "crow-shop-1-3" not in boxes()
+            assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 2})[0] == 200
+            assert call("POST", "/api/cm/dispatch/resume")[0] == 200
+            # Room on agent 2 again: the card goes there.
+            call("POST", f"/api/cm/tasks/{a}/cancel", {})
+            count("crow-shop-1-2", 0)
+            count("crow-shop-1-1", 0)
+            t = status_is(c, "awaiting_approval")
+            assert t["sandbox"] == "crow-shop-1-2", t["sandbox"]
+            # Nothing runs in agent 2 now: idle for the threshold, it's
+            # stopped (never removed); agent 1 never is.
+            idle = wait_for(lambda: shop_ws()["agents"][1]["idle_since"], "agent 2 idle", 25)
+            assert idle and shop_ws()["agents"][0]["idle_since"] is None
+            stopped = wait_for(lambda: [e for e in feed() if e["kind"] == "sandbox.idle_stopped"] or None, "idle sandbox stopped", 30)
+            assert stopped[-1]["data"]["sandbox"] == "crow-shop-1-2" and stopped[-1]["data"]["workspace"] == "shop", stopped
+            assert boxes()["crow-shop-1-2"]["status"] == "stopped" and boxes()["crow-shop-1-1"]["status"] == "running", boxes()
+            time.sleep(4)
+            assert boxes()["crow-shop-1-1"]["status"] == "running", "agent 1 is never stopped for idleness"
+            assert len([e for e in feed() if e["kind"] == "sandbox.idle_stopped"]) == 1
+            call("POST", f"/api/cm/tasks/{c}/cancel", {})
+            # Held (Stop sandbox): no new sandbox either, and nothing wakes them.
+            assert call("POST", "/api/cm/workspaces/shop/stop", timeout=90)[0] == 200
+            count("crow-shop-1-1", 9)
+            assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 3})[0] == 200
+            d = shop_card("[m] Waits for the stopped crow")
+            time.sleep(2)
+            assert waiting(d)["waiting"] == "sandbox stopped: start it to continue", waiting(d)
+            assert "crow-shop-1-3" not in boxes()
+            assert all(boxes()[n]["status"] == "stopped" for n in ("crow-shop-1-1", "crow-shop-1-2")), boxes()
+            # Started again: a stopped sandbox runs nothing, so it has room.
+            assert call("POST", "/api/cm/workspaces/shop/start")[0] == 200
+            t = status_is(d, "awaiting_approval")
+            assert t["sandbox"] in ("crow-shop-1-1", "crow-shop-1-2") and "crow-shop-1-3" not in boxes(), t["sandbox"]
+            call("POST", f"/api/cm/tasks/{d}/cancel", {})
+        finally:
+            for n in ("crow-shop-1-1", "crow-shop-1-2"):
+                (sbx_state / f"claude_count-{n}").unlink(missing_ok=True)
+            call("POST", "/api/cm/dispatch/resume")
+            call("POST", "/api/cm/workspaces/shop/start")
+            call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 1})
+
+    @scenario
+    def sandbox_usage_and_sessions():
+        agent1 = lambda: call("GET", "/api/cm/state")[1]["workspaces"][0]["agents"][0]
+        # Two Claude sessions you started by hand: one in the clone, one in a card's worktree.
+        tid = card("[m] Its worktree has your session")
+        tree = status_is(tid, "awaiting_approval")["tree"]
+        (sbx_state / "claude_procs-crow-e2e-1-1").write_text(f"4242\t1\t{repo}/src\n4243\t1\t{crow_dir}/trees/{tree}\n")
+        try:
+            def sampled():
+                a = agent1()
+                ext = [x for x in a["sessions"] if x["kind"] == "external"]
+                return len(ext) == 2 and a["external"] == 2 and (a, ext)
+            a, ext = wait_for(sampled, "your sessions found", 25)
+            assert (a["cpu_pct"], a["mem_used_gb"], a["mem_total_gb"]) == (25.0, 1.5, 4.0), a
+            assert a["sampled_at"] and a["status"] == "running" and a["n"] == 1 and a["auto"] is False and a["idle_since"] is None, a
+            assert (a["max_sessions"], a["free"]) == (4, 4 - a["running"] - 2), a
+            by_folder = {x["folder"]: x for x in ext}
+            assert set(by_folder) == {"webapp", tree}, by_folder
+            assert by_folder[tree]["task"] == tid and by_folder["webapp"]["task"] is None and by_folder["webapp"]["since"] is None, by_folder
+            # The same in the projects view and `crowmark status`.
+            p = [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == "builds"][0]
+            assert p["agents"][0]["cpu_pct"] == 25.0 and p["max_sandboxes"] == 1 and p["growing"] is False, p
+            r = subprocess.run([str(BIN), "status", "--config", str(tmp / "crowmark.toml")], env=env(), capture_output=True, text=True, timeout=60)
+            assert "cpu 25%, mem 1.5/4.0 GB" in r.stdout and f"external" in r.stdout and f"in {tree}" in r.stdout, r.stdout
+        finally:
+            (sbx_state / "claude_procs-crow-e2e-1-1").unlink()
+        wait_for(lambda: agent1()["external"] == 0, "they're gone", 25)
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
     @scenario
     def card_edits_after_queueing():

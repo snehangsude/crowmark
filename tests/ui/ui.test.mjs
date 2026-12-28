@@ -61,6 +61,14 @@ await step('login', async () => {
   await page.evaluate(id => localStorage.setItem('cm-project', id), IDS.project);
   await page.reload();
   await page.waitForSelector('#board .card', { timeout: 10000 });
+  // First visit: the side columns start as rails with a one-line hint; the board has the room.
+  check('first visit: fleet and Running start as rails, each with a hint', await page.locator('#lcol-open').count() === 1 && await page.locator('#rcol-open').count() === 1 &&
+    /Fleet/.test(await page.textContent('#fleet .railhint')) && /Running/.test(await page.textContent('#sess .railhint')));
+  await page.click('#lcol-open');
+  await page.click('#rcol-open');
+  await page.reload();
+  await page.waitForSelector('#board .card', { timeout: 10000 });
+  check('opening the columns is remembered', await page.locator('#lcol-open').count() === 0 && await page.locator('#rcol-open').count() === 0);
   check('fleet, board and sessions load in one tab', await page.locator('#fleet .crow').count() >= 1 && await page.locator('#board .lane').count() === 4 && await page.locator('#sess').count() === 1);
 });
 
@@ -75,6 +83,10 @@ await step('fleet', async () => {
   check('a one-copy project shows project → sandboxes, no crow level', await page.locator('#fleet .crow.solo').count() === 1 && (await page.textContent('#fleet .crow.solo .crowhead .nm')) === 'builds' && !/Copy \d/.test(fleet), fleet.slice(0, 300));
   check('no "crow" in the fleet\'s words (sandbox names aside)', !/(^|[^\w-])crows?([^\w-]|$)/i.test(fleet), fleet.slice(0, 400));
   check('Mode cap and the actions sit on the project', await page.locator('#fleet .crow.solo .crowhead [data-act=pull]').count() === 1 && /Mode cap/.test(await page.textContent('#fleet .crow.solo .crowopts')));
+  check('Mode cap waits under Settings (folded)', !(await page.locator('#fleet .crowopts details.more').evaluate(d => d.open)) && await page.locator('#fleet .crowopts details.more summary').isVisible());
+  check('Stop looks destructive, unlike Update and Pause', await page.locator('#fleet [data-act=stop].bad').count() === 1 && await page.locator('#fleet [data-act=pull].bad, #pause.bad').count() === 0);
+  check('the Max sandboxes line doesn\'t wrap', await page.$eval('#fleet .crowopts .r.mx', r => { const m = [...r.children].map(c => { const b = c.getBoundingClientRect(); return b.top + b.height / 2; }); return Math.max(...m) - Math.min(...m) < 6; }));
+  check('the sandbox badge and meters are not green', await page.$eval('#fleet .sbx .state', e => getComputedStyle(e).color) !== await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--gr')) && await page.$$eval('#fleet .meter i', is => is.every(i => !/\bmem\b/.test(i.className))));
   check('the live manual session is listed under its sandbox', await page.locator(`#fleet .slot [data-act=select][data-id="${IDS.manual}"]`).count() === 1);
   check('no New crow button (sandboxes grow by themselves)', !/New crow/i.test(fleet));
   await page.click('#fleet [data-act=pull]');
@@ -104,6 +116,8 @@ await step('board', async () => {
   check('a waiting card has the amber edge', await page.$eval('#board .card.you', c => getComputedStyle(c).boxShadow.includes('inset')));
   const qchip = await page.textContent(`#board [data-card="${IDS.question}"] .chip[data-status]`);
   check('the question card says what it wants', /^Question for you/.test(qchip), qchip);
+  check('the question preview is cut to two lines on the board', await page.$eval(`#board [data-card="${IDS.question}"] .q .qt`, q => getComputedStyle(q).webkitLineClamp === '2' && q.offsetHeight <= 2 * parseFloat(getComputedStyle(q).lineHeight) + 1));
+  check('New card is a plain (not filled) button on the board', await page.locator('#new-card.pri').count() === 0 && await page.locator('#board .boardview .btn.pri').count() === 0);
   const order = await page.$$eval('#board .card.you', cs => cs.map(c => c.dataset.card));
   await page.click('#needpill');
   await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), order[0]);
@@ -208,6 +222,11 @@ await step('approval', async () => {
   await page.click('#approval .mode[data-v=manual]');
   check('manual offers "Open manual sessions in my terminal"', await page.locator('#approval #term-auto').count() === 1);
   check('the approve bar says what to do next, by Approve', /Approve to start building/.test(await page.textContent('#yourcall')) && await page.locator('#yourcall #approve').count() === 1);
+  check('"Choose how much it may decide alone." sits above the mode control', /Choose how much it may decide alone\./.test(await page.textContent('#approve-box .lead')));
+  check('the mode ⓘ has a line per mode', (await page.getAttribute('#approve-box h3 [data-tip]', 'data-tip')).split('\n').length === 3);
+  const disc = await page.evaluate(() => { const d = document.querySelector('#yourcall #discard'), a = document.querySelector('#yourcall #approve'); return d && a && { label: d.textContent, gap: a.getBoundingClientRect().left - d.getBoundingClientRect().right }; });
+  check('"Discard card" is on the left, away from Approve', disc && disc.label === 'Discard card' && disc.gap > 120, JSON.stringify(disc));
+  check('one filled button in the approval footer', await page.locator('#yourcall .btn.pri').count() === 1);
   await page.click('#approval .mode[data-v=auto]');
   check('the mode control picks one mode', (await page.getAttribute('#approval .mode[data-v=auto]', 'aria-checked')) === 'true' && await page.locator('#approval .mode[aria-checked=true]').count() === 1);
   await page.click('#models summary');
@@ -268,7 +287,10 @@ await step('question, drafts per card', async () => {
 await step('terraform', async () => {
   await open(IDS.tf);
   await page.waitForSelector('#question');
-  check('terraform: no answer box, only take over or fail', await page.locator('#answer').count() === 0 && await page.locator('#takeover').count() === 1);
+  check('terraform: no answer box, only continue myself or fail', await page.locator('#answer').count() === 0 && await page.locator('#takeover').count() === 1 && /Continue myself/.test(await page.textContent('#takeover')));
+  check('no Send to my repo on a question card', await page.locator('#push-btn, #push-bar').count() === 0);
+  await sub('changes');
+  check('nor on its Changes tab', await page.locator('#push-btn, #push-bar').count() === 0);
 });
 
 await step('budget', async () => {
@@ -426,6 +448,9 @@ await step('transcript', async () => {
   await page.click('#drawer [data-act=agent][data-v=review]');
   check('Reviewer shows only the review', !(await page.textContent('#feed')).includes('Planner'));
   await page.click('#drawer [data-act=agent][data-v=all]');
+  check('no model names or run ids in the activity', !/claude-(fable|opus|sonnet|haiku)/.test(txt) && !/\d{8}T\d{6}Z/.test(txt), txt.slice(0, 300));
+  check('Raw is tucked into the activity\'s ⋯ menu', !(await page.locator('#raw').isVisible()));
+  await page.click('#act-more summary');
   await page.check('#raw');
   await page.waitForTimeout(200);
   check('Raw shows the stream-json lines', await page.locator('#feed .ev.raw').count() >= n / 2 && /"type"/.test(await page.textContent('#feed')));
@@ -440,10 +465,15 @@ await step('changes and push', async () => {
   const d = await page.textContent('#drawer');
   check('changes list files and the diff', d.includes('src/feature.txt') && await page.locator('#diff .a').count() > 0, d.slice(0, 200));
   await page.screenshot({ path: SHOTS + '/5-changes.png' });
+  const box = await page.textContent('#push'), t = await sy(IDS.ready);
+  check('"Send to my repo", without the branch name', /Send to my repo/.test(box) && !box.includes(t.tree) && (await page.textContent('#push-bar')) === 'Send to my repo', box);
+  check('the main bar offers Continue myself, not Take over', /Continue myself/.test(await page.textContent('#yourcall')) && !/Take over/.test(await page.textContent('#drawer')));
   await page.click('#push-btn');
-  await toastHas(/Pushed/);
+  await toastHas(/Sent to your repo/);
   await page.waitForSelector('#push .chip.t-ok');
-  check('Push branch pushes and shows it', (await page.textContent('#push')).includes('pushed'));
+  check('Send to my repo sends it and shows it', (await page.textContent('#push')).includes('Sent to your repo'));
+  await sub('details');
+  check('Details keeps the branch name', (await page.textContent('#drawer .dbody')).includes(t.tree));
 });
 
 await step('push with credentials asks first', async () => {
@@ -488,8 +518,9 @@ await step('add project', async () => {
   await page.waitForFunction(() => [...document.querySelectorAll('#proj option')].some(o => o.textContent.startsWith('uishop')), null, { timeout: 10000 });
   check('new project in the picker', true);
   await page.selectOption('#proj', { label: 'uishop' });
+  await page.click('#fleet details.more summary');
   await page.waitForSelector('#fleet select[data-act=cap]');
-  check('its mode cap is editable', true);
+  check('its mode cap is editable (under Settings)', true);
   // Import from slot with a project that can't be cloned: imported without it, and said.
   await page.click('#add-btn');
   await page.waitForSelector('dialog#add[open]');
@@ -545,10 +576,17 @@ await step('columns, theme', async () => {
   check('the fleet folds to a rail', (await page.locator('#fleet').boundingBox()).width < 80);
   await page.click('#lcol-open');
   check('and opens again', (await page.locator('#fleet').boundingBox()).width > 200);
+  check('one theme control: no System/Light/Dark switch in the bar', await page.locator('#top .seg').count() === 0 && await page.locator('#theme-menu').count() === 0);
   const dark = await page.evaluate(() => document.body.classList.contains('dk'));
   await page.click('#theme-toggle');
-  check('the theme toggle switches light/dark', await page.evaluate(d => document.body.classList.contains('dk') !== d, dark));
-  await page.click('#top [data-act=theme][data-v=system]');
+  check('the theme button opens a menu: System, Light, Dark', (await page.$$eval('#theme-menu [role=menuitemradio]', bs => bs.map(b => b.textContent))).join('|') === 'System|Light|Dark');
+  await page.click(`#theme-menu [data-v=${dark ? 'light' : 'dark'}]`);
+  check('picking one switches light/dark and closes the menu', await page.evaluate(d => document.body.classList.contains('dk') !== d, dark) && await page.locator('#theme-menu').count() === 0);
+  await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
+  const ring = await page.evaluate(() => { const s = getComputedStyle(document.activeElement); return [document.activeElement.id, s.outlineStyle, s.outlineWidth, s.outlineOffset]; });
+  check('a keyboard focus ring: 2px, offset 2px', ring[1] === 'solid' && ring[2] === '2px' && ring[3] === '2px', ring.join(' '));
+  await page.click('#theme-toggle');
+  await page.click('#theme-menu [data-v=system]');
 });
 
 await step('narrow screens', async () => {
@@ -557,9 +595,21 @@ await step('narrow screens', async () => {
   const board = await page.locator('#board').boundingBox();
   check('at 900px the fleet folds to a rail and the board keeps its room', await page.locator('#lcol-open').count() === 1 && board.width >= 480 && await page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth), JSON.stringify(board));
   await page.screenshot({ path: SHOTS + '/7-narrow.png' });
+  // 1280: with no choice saved, the fleet starts as a rail, Running keeps to ~340px and all four columns show.
+  await page.evaluate(() => localStorage.removeItem('cm-lcol'));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(400);
+  const w = await page.evaluate(() => ({ sess: document.querySelector('#sess').offsetWidth, min: [...document.querySelectorAll('#board .lane.min')].map(l => l.dataset.col) }));
+  check('at 1280 the fleet is a rail, Running ≤ 345px, Done not folded', await page.locator('#lcol-open').count() === 1 && w.sess <= 345 && w.min.length === 0, JSON.stringify(w));
+  const tall = await page.$$eval('#board .lane[data-col=in_progress] .ttl', ts => ts.filter(t => !/[^\s]{24,}/.test(t.textContent)).map(t => Math.round(t.offsetHeight / parseFloat(getComputedStyle(t).lineHeight))).filter(n => n > 2));
+  check('In progress titles keep to two lines at 1280', tall.length === 0, JSON.stringify(tall));
+  await page.screenshot({ path: SHOTS + '/7b-1280.png' });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(400);
   check('on a phone: Fleet, Board and Running tabs', await page.locator('#ptabs button').count() === 3 && /^Running/.test(await page.textContent('#ptab-sess')) && await page.locator('#board').isVisible() && await page.locator('#fleet').isHidden());
+  const tabs = await page.$$eval('#ptabs button', bs => bs.map(b => ({ svg: !!b.querySelector('.pti svg'), top: Math.round(b.querySelector('.ptl').getBoundingClientRect().top) })));
+  check('phone tabs have icons, labels lined up', tabs.every(t => t.svg) && new Set(tabs.map(t => t.top)).size === 1, JSON.stringify(tabs));
+  check('the phone "+" in the top bar says what it adds', /Project/.test(await page.textContent('#add-btn')) && await page.locator('#add-btn .show-s').isVisible());
   await page.click('#ptab-sess');
   check('the Running tab shows what runs', await page.locator('#sess').isVisible() && await page.locator('#board').isHidden());
   await page.click('#ptab-board');

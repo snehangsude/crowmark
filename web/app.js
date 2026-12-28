@@ -31,7 +31,7 @@
     ready: ['Ready', 'you'], done: ['Done', 'ok'], failed: ['Failed', 'bad'], cancelled: ['Cancelled', 'idle'],
   };
   const EMPTY = { backlog: 'Add a card with +', todo: 'Drag a card here to plan it', in_progress: 'Nothing running', done: 'Nothing done yet' };
-  const STAGES = ['Plan', 'Approve', 'Build', 'Checks', 'Review', 'Ready', 'Push'];
+  const STAGES = ['Plan', 'Approve', 'Build', 'Checks', 'Review', 'Ready', 'Send'];
   // What runs, in plain words (the Running column, the fleet, the panes).
   const KIND = { plan: 'Planning', build: 'Building', review: 'Reviewing', auto_answer: 'Answering', checks: 'Checks', manual: 'Your terminal', external: 'Your session' };
   // "Planning #7f3a", "Your terminal #e07b", "Your session (docs)".
@@ -55,6 +55,10 @@
     sync: svg(13, '<path d="M20 11 A8 8 0 0 0 5.5 6.5 L4 8"></path><path d="M4 4 L4 8 L8 8"></path><path d="M4 13 A8 8 0 0 0 18.5 17.5 L20 16"></path><path d="M20 20 L20 16 L16 16"></path>'),
     stop: svg(12, '<rect x="6" y="6" width="12" height="12" rx="2"></rect>', true),
     out: svg(16, '<path d="M15 4 L19 4 L19 20 L15 20"></path><path d="M10 8 L6 12 L10 16"></path><path d="M6 12 L15 12"></path>'),
+    dots: svg(16, '<circle cx="5" cy="12" r="1.6"></circle><circle cx="12" cy="12" r="1.6"></circle><circle cx="19" cy="12" r="1.6"></circle>', true),
+    fleet: svg(18, '<rect x="4" y="4" width="16" height="6" rx="1.5"></rect><rect x="4" y="14" width="16" height="6" rx="1.5"></rect><path d="M8 7 L8.01 7 M8 17 L8.01 17"></path>'),
+    board: svg(18, '<rect x="3.5" y="4" width="5" height="16" rx="1.5"></rect><rect x="9.5" y="4" width="5" height="11" rx="1.5"></rect><rect x="15.5" y="4" width="5" height="7" rx="1.5"></rect>'),
+    running: svg(18, '<rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 10 L10 12.5 L7 15"></path><path d="M12 15 L16 15"></path>'),
     search: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"></circle><path d="M15 15 L20 20"></path></svg>',
   };
   // ⓘ only where a term isn't obvious; one short line each.
@@ -64,10 +68,10 @@
     running: ['Running', 'Claude Code sessions working now: Crowmark\u2019s and the ones you opened. Pick one to watch it.'],
     master: ['Master agent', 'Watches running cards. Can pause new cards or stop a stuck run; can\u2019t approve, answer or push.'],
     openterm: ['Open in terminal', 'Attaches your terminal app to this session. Ctrl+] detaches.'],
-    stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Push. Amber: your move.'],
-    modes: ['Modes', 'Manual: you drive. Assisted: stops for every question. Auto: answers technical questions itself (needs a real check).'],
-    modecap: ['Mode cap', 'The most automatic build mode cards here may use.'],
-    maxsbx: ['Max sandboxes', 'Added when cards wait, up to this many; idle extras are removed.'],
+    stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Send to your repo. Amber: your move.'],
+    modes: ['Modes', 'Manual: you type every step yourself, in a terminal.\nAssisted: it builds, and asks you every question.\nAuto: it answers technical questions itself; you still approve the result.'],
+    modecap: ['Mode cap', 'The most automatic mode cards in this project may use.'],
+    maxsbx: ['Max sandboxes', 'More room for parallel work: added when cards wait, up to this many; idle extras are removed.'],
     budget: ['Budget', 'Empty = no limit. When one runs out, it stops and asks you.'],
   };
   const tipT = (title, text) => `<button class="info" type="button" data-tip="${A(text)}" data-tip-title="${A(title)}" aria-label="About: ${A(title)}">${ICON.info}</button>`;
@@ -88,8 +92,12 @@
     master: { history: [], model: '', watch_minutes: 0 }, models: null, draft: {}, busy: '', adding: null, newcard: null,
     feed: [], feedCursor: 0, settings: { open_sessions_in_terminal: false }, termCmd: {}, modelsOpen: false,
     theme: lsGet('cm-theme', 'system'), lcol: null, rcol: null, sfocus: false, layout: +lsGet('cm-layout', '2') || 2, panes: [], closed: new Set(), focusPane: null,
-    minLanes: ['done'], ptab: 'board', pcol: 'in_progress', dragging: false,
+    minLanes: null, ptab: 'board', pcol: 'in_progress', dragging: false, themeMenu: false,
   };
+  // First visit: the side columns start as rails (each with a one-line hint),
+  // so the board and the "waiting on you" count are where the eye goes.
+  // Opening a column is remembered.
+  if (lsGet('cm-seen', null) == null) { lsSet('cm-seen', '1'); lsSet('cm-lcol', 'closed'); lsSet('cm-rcol', 'closed'); S.lcol = true; S.rcol = true; }
 
   async function call(method, path, body) {
     const r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -213,7 +221,7 @@
         return { i: 2, tone: 'run', label: t.phase === 'auto_answer' ? 'Answering' : 'Building', ball: ['agent', 'Working'] };
       case 'ended': return { i: 2, tone: 'you', label: 'Session ended', ball: ['you', 'You'] };
       case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: ASK[q.source] || 'Waiting on you', ball: ['you', 'You'] };
-      case 'ready': return t.pushed ? { i: 6, tone: 'ok', label: 'Pushed', ball: ['you', 'You'] } : { i: 5, tone: 'you', label: 'Ready to push', ball: ['you', 'You'] };
+      case 'ready': return t.pushed ? { i: 6, tone: 'ok', label: 'Sent', ball: ['you', 'You'] } : { i: 5, tone: 'you', label: 'Ready to send', ball: ['you', 'You'] };
       case 'done': return { i: 7, tone: 'ok', label: 'Done', ball: ['done', 'Done'] };
       case 'failed': return { i: 2, tone: 'bad', label: 'Failed', ball: ['bad', 'Failed'] };
       default: return { i: -1, tone: 'idle', label: (STATUS[st] || [st])[0], ball: ['idle', (STATUS[st] || [st])[0]] };
@@ -222,7 +230,7 @@
   const TONE = { run: 'c', you: 'cy', bad: 'cb', ok: 'd', idle: '' };
   const trackHTML = s => `<div class="track" aria-label="Stage: ${s.i >= 0 && s.i < 7 ? STAGES[s.i] : s.i >= 7 ? 'done' : 'not started'}">${STAGES.map((_, i) => `<i class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"></i>`).join('')}</div>`;
   // What a stopped card wants from you, on its chip.
-  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Take over', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error' };
+  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Continue myself', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error' };
   // Whose move it is: these wait on you (amber on the board, counted in the top bar).
   const NEED = new Set(['awaiting_approval', 'needs_you', 'ready', 'ended', 'blocked']);
   const waits = t => !!(t && NEED.has(t.status) && !(t.status === 'ready' && t.pushed));
@@ -248,8 +256,13 @@
   }
   const mq = q => window.matchMedia(q).matches;
   const phone = () => mq('(max-width: 700px)');
-  const lcol = () => S.lcol ?? (innerWidth < 1180 && !phone());
-  const rcol = () => S.rcol ?? (innerWidth < 960 && !phone());
+  // A column you folded or opened stays so; otherwise below ~1360px the fleet
+  // starts as a rail, and on narrow screens both do.
+  const pref = k => { const v = lsGet(k, null); return v === 'closed' ? true : v === 'open' ? false : null; };
+  const lcol = () => !phone() && (S.lcol ?? (innerWidth < 1180 ? true : pref('cm-lcol') ?? innerWidth < 1360));
+  const rcol = () => !phone() && (S.rcol ?? (innerWidth < 960 ? true : pref('cm-rcol') ?? false));
+  // Board columns shown as narrow strips: the ones you folded, else Done only when four don't fit.
+  const minLanes = () => { if (phone()) return []; if (S.minLanes) return S.minLanes; const b = $('#board'); return b && b.clientWidth && b.clientWidth < 4 * 184 + 24 ? ['done'] : []; };
 
   function applyTheme() {
     const dark = S.theme === 'dark' || (S.theme === 'system' && mq('(prefers-color-scheme: dark)'));
@@ -293,9 +306,9 @@
       ${S.sy.dispatch_error ? `<span class="errpill hide-s" title="${A(S.sy.dispatch_error)}">Cards can\u2019t start</span>` : ''}
       ${S.sy.sbx_error ? `<span class="errpill" id="sbx-error" title="${A(S.sy.sbx_error)}">sbx needs a restart</span>` : ''}
       <span class="sp"></span>
-      <div class="seg hide-s" role="group" aria-label="Theme">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" data-act="theme" data-v="${k}" aria-pressed="${S.theme === k}">${l}</button>`).join('')}</div>
-      <button class="ib" type="button" data-act="theme" data-v="${eff === 'dark' ? 'light' : 'dark'}" aria-label="Switch to ${eff === 'dark' ? 'light' : 'dark'} theme" id="theme-toggle">${eff === 'dark' ? ICON.sun : ICON.moon}</button>
-      <button class="btn sm" type="button" data-act="add-open" id="add-btn" aria-label="Add project">${ICON.plus}<span class="hide-s">Add project</span></button>
+      <span class="mwrap"><button class="ib" type="button" data-act="theme-menu" aria-haspopup="menu" aria-expanded="${S.themeMenu}" aria-label="Theme: ${A(cap1(S.theme))}" title="Theme" id="theme-toggle">${eff === 'dark' ? ICON.sun : ICON.moon}</button>
+        ${S.themeMenu ? `<span class="menu" id="theme-menu" role="menu" aria-label="Theme">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" role="menuitemradio" aria-checked="${S.theme === k}" data-act="theme" data-v="${k}">${l}</button>`).join('')}</span>` : ''}</span>
+      <button class="btn sm" type="button" data-act="add-open" id="add-btn" aria-label="Add project">${ICON.plus}<span class="hide-s">Add project</span><span class="show-s">Project</span></button>
       <button class="ib" type="button" data-act="signout" aria-label="Sign out" title="Sign out">${ICON.out}</button>`;
     lockActs($('#top'));
   }
@@ -305,7 +318,7 @@
     const t = s.task ? syTask(s.task) : null, you = isYou(s);
     const title = s.kind === 'external' ? `Your session${s.task ? ` in ${sid(s.task)} ${(t && t.title) || s.title || ''}` : ''}` : `${sid(s.task)} ${(t && t.title) || s.title || ''}`;
     const mode = s.mode || (t && t.mode);
-    const bits = s.kind === 'external' ? [s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.stage === 'taken over' ? 'taken over' : '', rel(s.since || (t && t.updated_at))];
+    const bits = s.kind === 'external' ? [s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.stage === 'taken over' ? 'you continue' : '', rel(s.since || (t && t.updated_at))];
     const sub = bits.filter(Boolean).join(' \u00b7 ');
     return `<div class="slot ${you ? 'you' : ''}"><span class="g" aria-hidden="true"></span>
       ${s.task ? `<button class="open" type="button" data-act="select" data-id="${A(s.task)}"><span class="stt">${E(title)}</span><span class="sub">${E(sub)}</span></button>`
@@ -325,8 +338,8 @@
     const waiting = S.sy.tasks.filter(t => t.workspace === w.id && ['queued', 'approved'].includes(t.status));
     return `<div class="sbx" data-sandbox="${A(a.sandbox)}">
       <div class="sbxhead"><span class="sbxname">${E(a.sandbox)}</span>${a.auto ? '<span class="chip idle" title="Added for waiting cards; removed when idle">extra</span>' : ''}<span class="sp"></span>${st}</div>
-      <div class="metric"><span class="k">CPU</span>${cpu == null ? '<span class="meter none" aria-hidden="true"></span>' : `<span class="meter" aria-hidden="true"><i class="${cpu > 80 ? 'hot' : ''}" style="width:${cpu}%"></i></span>`}<span class="v">${cpu == null ? '\u2014' : cpu + '%'}</span></div>
-      <div class="metric"><span class="k">Memory</span><span class="meter" aria-hidden="true"><i class="${pct > 90 ? 'full' : 'mem'}" style="width:${pct}%"></i></span><span class="v" ${live ? '' : 'title="Estimated"'}>${live ? '' : '~'}${(+used).toFixed(1)} / ${(+total).toFixed(1)} GB</span></div>
+      <div class="metric"><span class="k">CPU</span>${cpu == null ? '<span class="meter none" aria-hidden="true"></span>' : `<span class="meter" aria-hidden="true"><i class="${cpu >= 85 ? 'hot' : ''}" style="width:${cpu}%"></i></span>`}<span class="v">${cpu == null ? '\u2014' : cpu + '%'}</span></div>
+      <div class="metric"><span class="k">Memory</span><span class="meter" aria-hidden="true"><i class="${pct >= 85 ? 'hot' : ''}" style="width:${pct}%"></i></span><span class="v" ${live ? '' : 'title="Estimated"'}>${live ? '' : '~'}${(+used).toFixed(1)} / ${(+total).toFixed(1)} GB</span></div>
       <div class="metric"><span class="k">Running</span><span class="pips" aria-hidden="true">${pips}</span><span class="v">${n} of ${max}</span></div>
       ${a.idle_since && !n ? `<div class="mu" style="font-size:12px">Idle ${E(rel(a.idle_since))}</div>` : ''}
       ${held ? (waiting.length ? `<div class="heldnote">Waiting: ${waiting.map(t => `<button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="select" data-id="${A(t.id)}">${E(sid(t.id))}</button>`).join(' ')}</div>` : '')
@@ -343,17 +356,18 @@
     const capCtl = w.from_config ? `<span class="mono">${E(w.mode_cap)}</span>` : `<select class="sel sm" data-act="cap" data-ws="${A(w.id)}" aria-label="Mode cap${A(of)}">${['manual', 'assisted', 'auto'].map(m => `<option ${m === w.mode_cap ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
     const mx = typeof sw.max_sandboxes === 'number' ? sw.max_sandboxes : null;
     const cfg = w.from_config || sw.from_config;
-    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${first ? tip('maxsbx') : ''}<span class="mu mono">crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes${A(of)}" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes${A(of)}" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${first ? tip('maxsbx') : ''}<span class="mu">(${agents.length} now)</span></div>`;
+    const maxCtl = mx == null ? '' : cfg ? `<div class="r mx"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${first ? tip('maxsbx') : ''}<span class="mu mono">crowmark.toml</span></div>` : `<div class="r mx"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes${A(of)}" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes${A(of)}" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${first ? tip('maxsbx') : ''}<span class="mu now">(${agents.length} now)</span></div>`;
     const name = solo ? `<span class="nm">${E(g.name)}</span>` : `<span class="nm">Copy ${E(w.crow)}</span><span class="mu">\u00b7 separate clones</span>${first ? tip('copy') : ''}`;
     const repos = solo ? `<div class="r"><span class="k">Repo${repoNames(g).length === 1 ? '' : 's'}</span><span class="repos">${repoNames(g).map(r => `<span class="repo">${E(r)}</span>`).join('')}</span></div>` : '';
     return `<section class="crow ${solo ? 'solo' : ''}" aria-label="${A(solo ? g.name : `Copy ${w.crow}`)}" data-ws="${A(w.id)}">
       <div class="crowhead">${name}<span class="sp"></span>
         <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos${A(of)}" title="Fetch the latest from your repos">${ICON.sync} Update</button>
         ${held ? `<button class="btn sm pri" type="button" data-act="start" data-ws="${A(w.id)}" aria-label="Start the sandboxes${A(of)}">${ICON.play} Start</button>`
-          : `<button class="btn sm" type="button" data-act="stop" data-ws="${A(w.id)}" aria-label="Stop the sandboxes${A(of)}">${ICON.stop} Stop</button>`}
+          : `<button class="btn sm bad" type="button" data-act="stop" data-ws="${A(w.id)}" aria-label="Stop the sandboxes${A(of)}">${ICON.stop} Stop</button>`}
       </div>
-      <div class="crowopts">${repos}<div class="r"><span class="k">Mode cap</span>${capCtl}${first ? tip('modecap') : ''}</div>${maxCtl}
-        ${sw.growing ? '<div class="r grow"><span class="live" aria-hidden="true"></span><span class="t2">Adding a sandbox\u2026</span></div>' : ''}</div>
+      <div class="crowopts">${repos}${maxCtl}
+        ${sw.growing ? '<div class="r grow"><span class="live" aria-hidden="true"></span><span class="t2">Adding a sandbox\u2026</span></div>' : ''}
+        <details class="more" data-ws="${A(w.id)}" ${S.moreOpen && S.moreOpen.has(w.id) ? 'open' : ''}><summary data-act="more-toggle" data-ws="${A(w.id)}">Settings</summary><div class="r"><span class="k">Mode cap</span>${capCtl}${first ? tip('modecap') : ''}</div></details></div>
       ${agents.map(a => sbxBlock(a, w, sw)).join('') || '<div class="sbx"><span class="mu">No sandboxes yet.</span></div>'}
     </section>`;
   }
@@ -374,7 +388,9 @@
       const ags = g ? g.ws.flatMap(w => (syWs(w.id).agents || []).map(a => ({ a, held: syWs(w.id).held, sw: syWs(w.id) }))) : [];
       el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="lcol" aria-label="Show the fleet" id="lcol-open">${ICON.right}</button>
         ${ags.map(({ a, held, sw }) => { const n = agentSessions(a).length, max = a.max_sessions ?? sw.max_sessions ?? n, cpu = typeof a.cpu_pct === 'number' ? Math.round(a.cpu_pct) : null; const short2 = String(a.sandbox).split('-').slice(-2).join('-');
-          return `<button class="railsbx" type="button" data-act="lcol" aria-label="${A(a.sandbox)}: ${held ? 'stopped' : (cpu == null ? '' : `CPU ${cpu}%, `) + `running ${n} of ${max}`}"><span class="vbar"><i style="height:${held ? 0 : cpu == null ? Math.round(n / Math.max(1, max) * 100) : cpu}%"></i></span><span>${E(short2)}</span><span>${held ? 'off' : `${n}/${max}`}</span></button>`; }).join('')}</div>`;
+          const h = held ? 0 : cpu == null ? Math.round(n / Math.max(1, max) * 100) : cpu;
+          return `<button class="railsbx" type="button" data-act="lcol" aria-label="${A(a.sandbox)}: ${held ? 'stopped' : (cpu == null ? '' : `CPU ${cpu}%, `) + `running ${n} of ${max}`}"><span class="vbar"><i class="${h >= 85 ? 'hot' : ''}" style="height:${h}%"></i></span><span>${E(short2)}</span><span>${held ? 'off' : `${n}/${max}`}</span></button>`; }).join('')}
+        <button class="railhint" type="button" data-act="lcol" tabindex="-1" aria-hidden="true">Fleet: your sandboxes \u00b7 open</button></div>`;
       return;
     }
     const nsb = g ? g.ws.reduce((k, w) => k + (syWs(w.id).agents || []).length, 0) : 0;
@@ -389,7 +405,7 @@
         ${g.ws.length ? g.ws.map((w, i) => crowBlock(w, g, i === 0)).join('') : '<div class="note">No sandbox. Add its repo with Add project.</div>'}`}
         <section class="master" aria-label="Master agent">
           <div class="h"><span class="live" aria-hidden="true"></span><b>Master agent</b><span class="sp"></span><button class="btn sm" type="button" data-act="master" id="master-open">Open</button></div>
-          <div class="note2">${S.master.watch_minutes ? `Every ${E(S.master.watch_minutes)} min` : 'On request'}${S.master.model ? ` \u00b7 <span class="mono">${E(S.master.model)}</span>` : ''}</div>
+          <div class="note2">${S.master.watch_minutes ? `Checks every ${E(S.master.watch_minutes)} min` : 'On request'}</div>
           ${masterNote()}
         </section>
       </div></div>`;
@@ -412,8 +428,8 @@
       <span class="row1"><span class="cid">${E(sid(c.id))}</span>${repo ? `<span class="repo">${E(repo)}</span>` : ''}${t || c.column === 'done' ? `<span class="ball ${s.ball[0]}"><i aria-hidden="true"></i>${E(ball)}</span>` : ''}</span>
       <span class="ttl">${E(c.title)}</span>
       ${t && s.i >= 0 && s.i < 7 ? trackHTML(s) : ''}
-      ${t ? `<span class="row3">${s.i < 7 ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label + mode)}</span>` : `<span class="chip ok" data-status="${A(t.status)}">Done</span>`}${where ? `<span class="mu">${E(where)}</span>` : ''}${t.pushed ? `<span class="mu mono">pushed ${E(short(t.pushed.sha, 7))}</span>` : ''}${t.secrets ? '<span class="chip bad">credentials?</span>' : ''}</span>` : ''}
-      ${q ? `<span class="q">\u201c${E(q.length > 160 ? q.slice(0, 160) + '\u2026' : q)}\u201d</span>` : ''}
+      ${t ? `<span class="row3">${s.i < 7 ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label + mode)}</span>` : `<span class="chip ok" data-status="${A(t.status)}">Done</span>`}${where ? `<span class="mu">${E(where)}</span>` : ''}${t.pushed ? '<span class="mu">sent to your repo</span>' : ''}${t.secrets ? '<span class="chip bad">credentials?</span>' : ''}</span>` : ''}
+      ${q ? `<span class="q" title="${A(q)}"><span class="qt">\u201c${E(q.length > 240 ? q.slice(0, 240) + '\u2026' : q)}\u201d</span></span>` : ''}
     </article>`;
   }
   function newCardForm(k) {
@@ -436,7 +452,7 @@
     }
     const sessions = allSessions();
     const open = S.drawer === 'master' || !!S.sel;
-    const minL = phone() ? [] : S.minLanes;
+    const minL = minLanes();
     const lanes = COLS.map(([k, name]) => {
       const cs = laneCards(k);
       const body = `<div class="lanebody" data-keep="lane-${k}">${S.newcard === k ? newCardForm(k) : ''}${cs.map(cardHTML).join('') || (S.newcard === k ? '' : `<div class="empty">${EMPTY[k]}</div>`)}</div>`;
@@ -449,12 +465,12 @@
     keepScroll(el, () => {
       el.innerHTML = `<div class="boardview" ${open ? 'hidden' : ''}>
         <div class="boardbar"><h1>Board</h1><span class="mu">${openCards} open \u00b7 ${sessions.length} running</span><span class="sp"></span>
-          <button class="btn sm pri" type="button" data-act="nc-open" data-col="backlog" id="new-card">${ICON.plus} New card</button></div>
+          <button class="btn sm" type="button" data-act="nc-open" data-col="backlog" id="new-card">${ICON.plus} New card</button></div>
         ${S.sy.sbx_error ? `<div class="errbar" id="sbx-notice"><b>sbx needs a restart.</b><span>${E(S.sy.sbx_error)}</span></div>` : ''}
         ${S.sy.dispatch_error ? `<div class="errbar"><b>Cards can\u2019t start.</b><span>${E(S.sy.dispatch_error)}</span></div>` : ''}
         ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Paused: no new cards start. What\u2019s running carries on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume</button></div>` : ''}
         <div class="phonecols" role="tablist" aria-label="Columns">${COLS.map(([k, n]) => `<button class="tab" role="tab" type="button" data-act="pcol" data-v="${k}" aria-selected="${S.pcol === k}">${E(n)} <span class="ct">${S.cards.filter(c => c.column === k).length}</span></button>`).join('')}</div>
-        <div class="lanes" id="lanes" style="grid-template-columns:${COLS.map(([k]) => minL.includes(k) ? '44px' : 'minmax(176px,1fr)').join(' ')}">${lanes}</div></div>
+        <div class="lanes" id="lanes" data-keep="lanes" style="grid-template-columns:${COLS.map(([k]) => minL.includes(k) ? '44px' : k === 'in_progress' ? 'minmax(176px,1.35fr)' : 'minmax(176px,1fr)').join(' ')}">${lanes}</div></div>
         ${open ? (S.drawer === 'master' ? masterHTML() : cardDrawer()) : ''}`;
     });
     $$('#board .yourcall').forEach(groupActs);
@@ -529,20 +545,21 @@
       case 'blocked': return `${lb('Blocked')}<span class="txt">${E(t.note || '')}</span><button class="btn pri" type="button" data-act="retry">Retry</button>${cancel}`;
       case 'planning': return `${lb('Planning')}<span class="txt">Writing the plan\u2026</span>${show}${cancel}`;
       case 'awaiting_approval': {
-        return `${lb('Your call')}<span class="txt">Approve to start building.</span>${cancel}<button class="btn" type="button" data-act="reject" id="reject">Send back</button><button class="btn pri" type="button" data-act="approve" id="approve" ${S.busy ? 'disabled' : ''}>Approve &amp; run</button>`;
+        // Discard sits on the left, away from Approve.
+        return `${lb('Your call')}<button class="btn bad discard" type="button" data-act="cancel" data-discard="1" id="discard">Discard card</button><span class="txt">Approve to start building.</span><button class="btn" type="button" data-act="reject" id="reject">Send back</button><button class="btn pri" type="button" data-act="approve" id="approve" ${S.busy ? 'disabled' : ''}>Approve &amp; run</button>`;
       }
       case 'approved': return `${lb('Approved')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Starting\u2026')}</span>${cancel}`;
       case 'building':
         if (!t.phase) return `${lb('Your call')}<span class="txt">Type in the terminal under Running.</span>${show}${cancel}`;
-        return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">taking over after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>`}${cancel}`;
+        return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">you continue after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`}${cancel}`;
       case 'ended': return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
         const tf = t.question && t.question.source === 'terraform';
-        return `${lb('Your call')}<span class="txt">${tf ? 'Take over to continue.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
+        return `${lb('Your call')}<span class="txt">${tf ? 'Infrastructure changes are yours to make: continue it yourself.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
       }
       case 'ready':
-        if (t.pushed) return `${lb('Your call')}<span class="txt">Pushed <span class="mono">${E(short(t.pushed.sha, 7))}</span>. Mark done to clean up.</span><button class="btn" type="button" data-act="push">Push again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
-        return `${lb('Your call')}<span class="txt">Review the changes, then push.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="takeover">Take over</button><button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Push branch</button>`;
+        if (t.pushed) return `${lb('Your call')}<span class="txt">Sent to your repo. Mark done to clean up.</span><button class="btn" type="button" data-act="push">Send again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
+        return `${lb('Your call')}<span class="txt">Look over the changes, then send them to your repo.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="takeover">${ICON.term} Continue myself</button><button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Send to my repo</button>`;
       case 'done': return lb('Done');
       case 'failed': return `${lb('Failed')}<span class="sp"></span><button class="btn pri" type="button" data-act="retry">Plan again</button>`;
       case 'cancelled': return lb('Cancelled');
@@ -562,7 +579,7 @@
       else if (t.status === 'blocked' || t.status === 'failed') top = `<div class="box badb"><h3 class="bad">${E(STATUS[t.status][0])}</h3><p>${E(t.note || '')}</p></div>`;
       else if (t.status === 'done') top = pushBox(t);
     }
-    return top + `<div class="box"><div class="row"><h3>Activity</h3><span class="sp"></span><label class="switch"><input type="checkbox" id="raw" data-act="raw" ${S.raw ? 'checked' : ''}><span>Raw</span></label></div>
+    return top + `<div class="box"><div class="row"><h3>Activity</h3><span class="sp"></span><details class="kebab" id="act-more" ${S.actMore ? 'open' : ''}><summary data-act="act-more" aria-label="More options" title="More options">${ICON.dots}</summary><div class="kmenu"><label class="switch"><input type="checkbox" id="raw" data-act="raw" ${S.raw ? 'checked' : ''}><span>Show raw output</span></label></div></details></div>
       <div class="feed" id="feed">${timeline(t)}</div></div>`;
   }
   const runKind = id => { const m = /^cm-([a-z]+)-/.exec(id || ''); return m ? m[1] : ''; };
@@ -580,12 +597,12 @@
     const d = e.data || {}, at = e.at;
     switch (e.kind) {
       case 'task.queued': return ev('\u25b8', '<div class="t2">Queued for planning</div>', at);
-      case 'tree.ready': return ev('\u25b8', `<div class="t2">Branch ready \u00b7 from <span class="mono">${E(short(d.base_sha, 7))}</span></div>`, at);
-      case 'plan.started': return ev('\u25b8', `<div class="t2">Planner started \u00b7 <span class="mono">${E(d.model || '')}</span>${d.sandbox ? ` \u00b7 ${E(d.sandbox)}` : ''}</div>`, at);
-      case 'plan.ready': return ev('\u2713', `<div>Plan ready${d.cost_usd != null ? ` \u00b7 $${(+d.cost_usd).toFixed(2)}` : ''} <button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="sub" data-sub="plan">see the plan</button></div>`, at, '', 'okc');
+      case 'tree.ready': return ev('\u25b8', '<div class="t2">Working copy ready</div>', at);
+      case 'plan.started': return ev('\u25b8', '<div class="t2">Planner started</div>', at);
+      case 'plan.ready': return ev('\u2713', `<div>Plan ready${d.cost_usd != null ? ` \u00b7 $${(+d.cost_usd).toFixed(2)}` : ''} <button type="button" class="lnk" data-act="sub" data-sub="plan">See the plan</button></div>`, at, '', 'okc');
       case 'plan.failed': return ev('\u2717', `<div>Planning failed: ${E(d.error || d.reason || '')}</div>`, at, '', 'badc');
       case 'task.rejected': return ev('\u21a9', `<div>You sent the plan back: \u201c${E(d.feedback || '')}\u201d</div>`, at);
-      case 'task.approved': { const b = d.binding || {}; const bud = b.budget && (b.budget.turns != null || b.budget.minutes != null || b.budget.dollars != null) ? ` \u00b7 budget ${[b.budget.turns != null && b.budget.turns + ' turns', b.budget.minutes != null && b.budget.minutes + ' min', b.budget.dollars != null && '$' + b.budget.dollars].filter(Boolean).join(' / ')}` : ''; return ev('\u2713', `<div>You approved \u00b7 <b>${E(b.mode || '')}</b>${b.models ? ` \u00b7 build <span class="mono">${E(b.models.build)}</span>` : ''}${E(bud)}</div>`, at, '', 'okc'); }
+      case 'task.approved': { const b = d.binding || {}; const bud = b.budget && (b.budget.turns != null || b.budget.minutes != null || b.budget.dollars != null) ? ` \u00b7 budget ${[b.budget.turns != null && b.budget.turns + ' turns', b.budget.minutes != null && b.budget.minutes + ' min', b.budget.dollars != null && '$' + b.budget.dollars].filter(Boolean).join(' / ')}` : ''; return ev('\u2713', `<div>You approved \u00b7 <b>${E(b.mode || '')}</b>${E(bud)}</div>`, at, '', 'okc'); }
       case 'step.started': return ev('\u25b8', `<div class="t2">${E({ build: d.resumed ? 'Builder resumed' : 'Builder started', checks: 'Checks started', review: 'Reviewer started', auto_answer: 'Auto-answerer started' }[d.phase] || 'Step started')}${d.mode ? ` \u00b7 ${E(d.mode)}` : ''}</div>`, at);
       case 'run.started': return '';
       case 'run.finished': return d.is_error || d.cancelled || (d.exit_code != null && d.exit_code !== 0) ? ev('\u2717', `<div>Run ${d.cancelled ? 'stopped' : 'failed'}${d.exit_code != null ? ` (exit ${E(d.exit_code)})` : ''}</div>`, at, '', 'badc') : '';
@@ -602,9 +619,9 @@
       case 'step.resumed': return ev('\u21bb', `<div class="t2">Resumed after a restart${d.phase ? ` \u00b7 ${E(d.phase)}` : ''}</div>`, at);
       case 'session.killed': return ev('\u25a0', '<div class="t2">Session stopped</div>', at);
       case 'session.terminal_opened': return ev('$', '<div class="t2">Opened in your terminal</div>', at);
-      case 'takeover.requested': return ev('\u21b3', '<div>You asked to take over</div>', at);
+      case 'takeover.requested': return ev('\u21b3', '<div>You chose to continue yourself</div>', at);
       case 'task.ready': return ev('\u2713', '<div>Ready</div>', at, '', 'okc');
-      case 'branch.pushed': return ev('\u2191', `<div>Pushed <span class="mono">${E(d.branch || '')}</span> \u00b7 <span class="mono">${E(short(d.sha, 7))}</span>${d.to ? ` to <span class="mono">${E(d.to)}</span>` : ''}</div>`, at, '', 'okc');
+      case 'branch.pushed': return ev('\u2191', '<div>Sent to your repo</div>', at, '', 'okc');
       case 'task.finished': return ev(d.outcome === 'done' ? '\u2713' : '\u2717', `<div>Marked ${E(d.outcome || '')}</div>`, at, '', d.outcome === 'done' ? 'okc' : 'badc');
       case 'task.cancelled': return ev('\u2717', `<div>Cancelled${d.reason ? `: ${E(d.reason)}` : ''}</div>`, at);
       case 'task.blocked': return ev('!', `<div class="bad">Blocked: ${E(d.note || d.reason || '')}</div>`, at, '', 'badc');
@@ -672,8 +689,8 @@
   function runBlock(rid, t) {
     const r = S.runs[rid], kind = runKind(rid);
     const name = { plan: 'Planner', build: 'Builder', answer: 'Auto-answerer', review: 'Reviewer' }[kind] || 'Run';
-    const init = r && r.lines.find(l => l.type === 'system' && l.subtype === 'init'), ia = (init && init.args) || [], model = init && (init.model || (ia.indexOf('--model') >= 0 ? ia[ia.indexOf('--model') + 1] : ''));
-    const head = `<div class="runhead"><span>${E(name)}</span>${model ? `<span class="mono">${E(model)}</span>` : ''}<span class="mono mu" title="${A(rid)}">${E(rid.replace(/^cm-[a-z]+-/, ''))}</span></div>${r && r.prompt ? `<details class="prompt"><summary>Prompt</summary><div class="md">${MD(r.prompt)}</div></details>` : ''}`;
+    // Model and run id stay in Details (and Raw); the activity names the step.
+    const head = `<div class="runhead"><span title="${A(rid)}">${E(name)}</span></div>${r && r.prompt ? `<details class="prompt"><summary>Prompt</summary><div class="md">${MD(r.prompt)}</div></details>` : ''}`;
     if (!r) return head + '<div class="mu">Loading\u2026</div>';
     if (S.raw) return head + r.lines.map(l => `<div class="ev raw"><div class="bd">${E((l.type === 'crowmark.raw' ? l.text : JSON.stringify(l)).slice(0, 3000))}</div></div>`).join('');
     const evs = runEvents(r); let said = false; const out = [];
@@ -735,9 +752,13 @@
       <div class="row"><button class="btn pri" type="button" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''}>${ICON.term} Open in terminal</button>${tip('openterm')}${others > 0 ? `<span class="mu">+${others} terminal${others > 1 ? 's' : ''} attached</span>` : ''}</div>
       ${termSwitch()}${termCmdView(t.id, true)}</div>`;
   }
+  // Sending the result to your repo: once there is one to send (Ready, ended,
+  // done), or when the only stop is possible credentials (send anyway or not).
+  const canSend = t => ['ready', 'ended', 'done'].includes(t.status) || (t.status === 'needs_you' && (t.question || {}).source === 'secrets');
   function pushBox(t) {
+    if (!canSend(t)) return '';
     const p = t.pushed;
-    return `<div class="box" id="push"><div class="row"><b>Branch <span class="mono">${E(t.tree || '')}</span></b>${p ? `<span class="chip ok t-ok">pushed ${E(short(p.sha, 10))}</span>` : ''}${p && p.to ? `<span class="mu mono">\u2192 ${E(p.to)}</span>` : ''}<span class="sp"></span><button class="btn sm" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Push again' : 'Push branch'}</button></div></div>`;
+    return `<div class="box" id="push"><div class="row"><b>${p ? 'Sent to your repo' : 'Your changes'}</b>${p ? '<span class="chip ok t-ok">sent</span>' : ''}<span class="sp"></span><button class="btn sm" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Send again' : 'Send to my repo'}</button></div></div>`;
   }
 
   const AUTO_NOTE = 'Auto: read the changes before you push.';
@@ -746,7 +767,7 @@
     if (t.status === 'awaiting_approval') return approvalView(t);
     const plan = t.plan;
     if (!plan) return `<div class="box"><p class="t2">${t.status === 'planning' ? 'Writing the plan\u2026' : 'No plan yet.'}</p></div>`;
-    return `<div class="box"><h3>${t.approval ? 'Approved plan' : 'Plan'} <span class="mono" style="text-transform:none;letter-spacing:0">${E(short(plan.hash, 10))}</span>${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}</h3>${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>`;
+    return `<div class="box"><h3>${t.approval ? 'Approved plan' : 'Plan'}${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}</h3>${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>`;
   }
   function approvalView(t) {
     const p = t.proposal; if (!p) return '<div class="box">Loading the plan\u2026</div>';
@@ -759,7 +780,7 @@
     return `<div id="approval" style="display:flex;flex-direction:column;gap:12px">
       <div class="box you"><h3>Plan ${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}${p.terraform ? '<span class="chip bad">terraform \u2192 manual only</span>' : ''}</h3>
         ${secretsWarn(p.secrets)}${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>
-      <div class="box" id="approve-box"><div class="row"><h3>Mode ${tip('modes')}</h3>
+      <div class="box" id="approve-box"><div class="lead">Choose how much it may decide alone.</div><div class="row"><h3>Mode ${tip('modes')}</h3>
         <span class="seg modes" role="radiogroup" aria-label="Mode">${(p.modes || []).map(x => `<button class="mode" type="button" role="radio" aria-checked="${cur === x.requested}" data-act="mode" data-v="${A(x.requested)}" ${x.available ? '' : 'disabled'} ${x.available ? (x.effective !== x.requested ? `title="Runs as ${A(x.effective)}"` : '') : 'title="Not available here"'}>${E(cap1(x.requested))}${x.available && x.effective !== x.requested ? ` \u2192 ${E(x.effective)}` : ''}</button>`).join('')}</span></div>
         ${(p.why || []).length ? `<div class="mu">${E(p.why.join('; '))}</div>` : ''}
         <div class="t2" id="auto-note" ${cur === 'auto' ? '' : 'hidden'}>${E(AUTO_NOTE)}</div>
@@ -767,8 +788,7 @@
         ${ag ? `<div class="conseq" id="consequence">Runs in <b>${copies() ? `copy ${E(ws ? ws.crow : '?')} \u00b7 ` : ''}${E(t.sandbox)}</b> \u00b7 ${n + 1} of ${E(max ?? '?')} running \u00b7 ~${est.toFixed(1)} of ${E(m.limit_gb ?? '?')} GB</div>` : ''}
         <details class="models" id="models" ${S.modelsOpen ? 'open' : ''}><summary data-act="models-toggle">Models &amp; budget <span id="est" class="mu" style="font-weight:400"></span></summary>
           <div class="mtable">${rows}</div>
-        <div class="budget"><span class="t2" style="display:inline-flex;align-items:center;gap:4px">Budget ${tip('budget')}</span><label>turns <input class="in num" id="b-turns" data-draft="b-turns" type="number" min="1" placeholder="no limit" value="${A(dv('b-turns', b.budget.turns))}"></label><label>minutes <input class="in num" id="b-min" data-draft="b-min" type="number" min="1" placeholder="no limit" value="${A(dv('b-min', b.budget.minutes))}"></label><label>$ <input class="in num" id="b-usd" data-draft="b-usd" type="number" min="0.01" step="0.01" placeholder="no limit" value="${A(dv('b-usd', b.budget.dollars))}"></label></div>
-        <div class="binds">plan ${E(short(b.plan_hash, 12))} \u00b7 base ${E(short(b.base_sha, 10))}</div></details></div>
+        <div class="budget"><span class="t2" style="display:inline-flex;align-items:center;gap:4px">Budget ${tip('budget')}</span><label>turns <input class="in num" id="b-turns" data-draft="b-turns" type="number" min="1" placeholder="no limit" value="${A(dv('b-turns', b.budget.turns))}"></label><label>minutes <input class="in num" id="b-min" data-draft="b-min" type="number" min="1" placeholder="no limit" value="${A(dv('b-min', b.budget.minutes))}"></label><label>$ <input class="in num" id="b-usd" data-draft="b-usd" type="number" min="0.01" step="0.01" placeholder="no limit" value="${A(dv('b-usd', b.budget.dollars))}"></label></div></details></div>
       <div class="box"><h3>Send back</h3><textarea class="ta" id="feedback" data-draft="feedback" placeholder="What should the planner change?">${E(draft('feedback'))}</textarea></div></div>`;
   }
   function estimate() {
@@ -790,7 +810,7 @@
         ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks</div>'}
         <div class="krow"><span class="${r.approved === false ? 'bad' : 'ok'}">${r.approved === false ? '\u2717' : '\u2713'}</span><span class="grow"><b>Review</b></span></div><div class="md">${MD(r.notes || '(no notes)')}</div></div>`;
     }
-    const push = ['ready', 'needs_you', 'ended', 'done'].includes(t.status) ? pushBox(t) : '';
+    const push = pushBox(t);
     if (['queued', 'blocked', 'planning', 'awaiting_approval', 'approved'].includes(t.status) && !t.tree) return top + '<div class="box"><p class="t2">No changes yet.</p></div>';
     const d = S.diff;
     let diff;
@@ -801,7 +821,7 @@
         const c = l.startsWith('diff --git') ? 'f' : l.startsWith('@@') ? 'h2' : l.startsWith('+') && !l.startsWith('+++') ? 'a' : l.startsWith('-') && !l.startsWith('---') ? 'd' : '';
         return `<div class="${c}">${E(l) || ' '}</div>`;
       }).join('');
-      diff = `<div class="box"><div class="row"><h3>${E(d.files.length)} file${d.files.length === 1 ? '' : 's'} changed</h3><span class="mono mu">${E(short(d.base, 10))}..${E(d.branch)}</span><span class="sp"></span><button class="btn sm" type="button" data-act="diff-reload">Refresh</button></div>
+      diff = `<div class="box"><div class="row"><h3>${E(d.files.length)} file${d.files.length === 1 ? '' : 's'} changed</h3><span class="sp"></span><button class="btn sm" type="button" data-act="diff-reload">Refresh</button></div>
         ${secretsWarn(d.secrets)}${d.files.map(f => `<div class="krow"><span class="grow mono">${E(f)}</span></div>`).join('') || '<div class="mu">none</div>'}
         ${d.truncated ? '<div class="mu">Showing the first 400 KB.</div>' : ''}<div class="diff" id="diff">${rows}</div></div>`;
     }
@@ -842,7 +862,7 @@
       return `<div class="bub"><div class="who">master \u00b7 ${E(d.trigger === 'watch' ? 'check' : 'reply')} \u00b7 ${E(hhmm(h.at))}</div>${d.error ? `<span class="bad">${E(d.error)}</span>` : `<div class="md">${MD(d.summary || '')}</div>`}${acts ? `<div style="margin-top:4px">${acts}</div>` : ''}</div>`;
     }).join('');
     return `<section class="drawer" id="drawer" aria-label="Master agent">
-      <div class="dhead"><div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="live" aria-hidden="true"></span><span class="mu">${m.watch_minutes ? `Every ${E(m.watch_minutes)} min` : 'On request'} \u00b7 <span class="mono">${E(m.model)}</span></span></div>
+      <div class="dhead"><div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="live" aria-hidden="true"></span><span class="mu">${m.watch_minutes ? `Checks every ${E(m.watch_minutes)} min` : 'On request'}</span></div>
         <h1 class="row" style="gap:6px">Master agent ${tip('master')}</h1></div>
       <div class="dbody" data-keep="master" data-stick="1"><div id="master-chat">${items || '<div class="mu">No messages yet.</div>'}</div>
         <div class="box"><label for="ask" class="mu">Ask</label><textarea class="ta" id="ask" data-draft="ask" rows="2" placeholder="e.g. is anything stuck?">${E(S.draft['|ask'] || '')}</textarea></div></div>
@@ -917,9 +937,11 @@
         T.opened = true;
         T.term.open(T.el);
         termFit(T);
-        T.ro = new ResizeObserver(() => termFit(T)); T.ro.observe(T.el);
+        // Re-fit whenever the pane (its slot) changes size: dragged, split, folded.
+        T.ro = new ResizeObserver(() => requestAnimationFrame(() => termFit(T))); T.ro.observe(T.el);
         termConnect(T);
       }
+      if (T.slot !== slot) { if (T.slot) T.ro.unobserve(T.slot); T.slot = slot; T.ro.observe(slot); requestAnimationFrame(() => termFit(T)); }
     }
     for (const id of [...TT.keys()]) if (!seen.has(id) && !$(`#sess .pane[data-task="${CSS.escape(id)}"]`)) termDrop(id);
   }
@@ -965,7 +987,7 @@
     if (!r) return head + '<span class="dim">waiting for output\u2026</span>';
     const out = [];
     for (const e of runEvents(r)) {
-      if (e.k === 'init') out.push(`<span class="dim">\u25b8 started${e.model ? ' \u00b7 ' + E(e.model) : ''}</span>`);
+      if (e.k === 'init') out.push('<span class="dim">\u25b8 started</span>');
       else if (e.k === 'say') out.push(`<span class="say">\u25cf ${E(e.text.trim())}</span>`);
       else if (e.k === 'look') out.push(...e.items.map(x => `<span class="gr">\u25cf</span> ${E(x.name)}(${E(pathOf(x.input) || x.input.pattern || '')})`));
       else if (e.k === 'tool') {
@@ -1024,7 +1046,7 @@
       <div class="phead"><div class="r1">${you ? '<span class="youdot" aria-hidden="true"></span>' : '<span class="live" aria-hidden="true"></span>'}
         <span class="who ${you ? (t ? 'you' : 'ext') : 'agent'}">${E(who)}</span>
         ${term ? `<button class="btn sm" type="button" data-act="open-term" data-id="${A(t.id)}" aria-label="Open in terminal">${ICON.term} Open<span class="wide"> in terminal</span></button>` : ''}
-        ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">taking over</span>' : `<button class="btn sm pri" type="button" data-act="takeover" data-id="${A(t.id)}">${ICON.term} Take over</button>`) : ''}
+        ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">you continue next</span>' : `<button class="btn sm" type="button" data-act="takeover" data-id="${A(t.id)}" aria-label="Continue myself">${ICON.term} Continue<span class="wide"> myself</span></button>`) : ''}
         <button class="ib lay" type="button" data-act="solo" data-key="${A(s.key)}" aria-label="${solo ? 'Back to split' : 'Expand this pane'}">${solo ? ICON.shrink : ICON.expand}</button>
         <button class="ib" type="button" data-act="closepane" data-key="${A(s.key)}" aria-label="Close this pane">${ICON.close}</button></div>
         ${t ? `<button type="button" class="pt" data-act="select" data-id="${A(t.id)}"><span class="mono mu">${E(sid(t.id))}</span> ${E(t.title)}</button>` : `<span class="pt">${E(s.task && s.title ? `In ${sid(s.task)} ${s.title}` : 'Not a card')}</span>`}
@@ -1049,7 +1071,8 @@
     dirty.sess = false;
     const all = allSessions();
     if (rcol()) {
-      el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="rcol" aria-label="Show what\u2019s running" id="rcol-open">${ICON.left}</button>${all.map(s => `<button class="railsbx" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="${A(runName(s))}">${isYou(s) ? '<span class="youdot"></span>' : '<span class="live"></span>'}<span>${E(s.kind !== 'external' ? sid(s.task) : 'you')}</span></button>`).join('')}</div>`;
+      el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="rcol" aria-label="Show what\u2019s running" id="rcol-open">${ICON.left}</button>${all.map(s => `<button class="railsbx" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="${A(runName(s))}">${isYou(s) ? '<span class="youdot"></span>' : '<span class="live"></span>'}<span>${E(s.kind !== 'external' ? sid(s.task) : 'you')}</span></button>`).join('')}
+        <button class="railhint" type="button" data-act="rcol" tabindex="-1" aria-hidden="true">Running: watch the work live \u00b7 open</button></div>`;
       termMount();
       return;
     }
@@ -1077,7 +1100,8 @@
   function renderPtabs() {
     const el = $('#ptabs'); if (!el) return;
     const n = needList().length, live = allSessions().length;
-    el.innerHTML = [['fleet', 'Fleet', ''], ['board', 'Board', n ? `${n} waiting` : ''], ['sess', 'Running', `${live}`]].map(([k, l, b]) => `<button type="button" role="tab" aria-selected="${S.ptab === k}" data-act="ptab" data-v="${k}" id="ptab-${k}">${l}${b ? `<span class="${k === 'board' ? 'bdg' : 'mu'}">${E(b)}</span>` : ''}</button>`).join('');
+    const ic = { fleet: ICON.fleet, board: ICON.board, sess: ICON.running };
+    el.innerHTML = [['fleet', 'Fleet', '', ''], ['board', 'Board', n ? `${n}` : '', `${n} waiting on you`], ['sess', 'Running', live ? `${live}` : '', `${live} running`]].map(([k, l, b, said]) => `<button type="button" role="tab" aria-selected="${S.ptab === k}" data-act="ptab" data-v="${k}" id="ptab-${k}" aria-label="${A(l + (b ? ', ' + said : ''))}"><span class="pti">${ic[k]}</span><span class="ptl">${l}</span>${b ? `<span class="${k === 'board' ? 'bdg' : 'cnt'}" aria-hidden="true">${E(b)}</span>` : ''}</button>`).join('');
   }
   // After the shown panes change: fetch what they need (run output, pane ids), then redraw them.
   function panesChanged() { render(); refreshPanes().then(() => { renderSess(); renderStreams(); }).catch(() => {}); }
@@ -1085,6 +1109,7 @@
     S.closed.delete(key);
     const i = S.panes.indexOf(key);
     if (i < 0 || i >= S.layout || phone()) S.panes = [key, ...S.panes.filter(x => x !== key)];
+    if (rcol()) lsSet('cm-rcol', 'open');
     S.focusPane = key; S.rcol = false;
     if (phone()) S.ptab = 'sess';
   }
@@ -1138,7 +1163,8 @@
 
   const handlers = {
     project: el => { S.pid = el.value; lsSet('cm-project', S.pid); S.sel = null; S.drawer = null; S.panes = []; loadCards().then(render); },
-    theme: el => { S.theme = el.dataset.v; lsSet('cm-theme', S.theme === 'system' ? null : S.theme); render(); },
+    theme: el => { S.theme = el.dataset.v; S.themeMenu = false; lsSet('cm-theme', S.theme === 'system' ? null : S.theme); render(); const b = $('#theme-toggle'); if (b) b.focus(); },
+    'theme-menu': () => { S.themeMenu = !S.themeMenu; renderTop(); const m = $('#theme-menu [aria-checked=true]'); if (m) m.focus(); },
     cap: el => act('cap', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/mode_cap`, { mode_cap: el.value }), 'Mode cap saved').catch(() => {}),
     maxsbx: el => act('maxsbx', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/max_sandboxes`, { max_sandboxes: +el.dataset.v }), `Max sandboxes: ${el.dataset.v}`).catch(() => {}),
     pull: el => act('pull', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/pull`), r => r.results.map(x => `${x.project}: ${x.message}`).join(' \u00b7 ')).catch(() => {}),
@@ -1164,13 +1190,16 @@
     sub: el => { S.sub = el.dataset.sub; S.subPicked = true; renderBoard(); refreshTask().then(renderBoard); },
     agent: el => { S.agent = el.dataset.v; renderBoard(); },
     raw: el => { S.raw = el.checked; renderBoard(); },
+    'act-more': (el, e) => { e.preventDefault(); S.actMore = !S.actMore; const d = el.parentNode; if (d) d.open = S.actMore; },
+    'more-toggle': (el, e) => { e.preventDefault(); S.moreOpen = S.moreOpen || new Set(); const k = el.dataset.ws; if (S.moreOpen.has(k)) S.moreOpen.delete(k); else S.moreOpen.add(k); const d = el.parentNode; if (d) d.open = S.moreOpen.has(k); },
     'models-toggle': (el, e) => { e.preventDefault(); S.modelsOpen = !S.modelsOpen; const d = $('#models'); if (d) d.open = S.modelsOpen; },
     select: el => select(el.dataset.id),
     close: () => closeDrawer(),
-    lcol: () => { S.lcol = !lcol(); render(); },
-    rcol: () => { S.rcol = !rcol(); if (S.rcol) S.sfocus = false; panesChanged(); },
+    lcol: () => { S.lcol = !lcol(); lsSet('cm-lcol', S.lcol ? 'closed' : 'open'); render(); },
+    rcol: () => { S.rcol = !rcol(); lsSet('cm-rcol', S.rcol ? 'closed' : 'open'); if (S.rcol) S.sfocus = false; panesChanged(); },
     lane: el => {
       const k = el.dataset.v;
+      S.minLanes = [...minLanes()];
       if (S.minLanes.includes(k)) {
         S.minLanes = S.minLanes.filter(x => x !== k);
         // Not enough room for another full column: fold the other edge one.
@@ -1186,7 +1215,7 @@
     solo: el => { const k = el.dataset.key; if (S.sfocus && S.layout === 1) { S.sfocus = false; S.layout = 2; } else { S.panes = [k, ...S.panes.filter(x => x !== k)]; S.layout = 1; S.sfocus = true; } S.focusPane = k; panesChanged(); },
     closepane: el => { const k = el.dataset.key; S.panes = S.panes.filter(x => x !== k); S.closed.add(k); if (S.layout > 1 && S.panes.length < S.layout) S.layout = Math.max(1, S.panes.length >= 2 ? 2 : 1); panesChanged(); },
     showsess: el => { showSess(el.dataset.key); panesChanged(); },
-    'nc-open': el => { S.newcard = el.dataset.col; S.minLanes = S.minLanes.filter(x => x !== el.dataset.col); S.pcol = el.dataset.col; closeDrawerQuiet(); renderBoard(); const t = $('#nc-title'); if (t) t.focus(); },
+    'nc-open': el => { S.newcard = el.dataset.col; if (S.minLanes) S.minLanes = S.minLanes.filter(x => x !== el.dataset.col); S.pcol = el.dataset.col; closeDrawerQuiet(); renderBoard(); const t = $('#nc-title'); if (t) t.focus(); },
     'nc-cancel': () => { S.newcard = null; renderBoard(); },
     'nc-save': el => {
       const title = $('#nc-title').value.trim(); if (!title) { toast('Give the card a title'); return; }
@@ -1218,14 +1247,14 @@
       act('reject', () => call('POST', `/api/cm/tasks/${tid()}/reject`, { feedback: fb }), 'Sent back to the planner').then(clearDrafts('feedback', ...APPROVAL)).catch(() => {});
     },
     retry: () => act('retry', () => call('POST', `/api/cm/tasks/${tid()}/retry`), 'Queued again').catch(() => {}),
-    cancel: el => { if (confirm('Cancel this card? It goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
+    cancel: el => { if (confirm(el.dataset.discard ? 'Discard this plan? The card goes back to Backlog.' : 'Cancel this card? It goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
     answer: () => {
       const add = { turns: num('#add-turns'), minutes: num('#add-min'), dollars: num('#add-usd') };
       const text = ($('#answer') || {}).value ?? draft('answer');
       const body = { text, ...(add.turns || add.minutes || add.dollars ? { add_budget: add } : {}) };
       act('answer', () => call('POST', `/api/cm/tasks/${tid()}/answer`, body), 'Answered').then(clearDrafts('answer', 'add-turns', 'add-min', 'add-usd')).catch(() => {});
     },
-    takeover: el => { const card = (el.dataset.id) || S.sel; act('takeover', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/takeover`), r => r.pending ? 'Taking over after this run' : 'Session opened').then(r => { if (r && !r.pending) { showSess('t:' + card); render(); } }).catch(() => {}); },
+    takeover: el => { const card = (el.dataset.id) || S.sel; act('takeover', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/takeover`), r => r.pending ? 'You continue after this run' : 'Your session is open').then(r => { if (r && !r.pending) { showSess('t:' + card); render(); } }).catch(() => {}); },
     finish: el => act('finish', () => call('POST', `/api/cm/tasks/${tid()}/finish`, { outcome: el.dataset.outcome }), el.dataset.outcome === 'done' ? 'Done' : 'Marked failed').catch(() => {}),
     reopen: () => { const card = S.sel; act('reopen', () => call('POST', `/api/cm/tasks/${tid()}/reopen`), 'Session reopened').then(() => { showSess('t:' + card); render(); }).catch(() => {}); },
     'open-term': el => {
@@ -1249,9 +1278,10 @@
       const id = el.dataset.id, inp = el.parentNode.querySelector('.send');
       act('send', () => call('POST', `/api/cm/tasks/${encodeURIComponent(id)}/send`, { text: inp ? inp.value : '' }), 'Sent').then(() => { delete S.draft['|send-' + id]; renderSess(); }).catch(() => {});
     },
-    push: () => act('push', () => call('POST', `/api/cm/tasks/${tid()}/push`, {}), r => `Pushed ${r.branch}`).catch(e => {
-      if (e.info && e.info.secrets && confirm(`${e.message}\n\n${e.info.secrets.map(f => `${f.kind} in ${f.file}:${f.line}`).join('\n')}\n\nPush anyway?`)) {
-        act('push', () => call('POST', `/api/cm/tasks/${tid()}/push`, { allow_secrets: true }), r => `Pushed ${r.branch}`).catch(() => {});
+    push: () => act('push', () => call('POST', `/api/cm/tasks/${tid()}/push`, {}), 'Sent to your repo').catch(e => {
+      const br = (S.task && S.task.tree) || (syTask(S.sel) || {}).tree || '';
+      if (e.info && e.info.secrets && confirm(`${e.message}\n\n${e.info.secrets.map(f => `${f.kind} in ${f.file}:${f.line}`).join('\n')}\n\nSend${br ? ` branch ${br}` : ''} to your repo anyway?`)) {
+        act('push', () => call('POST', `/api/cm/tasks/${tid()}/push`, { allow_secrets: true }), 'Sent to your repo').catch(() => {});
       }
     }),
     'diff-reload': () => { S.diff = null; renderBoard(); refreshTask().then(renderBoard); },
@@ -1264,6 +1294,7 @@
   function closeDrawerQuiet() { if (S.sel || S.drawer) { S.sel = null; S.task = null; S.drawer = null; } }
 
   document.addEventListener('click', e => {
+    if (S.themeMenu && !e.target.closest('.mwrap')) { S.themeMenu = false; renderTop(); }
     const el = e.target.closest('[data-act]');
     if (!el || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && el.type !== 'button')) {
       const card = !el && e.target.closest('[data-card]'); if (card) select(card.dataset.card); return;
@@ -1280,6 +1311,7 @@
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       if ($('#tip.on')) { hideTip(); return; }
+      if (S.themeMenu) { S.themeMenu = false; renderTop(); const b = $('#theme-toggle'); if (b) b.focus(); return; }
       if ($('#add[open]')) return;
       if (/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) return;
       if (S.sel || S.drawer) closeDrawer();
@@ -1309,7 +1341,7 @@
     if (c && c.column !== col.dataset.col) call('PUT', '/api/tasks/' + encodeURIComponent(cid), { column: col.dataset.col }).then(() => refresh(true)).catch(err => toast(err.message));
   });
   // Folding the side columns by hand holds until the window crosses a size step.
-  const wcat = () => innerWidth <= 700 ? 0 : innerWidth < 960 ? 1 : innerWidth < 1180 ? 2 : 3;
+  const wcat = () => innerWidth <= 700 ? 0 : innerWidth < 960 ? 1 : innerWidth < 1180 ? 2 : innerWidth < 1360 ? 3 : 4;
   let lastCat = wcat();
   addEventListener('resize', () => { clearTimeout(window.__cmRs); window.__cmRs = setTimeout(() => { if (wcat() !== lastCat) { lastCat = wcat(); S.lcol = S.rcol = null; } render(); }, 120); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => render());

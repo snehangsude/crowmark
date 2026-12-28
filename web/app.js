@@ -117,6 +117,7 @@
           : `<button class="btn" data-act="stop" data-ws="${A(ws.id)}" ${S.busy ? 'disabled' : ''}>Stop sandbox</button>`}`
         : S.pid ? '<span class="mute">This project has no sandbox: add it under Add project.</span>' : ''}</div>
       ${S.sy.dispatch_error ? `<span class="chip t-bad" title="${A(S.sy.dispatch_error)}">dispatcher error</span>` : ''}
+      ${S.sy.sbx_error ? `<span class="chip t-bad" title="${A(S.sy.sbx_error)}">sbx needs a restart</span>` : ''}
       <button class="btn" data-act="${S.sy.paused ? 'resume' : 'pause'}" id="pause">${S.sy.paused ? 'Resume dispatch' : 'Pause dispatch'}</button>
       <button class="btn pri" data-act="add-open" id="add-btn">Add project</button>
       <button class="btn ghost" data-act="signout">Sign out</button>`;

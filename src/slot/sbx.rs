@@ -54,8 +54,68 @@ pub fn ensure_available() -> Result<(), String> {
     }
     match output(&["version"]) {
         Some(o) if o.status.success() => Ok(()),
-        _ => Err("`sbx` is installed but didn't respond. Try `sbx login` first, or check `sbx daemon status`.".into()),
+        Some(o) => Err(needs_restart(&o).unwrap_or_else(|| "`sbx` is installed but didn't respond. Try `sbx login` first, or check `sbx daemon status`.".into())),
+        None => Err("`sbx` is installed but didn't respond. Try `sbx login` first, or check `sbx daemon status`.".into()),
     }
+}
+
+/// `Client Version:  v0.57.0` / `Server Version:  v0.47.0` in sbx's output.
+fn versions(text: &str) -> (Option<String>, Option<String>) {
+    // On their own lines (as `sbx version` prints them) or run together.
+    let find = |label: &str| {
+        let rest = text[text.find(label)? + label.len()..].trim_start().strip_prefix(':')?;
+        rest.split_whitespace().next().map(str::to_string)
+    };
+    (find("Client Version"), find("Server Version"))
+}
+
+/// The one message for "sbx was updated and its daemon needs a restart".
+/// Crowmark never restarts the daemon itself: that stops every running
+/// sandbox, including ones used outside Crowmark.
+pub fn restart_message(client: Option<&str>, daemon: Option<&str>) -> String {
+    let which = match (client, daemon) {
+        (Some(c), Some(d)) => format!(" (client {c}, daemon {d})"),
+        (Some(c), None) => format!(" (client {c})"),
+        (None, Some(d)) => format!(" (daemon {d})"),
+        (None, None) => String::new(),
+    };
+    format!("sbx was updated and its daemon needs a restart{which}. Run `sbx daemon restart` in a terminal — note it stops every running sandbox, including ones you use outside Crowmark — then try again.")
+}
+
+/// sbx refusing to run because its daemon is older than the client and it
+/// can't ask (no terminal) to restart it: that message, else None.
+pub fn daemon_restart_needed(text: &str) -> Option<String> {
+    let l = text.to_lowercase();
+    let asks = l.contains("cannot prompt for restart") || (l.contains("needs to restart") && l.contains("sbx daemon restart"));
+    if !asks {
+        return None;
+    }
+    let (c, d) = versions(text);
+    Some(restart_message(c.as_deref(), d.as_deref()))
+}
+
+/// `sbx version` output whose client and daemon versions differ: (client, daemon).
+pub fn version_mismatch(text: &str) -> Option<(String, String)> {
+    match versions(text) {
+        (Some(c), Some(d)) if c != d => Some((c, d)),
+        _ => None,
+    }
+}
+
+/// For `crowmark doctor`: the restart advice if sbx's client and daemon
+/// versions differ (or sbx says so), else None.
+pub fn daemon_check() -> Option<String> {
+    let o = output(&["version"])?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    daemon_restart_needed(&text).or_else(|| version_mismatch(&text).map(|(c, d)| restart_message(Some(&c), Some(&d))))
+}
+
+/// A failed sbx call that failed because the daemon needs a restart: the message.
+fn needs_restart(o: &std::process::Output) -> Option<String> {
+    if o.status.success() {
+        return None;
+    }
+    daemon_restart_needed(&format!("{}\n{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout)))
 }
 
 /// Can this machine run sbx's microVMs? Linux: KVM. macOS: Apple silicon.
@@ -164,16 +224,25 @@ pub fn parse_table(text: &str) -> Vec<Sandbox> {
 }
 
 pub fn list() -> Vec<Sandbox> {
+    list_checked().unwrap_or_default()
+}
+
+/// The sandboxes, or Err when sbx can't list them because its daemon needs a
+/// restart (any other failure: none listed, as before).
+pub fn list_checked() -> Result<Vec<Sandbox>, String> {
     if let Some(o) = output(&["ls", "--format", "json"]) {
         if o.status.success() {
             if let Some(v) = parse_json(&String::from_utf8_lossy(&o.stdout)) {
-                return v;
+                return Ok(v);
             }
+        } else if let Some(m) = needs_restart(&o) {
+            return Err(m);
         }
     }
     match output(&["ls"]) {
-        Some(o) if o.status.success() => parse_table(&String::from_utf8_lossy(&o.stdout)),
-        _ => vec![],
+        Some(o) if o.status.success() => Ok(parse_table(&String::from_utf8_lossy(&o.stdout))),
+        Some(o) => needs_restart(&o).map_or(Ok(vec![]), Err),
+        None => Ok(vec![]),
     }
 }
 
@@ -235,24 +304,32 @@ pub fn create(name: &str, workspace: &Path, agent: &str, memory: &str, cpus: Opt
         return Ok(());
     }
     let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if let Some(m) = needs_restart(&o) {
+        return Err(format!("Failed to create sandbox {name:?}: {m}"));
+    }
     if is_network_collision(&err) {
         return Err(format!("Failed to create sandbox {name:?}: {}", network_collision_message(name, None)));
     }
     Err(format!("Failed to create sandbox {name:?}{}", if err.is_empty() { String::new() } else { format!(":\n{err}") }))
 }
 
-pub fn stop(name: &str) {
-    let _ = cmd().args(["stop", name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+/// Best effort (a sandbox that's gone is fine), except when sbx can't act
+/// because its daemon needs a restart: that's said.
+pub fn stop(name: &str) -> Result<(), String> {
+    match output(&["stop", name]) {
+        Some(o) => needs_restart(&o).map_or(Ok(()), Err),
+        None => Ok(()),
+    }
 }
 
 /// Ok, or Err(stderr): a failed rm can orphan the sandbox's network, so never swallow it.
 pub fn remove(name: &str) -> Result<(), String> {
     match output(&["rm", name]) {
         Some(o) if o.status.success() => Ok(()),
-        Some(o) => Err({
+        Some(o) => Err(needs_restart(&o).unwrap_or_else(|| {
             let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
             if e.is_empty() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { e }
-        }),
+        })),
         None => Err(format!("{} not found", bin())),
     }
 }
@@ -335,12 +412,36 @@ pub fn exec_capped(name: &str, command: &str, cap: usize, tail: bool) -> Result<
     let (stdout, cut1) = drain(child.stdout.take().unwrap(), cap, tail);
     let (stderr, cut2) = errs.join().unwrap_or_default();
     let status = child.wait().map_err(|e| format!("sbx: {e}"))?;
-    Ok((std::process::Output { status, stdout, stderr }, cut1 || cut2))
+    let o = std::process::Output { status, stdout, stderr };
+    if let Some(m) = needs_restart(&o) {
+        return Err(m);
+    }
+    Ok((o, cut1 || cut2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sbx's own output from a real report (create, after `sbx` was updated).
+    const UPDATED: &str = "Failed to create sandbox \"crow-personal-builds-1-1\":\nClient Version:  v0.57.0 … Server Version:  v0.47.0 …\nwarning: Docker Sandboxes has been updated and needs to restart; all running sandboxes will be stopped\nerror: ensure daemon: cannot prompt for restart: stdin is not a terminal; run the command in an interactive terminal to confirm the restart\n  try: sbx daemon restart\n";
+
+    #[test]
+    fn daemon_needs_restart() {
+        let m = daemon_restart_needed(UPDATED).unwrap();
+        assert_eq!(m, "sbx was updated and its daemon needs a restart (client v0.57.0, daemon v0.47.0). Run `sbx daemon restart` in a terminal — note it stops every running sandbox, including ones you use outside Crowmark — then try again.");
+        assert_eq!(versions(UPDATED), (Some("v0.57.0".into()), Some("v0.47.0".into())));
+        // `sbx version` prints them on their own lines.
+        let v = "Client Version:  v0.57.0\n  Built: today\nServer Version:  v0.47.0\n  Built: before\n";
+        assert_eq!(version_mismatch(v), Some(("v0.57.0".into(), "v0.47.0".into())));
+        assert_eq!(version_mismatch("Client Version: v0.57.0\nServer Version: v0.57.0\n"), None);
+        assert_eq!(version_mismatch("sbx 0.57.0"), None);
+        // Without the versions: still the one message.
+        assert!(daemon_restart_needed("error: ensure daemon: cannot prompt for restart: stdin is not a terminal").unwrap().starts_with("sbx was updated and its daemon needs a restart. Run `sbx daemon restart`"));
+        for other in ["sandbox x already exists", "network crow-x already exists", "error: please restart your terminal", ""] {
+            assert_eq!(daemon_restart_needed(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn json_listing_shapes() {

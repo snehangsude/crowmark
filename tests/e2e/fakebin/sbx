@@ -48,6 +48,18 @@ def shell(name, cmd, stdin_ok, tty=False):
     sys.exit(r.returncode)
 
 cmd = args[0] if args else ""
+# sbx updated, its daemon not restarted yet (the test creates this file): every
+# command but `version` refuses, with sbx's own words.
+if (state / "daemon_outdated").exists():
+    if cmd == "version":
+        print("Client Version:  v0.57.0\n Built: 2026-12-01\n\nServer Version:  v0.47.0\n Built: 2026-10-01"); sys.exit(0)
+    if cmd == "create":
+        print(f'Failed to create sandbox "{args[args.index("--name") + 1]}":', file=sys.stderr)
+    print("Client Version:  v0.57.0\nServer Version:  v0.47.0\n"
+          "warning: Docker Sandboxes has been updated and needs to restart; all running sandboxes will be stopped\n"
+          "error: ensure daemon: cannot prompt for restart: stdin is not a terminal; run the command in an interactive terminal to confirm the restart\n"
+          "  try: sbx daemon restart", file=sys.stderr)
+    sys.exit(1)
 if cmd == "version":
     print("sbx fake 0.0"); sys.exit(0)
 if cmd == "ls":

@@ -418,7 +418,13 @@ impl App {
         }
         let names: Vec<String> = self.agents_of(&ws).into_iter().map(|a| a.sandbox).collect();
         let n2 = names.clone();
-        blocking(move || { for n in &n2 { sbx::stop(n); } Ok(()) }).await?;
+        if let Err(e) = blocking(move || { for n in &n2 { sbx::stop(n)?; } Ok(()) }).await {
+            // Not stopped (sbx's daemon needs a restart): don't hold its cards either.
+            if !was_held {
+                self.record(None, "workspace.released", "crowmark", json!({"workspace": ws_id, "reason": "stop failed"})).map_err(ApiError::Internal)?;
+            }
+            return Err(match e { ApiError::Internal(m) => conflict(m), e => e });
+        }
         self.refresh_agents(true).await;
         self.record(None, "sandbox.stopped", actor, json!({"workspace": ws_id, "sandboxes": names})).map_err(ApiError::Internal)?;
         Ok(json!({"stopped": names}))

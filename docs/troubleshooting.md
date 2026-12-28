@@ -25,6 +25,7 @@ anything marked ✗.
 |---|---|
 | `` `sbx` is not on PATH `` | [Install sbx](https://docs.docker.com/sandboxes-cli/install/), then `sbx login`. If it lives somewhere unusual, set `CROWMARK_SBX` to its path. |
 | `sbx` installed but didn't respond | `sbx login`, then `sbx daemon status`. |
+| sbx daemon is the same version as sbx | sbx was updated but its daemon wasn't restarted (below). |
 | KVM: no `/dev/kvm` (Linux) | Turn on virtualization in the firmware; inside a VM, turn on nested virtualization on its host. `lsmod \| grep kvm` should list it. |
 | KVM: no permission (Linux) | `sudo usermod -aG kvm $USER`, then log out and back in. |
 | Apple silicon (macOS) | sbx needs an M-series Mac on macOS 14+. |
@@ -37,6 +38,21 @@ sandboxes won't start, turn that Windows feature on.
 
 The service keeps the `PATH` it was installed with. If you install sbx (or
 move it) afterwards, run `crowmark service install` again.
+
+## sbx was updated and its daemon needs a restart
+
+After an sbx update, every sandbox command fails until its daemon is
+restarted, and sbx wants you to confirm that in a terminal. Crowmark says:
+
+> sbx was updated and its daemon needs a restart (client v0.57.0, daemon
+> v0.47.0). Run `sbx daemon restart` in a terminal — note it stops every
+> running sandbox, including ones you use outside Crowmark — then try again.
+
+Crowmark never restarts the daemon itself, because of what that stops. Run
+`sbx daemon restart` when that's fine, then repeat what failed: adding a
+project or importing just works again (a failed one leaves nothing behind),
+and cards waiting for the sandbox carry on. `crowmark doctor` shows it as a
+✗ line, and the UI's top bar as **sbx needs a restart**.
 
 ## A card stays in To do
 

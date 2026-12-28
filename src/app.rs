@@ -73,6 +73,8 @@ pub struct App {
     /// a killed planning run and the next attempt never race for it.
     tree_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub last_poll_error: Mutex<Option<String>>,
+    /// Why sbx can't list sandboxes (its daemon needs a restart), if so.
+    pub sbx_error: Mutex<Option<String>>,
     pub term: Terminals,
 }
 
@@ -106,6 +108,7 @@ impl App {
             tree_locks: Mutex::new(HashMap::new()),
             cursor: AtomicU64::new(cursor), cursor_path, cancels: Mutex::new(HashMap::new()), external: Mutex::new(HashMap::new()),
             last_poll_error: Mutex::new(None),
+            sbx_error: Mutex::new(None),
             term: Terminals::default(),
         });
         app.recover()?;
@@ -157,7 +160,21 @@ impl App {
         if !stale {
             return;
         }
-        let listed = tokio::task::spawn_blocking(crate::slot::sbx::list).await.unwrap_or_default();
+        let listed = match tokio::task::spawn_blocking(crate::slot::sbx::list_checked).await.unwrap_or(Ok(vec![])) {
+            Ok(v) => {
+                *self.sbx_error.lock().unwrap() = None;
+                v
+            }
+            Err(e) => {
+                // Said once; what was listed before stays (the sandboxes aren't gone).
+                let mut last = self.sbx_error.lock().unwrap();
+                if last.as_deref() != Some(&e) {
+                    eprintln!("crowmark: {e}");
+                }
+                *last = Some(e);
+                return;
+            }
+        };
         let mut map = self.agents.lock().unwrap();
         for w in self.workspaces() {
             map.insert(w.id.clone(), (Instant::now(), crate::workspaces::agents(&w, &listed)));

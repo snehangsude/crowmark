@@ -401,7 +401,13 @@ fn doctor(cfg: &Config) -> i32 {
         }
     };
     let sbx_bin = slot::sbx::bin();
-    check(slot::sbx::ensure_available().is_ok(), &format!("sbx ({sbx_bin})"), slot::sbx::install_hint());
+    let available = slot::sbx::ensure_available();
+    check(available.is_ok(), &format!("sbx ({sbx_bin})"), available.as_ref().err().map(String::as_str).unwrap_or(""));
+    if available.is_ok() {
+        // Updated sbx, daemon not restarted: every sandbox command fails until it is.
+        let daemon = slot::sbx::daemon_check();
+        check(daemon.is_none(), "sbx daemon is the same version as sbx", daemon.as_deref().unwrap_or(""));
+    }
     let kvm = slot::sbx::ensure_kvm();
     check(kvm.is_ok(), slot::sbx::virtualization_label(), kvm.as_ref().err().map(String::as_str).unwrap_or(""));
     check(slot::git::available(), "git", "install git");

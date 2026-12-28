@@ -100,7 +100,7 @@ async fn state(State(ctx): State<Ctx>) -> Json<Value> {
     };
     Json(json!({
         "paused": paused, "board_cursor": app.cursor(), "journal_seq": app.journal.last_seq(),
-        "dispatch_error": *app.last_poll_error.lock().unwrap(), "workspaces": workspaces, "tasks": tasks,
+        "dispatch_error": *app.last_poll_error.lock().unwrap(), "sbx_error": *app.sbx_error.lock().unwrap(), "workspaces": workspaces, "tasks": tasks,
     }))
 }
 

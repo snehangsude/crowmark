@@ -256,6 +256,70 @@ pub fn drop_staged(host: &Path, branch: &str) {
     git::delete_ref(host, &incoming_ref(branch));
 }
 
+/// A project that can't be cloned, and why.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Problem {
+    pub name: String,
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// What would make `clone_project` fail for `p`, checked before anything
+/// is made: Err(why) if its repo can't be cloned or a secret file that is
+/// there can't be read. Ok(warnings): secret files that are missing (copying
+/// skips them, as `clone_project` does). Relative secret paths are relative
+/// to `root`.
+pub fn check_project(root: &Path, p: &ProjectSpec) -> Result<Vec<String>, String> {
+    let path = &p.path;
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{} doesn't exist (moved or deleted?)", path.display()),
+        std::io::ErrorKind::PermissionDenied => format!("can't read {}: permission denied", path.display()),
+        _ => format!("{}: {e}", path.display()),
+    })?;
+    if !meta.is_dir() {
+        return Err(format!("{} isn't a folder", path.display()));
+    }
+    std::fs::read_dir(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    if !git::is_git_repo(path) {
+        return Err(format!("{} isn't a git repository (no .git in it)", path.display()));
+    }
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        std::fs::read_dir(&dot_git).map_err(|e| format!("can't read {}: {e}", dot_git.display()))?;
+    }
+    let mut warnings = Vec::new();
+    for s in &p.secrets {
+        let src = env::resolve_host_path(s, root);
+        if !src.is_file() {
+            warnings.push(format!("{}: secret file missing, skipped: {}", p.name, src.display()));
+        } else if let Err(e) = std::fs::File::open(&src) {
+            return Err(format!("can't read the secret file {}: {e}", src.display()));
+        }
+    }
+    Ok(warnings)
+}
+
+/// `check_project` for each: the ones that can be cloned, the problems
+/// (all of them, not just the first) and the warnings.
+pub fn check_projects(root: &Path, projects: &[ProjectSpec]) -> (Vec<ProjectSpec>, Vec<Problem>, Vec<String>) {
+    let (mut good, mut bad, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    for p in projects {
+        match check_project(root, p) {
+            Ok(w) => {
+                warnings.extend(w);
+                good.push(p.clone());
+            }
+            Err(reason) => bad.push(Problem { name: p.name.clone(), path: p.path.clone(), reason }),
+        }
+    }
+    (good, bad, warnings)
+}
+
+/// The problems as a list, one per line.
+pub fn problem_list(problems: &[Problem]) -> String {
+    problems.iter().map(|p| format!("  · {}: {}", p.name, p.reason)).collect::<Vec<_>>().join("\n")
+}
+
 /// Clone one project into a crow and copy its secrets.
 pub fn clone_project(root: &Path, crow: u32, p: &ProjectSpec, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let dest = crow_dir(root, crow).join(&p.name);
@@ -278,6 +342,13 @@ pub fn clone_project(root: &Path, crow: u32, p: &ProjectSpec, log: &mut dyn FnMu
 /// Create crow `crow`: clone every project, run hooks, create its sandbox (agent 1).
 pub fn create_crow(root: &Path, cfg: &SlotConfig, crow: u32, log: &mut dyn FnMut(String)) -> Result<String, String> {
     let sd = crow_dir(root, crow);
+    // Every repo checked before anything is made, and every problem said at once.
+    let todo: Vec<ProjectSpec> = cfg.projects.iter().filter(|p| !sd.join(&p.name).exists()).cloned().collect();
+    let (_, problems, _) = check_projects(root, &todo);
+    if !problems.is_empty() {
+        return Err(format!("{} project(s) can't be cloned:\n{}\nFix the path(s) in {}, then try again.",
+            problems.len(), problem_list(&problems), root.join(CONFIG_FILENAME).display()));
+    }
     let name = sandbox_name(&cfg.prefix, crow, 1);
     if sbx::exists(&name) {
         return Err(format!("a sandbox named {name:?} already exists"));
@@ -295,7 +366,13 @@ pub fn create_crow(root: &Path, cfg: &SlotConfig, crow: u32, log: &mut dyn FnMut
     let ctx = hooks::PhaseCtx { cfg, crow, crow_dir: &sd, sandbox: None, env_file: Some(&env_file), skills_allowlist: None };
     hooks::run_phase(root, "post-clone", &ctx)?;
     log(format!("creating sandbox {name} (memory {})", cfg.memory));
-    sbx::create(&name, &sd, "claude", &cfg.memory, None)?;
+    if let Err(e) = sbx::create(&name, &sd, "claude", &cfg.memory, None) {
+        // A create that failed partway may still have made it.
+        if sbx::exists(&name) {
+            let _ = sbx::remove(&name);
+        }
+        return Err(e);
+    }
     let ctx = hooks::PhaseCtx { sandbox: Some(&name), ..ctx };
     if let Err(e) = hooks::run_phase(root, "post-setup", &ctx) {
         // Don't leave a sandbox behind that makes every retry fail.
@@ -317,6 +394,47 @@ mod tests {
             let o = std::process::Command::new("bash").arg("-c").arg(script).current_dir(&dir).output().map_err(|e| e.to_string())?;
             if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).to_string()) }
         }
+    }
+
+    #[test]
+    fn every_problem_checked_before_cloning() {
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("host/web");
+        std::fs::create_dir_all(&good).unwrap();
+        testutil::repo(&good);
+        testutil::commit(&good, "a.txt", "1", "one");
+        let plain = d.path().join("host/plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(d.path().join("host/file"), "x").unwrap();
+        std::fs::write(d.path().join("real.env"), "K=v\n").unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = SlotConfig::parse(&format!(
+            "prefix='x'\n[[project]]\npath='{}'\n[[project.secrets]]\nhost='gone.env'\nclone='.env'\n[[project.secrets]]\nhost='{}'\nclone='.env.2'\n\
+             [[project]]\npath='{}'\n[[project]]\npath='{}'\n[[project]]\npath='{}'\n",
+            good.display(), d.path().join("real.env").display(), d.path().join("host/moved").display(), plain.display(), d.path().join("host/file").display())).unwrap();
+        let (ok, bad, warnings) = check_projects(&root, &cfg.projects);
+        assert_eq!(ok.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["web"]);
+        assert_eq!(bad.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["moved", "plain", "file"], "all of them, not just the first");
+        assert!(bad[0].reason.contains("doesn't exist"), "{:?}", bad[0]);
+        assert!(bad[1].reason.contains("isn't a git repository"), "{:?}", bad[1]);
+        assert!(bad[2].reason.contains("isn't a folder"), "{:?}", bad[2]);
+        assert_eq!(warnings, vec![format!("web: secret file missing, skipped: {}", root.join("gone.env").display())], "a missing secret is a warning");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret = d.path().join("real.env");
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&secret).is_err() {
+                // (Not as root, which reads it anyway.)
+                assert!(check_project(&root, &cfg.projects[0]).unwrap_err().contains("can't read the secret file"));
+            }
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // A crow is refused with the whole list, before anything is made.
+        let e = create_crow(&root, &cfg, 1, &mut |_| {}).unwrap_err();
+        assert!(e.contains("3 project(s) can't be cloned") && e.contains("moved") && e.contains("plain") && e.contains("file") && e.contains("crow.toml"), "{e}");
+        assert!(!crow_dir(&root, 1).exists(), "nothing made");
     }
 
     #[test]

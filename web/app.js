@@ -610,7 +610,10 @@
       case 'secrets.found': return ev('!', `<div class="bad">Possible credentials found${d.count ? ` (${E(d.count)})` : ''}</div>`, at, '', 'badc');
       case 'build.started': return ev('$', '<div>Manual session started</div>', at);
       case 'build.ended': return ev('\u25a0', `<div class="t2">Session ended${d.exit_status != null ? ` (exit ${E(d.exit_status)})` : ''}</div>`, at);
-      case 'build.input': return '';
+      case 'build.input': case 'session.trusted': case 'session.attached': case 'session.detached': return '';
+      case 'build.continue': return ev('\u25b8', '<div class="t2">Carried on</div>', at);
+      case 'step.resumed': return ev('\u21bb', `<div class="t2">Resumed after a restart${d.phase ? ` \u00b7 ${E(d.phase)}` : ''}</div>`, at);
+      case 'session.killed': return ev('\u25a0', '<div class="t2">Session stopped</div>', at);
       case 'session.terminal_opened': return ev('$', '<div class="t2">Opened in your terminal</div>', at);
       case 'takeover.requested': return ev('\u21b3', '<div>You asked to take over</div>', at);
       case 'task.ready': return ev('\u2713', '<div>Ready: built, checked and reviewed</div>', at, '', 'okc');
@@ -747,7 +750,7 @@
   }
   function pushBox(t) {
     const p = t.pushed;
-    return `<div class="box" id="push"><div class="row"><b>Branch <span class="mono">${E(t.tree || '')}</span></b>${p ? `<span class="chip ok t-ok">pushed ${E(short(p.sha, 10))}</span>` : ''}<span class="sp"></span><button class="btn sm ${p || t.status !== 'ready' ? '' : 'pri'}" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Push again' : 'Push branch'}</button></div>
+    return `<div class="box" id="push"><div class="row"><b>Branch <span class="mono">${E(t.tree || '')}</span></b>${p ? `<span class="chip ok t-ok">pushed ${E(short(p.sha, 10))}</span>` : ''}<span class="sp"></span><button class="btn sm" type="button" data-act="push" id="push-btn" ${S.busy ? 'disabled' : ''}>${p ? 'Push again' : 'Push branch'}</button></div>
       <div class="mu" style="font-size:12px">Sends this card's branch to your repo${p && p.to ? ` (<span class="mono">${E(p.to)}</span>)` : ''}. Only Crowmark pushes; agents can't.</div></div>`;
   }
 

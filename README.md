@@ -98,7 +98,7 @@ waits only because every agent is full, and the crow has fewer than that
 many, Crowmark makes the next one: same folder, same memory as agent 1,
 and the project's post-setup hooks run for it (post-clone doesn't: nothing
 is cloned). One at a time per crow; the card shows *making another
-sandbox…* meanwhile. Never while the workspace is stopped (Stop sandbox)
+sandbox…* meanwhile. Never while the workspace is stopped (Stop)
 or dispatch is paused. If making one fails, the card says why and it's
 tried again after 5 minutes.
 
@@ -164,16 +164,16 @@ crow. A failed import leaves nothing behind, so you can just run it again.
 | Give a project another crow (separate clones) | — | `crowmark add --to <ws> --new-crow` |
 | Let a crow make more sandboxes when full | — | `crowmark set <ws> --max-sandboxes N` |
 | Import a slot tool folder | Add project → Import from slot | `crowmark add --import <dir>` |
-| See projects, sandboxes, cards in flight | top bar | `crowmark status` |
+| See projects, sandboxes, cards in flight | Fleet column | `crowmark status` |
 | Bring clones up to date with your repos | Update | `crowmark pull <ws>` (also runs before each plan) |
 | Plan a card | move it to To do | — |
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
 | Send a card's branch to your repo | Push branch | `crowmark push <card> [--allow-secrets]` |
-| Drive a build yourself | Take over (manual), Reopen session | — |
+| Drive a build yourself | Take over, Reopen session | — |
 | Drive a card's live session from your terminal | Open in terminal | `crowmark attach <card>` (Ctrl+] detaches) |
 | Claude Code in a sandbox, in your terminal | — | `crowmark start <ws> [--card id] [--crow n] [--agent n]` |
-| Stop a workspace's sandboxes (its cards wait) | Stop sandbox | `crowmark stop <ws>` |
-| Let its cards run again | Start sandbox | `crowmark start-sandbox <ws>` |
+| Stop a workspace's sandboxes (its cards wait) | Stop (Fleet) | `crowmark stop <ws>` |
+| Let its cards run again | Start (Fleet) | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |
 | Run it in the background from login | — | `crowmark service install` / `status` / `uninstall` |
 
@@ -181,7 +181,7 @@ The CLI talks to the running server (`CROWMARK_URL`, default the `listen`
 address) with your admin token. `crowmark <command> --help` for the rest.
 
 **Modes.** *Manual*: you drive an interactive Claude Code session in the
-card's pane, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
+Sessions column, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
 and colours work; click it to type, click outside to leave). It ends when
 Crowmark stops; **Reopen session** continues it.
 *Assisted* (default): it builds alone and stops for every question.
@@ -194,12 +194,12 @@ review run code the build can change, so read the changes before you push.
 card's live session (or a build you took over): the same session the
 browser shows. Typing in either goes to the same Claude; several terminals
 can attach at once. **Ctrl+]** detaches and leaves the session running.
-**Open in terminal** (Session box) opens your terminal app running that
+**Open in terminal** (on the card and the session's pane) opens your terminal app running that
 command for you: Linux `$TERMINAL` or the first common terminal found on
 your desktop, macOS Terminal (or `$TERMINAL`, e.g. iTerm), Windows Windows
 Terminal or a console window. Where it can't (Docker, no desktop), it shows
-the command to paste. Tick **Open manual sessions in my terminal** (Session
-box or approval card) to have every manual session, take-over and reopen
+the command to paste. Tick **Open manual sessions in my terminal** (on a
+manual card, or when you approve in manual) to have every manual session, take-over and reopen
 open one by itself; off by default (`[defaults] open_sessions_in_terminal`).
 
 **Approval** binds `(task, plan_hash, base_sha, mode, criteria_hash, budget,
@@ -208,7 +208,7 @@ models)`; the server recomputes it and refuses any change. The budget
 limit one run still stops after 12 hours. Pick a model per step (the **?**
 explains each); the ± figure is a rough estimate against the defaults.
 
-**Master agent** (right-hand tab): looks at running cards every
+**Master agent** (Fleet → Open): looks at running cards every
 `[master] watch_minutes`, or when you ask. It can only pause dispatch or
 stop a stuck headless run: it can't approve, answer, type into sessions or
 push.

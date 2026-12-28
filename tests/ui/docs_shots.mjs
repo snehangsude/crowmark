@@ -11,9 +11,12 @@ if (existsSync(PW + '/.browser-libs/fonts.conf')) env.FONTCONFIG_FILE = PW + '/.
 const BASE = process.env.SY_URL, TOKEN = process.env.SY_TOKEN, IDS = JSON.parse(process.env.SY_IDS), OUT = process.env.OUT;
 
 const browser = await chromium.launch({ env, args: ['--disable-dev-shm-usage'] });
-const page = await browser.newPage({ viewport: { width: 1440, height: 860 } });
-const open = async id => { await page.click(`#board [data-card="${id}"]`); await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#pane h2'), id); };
-const sub = async name => { await page.click(`#pane .sub button:has-text("${name}")`); };
+const page = await browser.newPage({ viewport: { width: 1440, height: 860 }, colorScheme: 'light' });
+const open = async id => {
+  if (await page.locator('#close-drawer').count()) await page.click('#close-drawer');
+  await page.click(`#board [data-card="${id}"]`);
+  await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), id);
+};
 // Toasts ("Sent") would cover the board in the shots.
 const shot = async name => { await page.evaluate(() => document.querySelector('#toast')?.classList.remove('show')); await page.waitForTimeout(300); await page.screenshot({ path: OUT + '/' + name }); };
 
@@ -29,23 +32,24 @@ await page.waitForTimeout(500);
 await shot('1-board.png');
 
 await open(IDS.approve);
-await page.waitForSelector('#pane [data-act=approve]');
+await page.waitForSelector('#approval');
 await shot('2-approve.png');
 
 await open(IDS.manual);
-await page.waitForSelector('#pane #term-slot .xterm', { timeout: 15000 });
-await page.click('#pane .xterm');
+const pane = `#sess .pane[data-task="${IDS.manual}"]`;
+if (!(await page.locator(`${pane} .xterm`).count())) await page.click(`#drawer [data-act=showsess]`);
+await page.waitForSelector(`${pane} .term-slot .xterm`, { timeout: 15000 });
+await page.click(`${pane} .xterm`);
 await page.keyboard.type('Use the native date input on Safari, and keep the polyfill for the rest.');
 await page.keyboard.press('Enter');
-await page.waitForFunction(() => /Safari has/.test(window.CM.termText()), null, { timeout: 15000 });
-await page.click('#pane h2');
-await page.waitForSelector('#pane #open-term');
+await page.waitForFunction(id => /Safari has/.test(window.CM.termText(id)), IDS.manual, { timeout: 15000 });
+await page.click('#drawer #card-title');
+await page.waitForSelector('#drawer #open-term');
 await shot('3-session.png');
 
 await open(IDS.ready);
-await sub('Changes');
+await page.waitForSelector('#diff');
 await page.waitForTimeout(800);
-await page.waitForSelector('#pane .sub button.on:has-text("Changes")');
 await shot('4-changes.png');
 
 await browser.close();

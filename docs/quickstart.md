@@ -62,47 +62,61 @@ makes a project of its own from its `sandbox.toml`, hooks and `.env.agents`.
 
 ## 4. Make a card and plan it
 
-**+ Card** in Backlog, write what you want, then drag it to **To do**.
+**New card** (or **+** in Backlog), write what you want, then drag it to
+**To do** (or open it and press **Move to To do**).
 Crowmark makes a branch and worktree for it (`cm-<id>`, from the latest
 commit of your repo's branch) and a read-only agent writes a plan: what it
 will touch, which checks prove it works, the steps, and any questions. If
 the card stays in To do, the reason is written under it.
 
+The screen has three columns: **Fleet** on the left (the project's crows,
+their sandboxes, how busy each is and what runs in it), the **board** in
+the middle, and **Sessions** on the right (live sessions). Drag the edges
+to resize them; the arrows fold them away. The ⓘ next to things explain
+them. On a phone the three are tabs.
+
 ![The board](images/1-board.png)
 
 ## 5. Approve
 
-Open the card. Read the plan, then choose:
+Open the card: it takes the board's place (**Board** or Esc goes back).
+Read the plan, then choose:
 
 - **Mode**: *manual* (you drive the session), *assisted* (it builds and stops
   at every question), or *auto* (it also answers small technical questions
   itself; needs at least one real check).
-- **Models per step**: the **?** next to each explains it.
+- **Models per step**: the ⓘ next to each explains it.
 - **Budget**: optional. Leave empty for no limit.
 
 ![Approving a plan](images/2-approve.png)
 
-Anything that touches terraform always runs in manual.
+Then **Approve & run** in the **Your call** bar at the bottom: it always
+holds the card's next move. Anything that touches terraform always runs in
+manual.
 
 ## 6. Watch it build
 
-Assisted and auto builds run on their own: watch the **Transcript**, and
-answer in the card when it shows **Needs you**. When the build is done,
+Assisted and auto builds run on their own: the card's **Activity** shows
+what the agent does as readable rows (**Raw** for the stream itself), and
+its live activity is under **Sessions**. Answer in the card when it shows
+**Needs you** (the strip above the board lists everything waiting on you). When the build is done,
 the plan's checks run in the sandbox, then a reviewer agent reads the diff.
 
-Manual builds open a live Claude Code session in the card: a terminal, so
+Manual builds open a live Claude Code session under **Sessions**: a terminal, so
 click it and type (arrow keys, Esc, Tab, Ctrl+C and paste work as in your
 own; click outside it to leave). Or press **Open in terminal** to drive the same session from
 your own terminal app (`crowmark attach <card>` does the same from any
 terminal; Ctrl+] detaches and the session keeps running). Tick **Open
 manual sessions in my terminal** to have that happen every time. You can
-also **Take over (manual)** an assisted or auto build.
+also **Take over** an assisted or auto build. Sessions shows one, two or
+four at a time (2×2 widens over the board).
 
 ![A manual session](images/3-session.png)
 
 ## 7. Review and push
 
-When the card says **Ready**, open **Changes** to read the diff.
+When the card says **Ready**, it opens on **Changes**: the checks, the
+review and the diff.
 
 ![Changes](images/4-changes.png)
 

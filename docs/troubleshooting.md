@@ -52,7 +52,7 @@ Crowmark never restarts the daemon itself, because of what that stops. Run
 `sbx daemon restart` when that's fine, then repeat what failed: adding a
 project or importing just works again (a failed one leaves nothing behind),
 and cards waiting for the sandbox carry on. `crowmark doctor` shows it as a
-✗ line, and the UI's top bar as **sbx needs a restart**.
+✗ line, and the UI as **sbx needs a restart** (top bar and above the board).
 
 ## Import from slot leaves projects out
 
@@ -75,12 +75,13 @@ didn't make is never touched: you get "already exists".
 ## A card stays in To do
 
 The reason is shown under the card on the board, and in the card's
-**Overview** ("Waiting to plan: …"). `crowmark status` prints it too.
+**Activity** ("Waiting to plan: …"). `crowmark status` prints it too.
 
-- **sandbox stopped**: someone pressed Stop sandbox. Press **Start
-  sandbox** in the top bar, or `crowmark start-sandbox <workspace>`.
-- **dispatch is paused**: press **Resume dispatch** in the top bar. The
-  master agent can pause it too; its tab says why.
+- **sandbox stopped**: someone pressed Stop on its crow. Press **Start**
+  on the crow in the Fleet column, or `crowmark start-sandbox <workspace>`.
+- **dispatch is paused**: press **Resume dispatch** above the board (or
+  Resume in the Fleet column). The master agent can pause it too; its page
+  (Fleet → Master agent → Open) says why.
 - **sessions already running** / **one more session would use about N GB**
   / **all N agents are full**: every sandbox of the crow is full. The
   Projects view (and `crowmark status`) lists what runs in each, including
@@ -115,19 +116,19 @@ If it stays empty for a running one, `sbx exec <sandbox> bash -c 'head -1
 /proc/stat; pgrep -x claude'` shows what failed.
 
 A card shown as **Blocked** couldn't get a worktree (or its project has no
-workspace). The Overview says why; fix that and press **Retry**.
+workspace). The card says why; fix that and press **Retry**.
 
 ## A plan fails
 
-The card turns **Failed** (or Blocked) with the reason in its Overview.
-Open the card's **Log** tab: every step is listed, with the error
-(`plan.failed`). **Transcript** shows what the planner did. Common causes:
+The card turns **Failed** (or Blocked) with the reason at its top.
+Its **Activity** shows what the planner did, and **Details** lists every
+step of the log, with the error (`plan.failed`). Common causes:
 the planning run timed out or hit its cost cap (`plan_minutes`,
 `plan_dollars` in crowmark.toml), Claude Code in the sandbox couldn't run,
 or the reply had no plan in it. **Retry (plan again)** starts over. Full
 transcripts of every run are in the project folder's `runs/`.
 
-## The Session box shows a text view instead of a terminal
+## A session's pane shows a text view instead of a terminal
 
 It says the terminal couldn't connect, and why. The terminal is a WebSocket
 to Crowmark (`/api/cm/tasks/<card>/attach`); a proxy in between that drops
@@ -139,7 +140,7 @@ terminal**.
 
 ## Open in terminal doesn't open a window
 
-When Crowmark can't open a window it says why in the Session box and shows
+When Crowmark can't open a window it says why on the card (or in the pane) and shows
 the command to run instead (**Copy**). Paste it into any terminal: it is
 the same `crowmark attach <card>`. In Docker, run it from the folder with
 `compose.yaml`.
@@ -172,7 +173,7 @@ The message says which:
   in your repo moved on (not a fast-forward). Crowmark never rewrites a
   branch: merge or rename it in your repo, then push again.
 - **the branch changes terraform files** / **the build changed terraform**:
-  terraform only goes out after a session you drove. Take over (manual),
+  terraform only goes out after a session you drove. Take over,
   check it there, then push.
 - **uncommitted file(s) in the worktree**: open a session and commit them.
 - **push once the build has stopped**: wait for Ready (or Needs you, or the
@@ -201,7 +202,7 @@ transcripts in `runs/`.
 1. Stop Crowmark: `crowmark service uninstall` (stops and removes the
    service), or Ctrl+C on `crowmark serve`. Docker: `docker compose down`
    (add `-v` to delete the data volume too).
-2. Stop the sandboxes: **Stop sandbox**, or `crowmark stop <workspace>`
+2. Stop the sandboxes: **Stop** on each crow, or `crowmark stop <workspace>`
    (while Crowmark runs). They're named `crow-<prefix>-<N>-<n>`; remove
    them with sbx if you don't want them.
 3. Delete the data dir (above) and, if you don't need them, the project

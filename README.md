@@ -71,6 +71,11 @@ A project starts with crow 1; `crowmark add --to <workspace> --new-crow`
 adds crow 2, 3, … for more room. Each crow is a workspace on the board:
 crow 1's is named after the project, crow N's `<name>-c<N>`.
 
+The UI only shows crows when a project has more than one: a project with
+one crow (the usual case) shows as the project and its sandboxes, with
+Update, Stop/Start, the mode cap and max sandboxes on it. With two or more,
+each crow is a **Copy N · separate clones** with its own controls.
+
 ```text
 ~/crowmark/<name>/        (CROWMARK_PROJECTS)
   crow.toml               prefix, memory, [[project]] repos, branches, skills, secrets
@@ -99,7 +104,7 @@ many, Crowmark makes the next one: same folder, same memory as agent 1,
 and the project's post-setup hooks run for it (post-clone doesn't: nothing
 is cloned). One at a time per crow; the card shows *making another
 sandbox…* meanwhile. Never while the workspace is stopped (Stop)
-or dispatch is paused. If making one fails, the card says why and it's
+or new cards are paused (Pause). If making one fails, the card says why and it's
 tried again after 5 minutes.
 
 An extra agent (2 and up) that ran no Claude session, Crowmark's or yours,
@@ -113,7 +118,8 @@ Each running agent is looked at every 10 s with one small command inside
 it (never a stopped one: that would start it): CPU and memory use, and
 the Claude sessions in it, Crowmark's (plan, build, review, …) and the
 ones you started by hand (`crowmark start`, or `claude` in a shell), with
-the folder each works in. The UI and `crowmark status` show them. Sessions
+the folder each works in. The UI (Fleet, and the **Running** column) and
+`crowmark status` show them. Sessions
 you started count against the sandbox's room unless the workspace sets
 `count_external_sessions = false`.
 
@@ -181,7 +187,7 @@ The CLI talks to the running server (`CROWMARK_URL`, default the `listen`
 address) with your admin token. `crowmark <command> --help` for the rest.
 
 **Modes.** *Manual*: you drive an interactive Claude Code session in the
-Sessions column, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
+Running column, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
 and colours work; click it to type, click outside to leave). It ends when
 Crowmark stops; **Reopen session** continues it.
 *Assisted* (default): it builds alone and stops for every question.
@@ -209,8 +215,8 @@ limit one run still stops after 12 hours. Pick a model per step under **Models &
 explains each); the ± figure is a rough estimate against the defaults.
 
 **Master agent** (Fleet → Open): looks at running cards every
-`[master] watch_minutes`, or when you ask. It can only pause dispatch or
-stop a stuck headless run: it can't approve, answer, type into sessions or
+`[master] watch_minutes`, or when you ask. It can only pause new cards or
+stop a stuck run of Crowmark's own: it can't approve, answer, type into sessions or
 push.
 
 ## Safety
@@ -222,7 +228,7 @@ The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
   new is scanned for credentials, and your branch is created or
   fast-forwarded, never rewritten.
 - Terraform goes out only after a session you drove; a build that changed
-  it stops in Needs you.
+  it stops and waits on you.
 - Agents can't run `git push` (denied in Claude Code) and get no Crowmark
   token or URL. Git on your machine never reads a worktree they can write.
 - **Credential scan** (pattern-based: cloud and API keys, private keys,

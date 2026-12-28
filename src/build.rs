@@ -266,7 +266,7 @@ impl App {
     pub async fn reopen(self: &Arc<Self>, id: &str) -> Result<Value, ApiError> {
         let t = self.task_in(id, &[Status::Ended])?;
         if self.state.lock().unwrap().paused {
-            return Err(ApiError::Conflict("dispatch is paused".into(), json!({})));
+            return Err(ApiError::Conflict("paused: no new cards start".into(), json!({})));
         }
         if let Some(old) = &t.pane {
             self.term.stop(old).await;

@@ -77,14 +77,14 @@ didn't make is never touched: you get "already exists".
 The reason is shown under the card on the board, and in the card's
 **Your call** bar ("Waiting: …"). `crowmark status` prints it too.
 
-- **sandbox stopped**: someone pressed Stop on its crow. Press **Start**
-  on the crow in the Fleet column, or `crowmark start-sandbox <workspace>`.
-- **dispatch is paused**: press **Resume** above the board (or
+- **sandbox stopped**: someone pressed Stop on its project (or on its copy,
+  when a project has several). Press **Start** in the Fleet column, or `crowmark start-sandbox <workspace>`.
+- **paused: no new cards start**: press **Resume** above the board (or
   Resume in the Fleet column). The master agent can pause it too; its page
   (Fleet → Master agent → Open) says why.
 - **sessions already running** / **one more session would use about N GB**
-  / **all N agents are full**: every sandbox of the crow is full. The
-  Projects view (and `crowmark status`) lists what runs in each, including
+  / **all N sandboxes are full**: every sandbox of the crow is full. The
+  Fleet column (and `crowmark status`) lists what runs in each, including
   sessions you opened by hand (they count too). Wait for a card to finish,
   close sessions of yours, or make room: let the crow grow
   (`crowmark set <workspace> --max-sandboxes 2`), create an agent sandbox
@@ -176,8 +176,8 @@ The message says which:
   terraform only goes out after a session you drove. Take over,
   check it there, then push.
 - **uncommitted file(s) in the worktree**: open a session and commit them.
-- **push once the build has stopped**: wait for Ready (or Needs you, or the
-  session to end).
+- **push once the build has stopped**: wait for Ready (or for the card to
+  wait on you, or for the session to end).
 - **the push changed other refs in your repo**: something else wrote to
   your repo meanwhile. Push again.
 

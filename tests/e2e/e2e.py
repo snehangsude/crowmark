@@ -545,7 +545,7 @@ def main():
         status_is(tid, "queued")
         time.sleep(0.6)
         t = task(tid)
-        assert t["status"] == "queued" and t["waiting"] == "dispatch is paused", t
+        assert t["status"] == "queued" and t["waiting"] == "paused: no new cards start", t
         assert S("POST", f"/api/cm/tasks/{tid}/cancel", {"reason": "not now"})[0] == 200
         t = task(tid)
         assert t["status"] == "cancelled" and t["note"] == "not now"

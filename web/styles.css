@@ -1,5 +1,5 @@
-/* Crowmark: three columns. Fleet (sandboxes and their sessions) on the left,
-   the board (or the open card) in the middle, live sessions on the right.
+/* Crowmark: three columns. Fleet (sandboxes and what runs in them) on the
+   left, the board (or the open card) in the middle, Running on the right.
    System fonts only; nothing loads from the internet. Terminals stay dark in
    both themes. */
 :root {
@@ -103,7 +103,8 @@ code, .code { font-family: var(--mono); font-size: 12px; background: var(--p3); 
 .repos { display: flex; flex-wrap: wrap; gap: 4px; }
 .crow { border: 1px solid var(--ln); border-radius: 11px; background: var(--p2); overflow: hidden; }
 .crowhead { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 11px; flex-wrap: wrap; border-bottom: 1px solid var(--ln); }
-.crowhead .nm { font-weight: 700; }
+.crowhead .nm { font-weight: 700; overflow-wrap: anywhere; }
+.crow.solo .crowhead .nm { font-size: 14px; }
 .crowhead .ws { font-family: var(--mono); font-size: 11.5px; color: var(--mu); overflow-wrap: anywhere; }
 .crowopts { display: flex; flex-direction: column; gap: 6px; padding: 8px 11px; border-bottom: 1px solid var(--ln); font-size: 12px; }
 .crowopts .r { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -170,12 +171,6 @@ code, .code { font-family: var(--mono); font-size: 12px; background: var(--p3); 
 .pausebar { display: flex; align-items: center; gap: 8px; padding: 7px 14px; background: var(--amb); color: var(--am); border-bottom: 1px solid var(--aml); font-size: 12.5px; font-weight: 500; flex-wrap: wrap; }
 .errbar { display: flex; align-items: center; gap: 8px; padding: 7px 14px; background: var(--rdb); color: var(--tx); border-bottom: 1px solid var(--rdl); font-size: 12.5px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .errbar b { color: var(--rd); }
-.needs { display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--ln); flex-wrap: wrap; align-items: center; background: var(--bg); }
-.needs .lb { font-size: 12px; font-weight: 700; color: var(--am); margin-right: 2px; }
-.nchip { display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 3px 10px; border-radius: 8px; border: 1px solid var(--aml); background: var(--amb); color: var(--tx); font-size: 12px; text-align: left; max-width: 100%; }
-.nchip > span:nth-child(2) { overflow-wrap: anywhere; min-width: 0; }
-.nchip .w { font-family: var(--mono); color: var(--am); font-weight: 600; white-space: nowrap; }
-.nchip .a { color: var(--am); font-weight: 600; white-space: nowrap; }
 .lanes { flex: 1; min-height: 0; display: grid; gap: 8px; padding: 10px 12px 12px; overflow: auto; }
 .lane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--p2); border: 1px solid var(--ln); border-radius: 11px; }
 .lane.drop { border-color: var(--vi); box-shadow: 0 0 0 1px var(--vi); }
@@ -190,7 +185,9 @@ code, .code { font-family: var(--mono); font-size: 12px; background: var(--p3); 
 .card { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 9px 10px; border-radius: 9px; background: var(--p1); border: 1px solid var(--ln); text-align: left; cursor: pointer; flex: none; }
 .card:hover { border-color: var(--ln2); }
 .card.sel { border-color: var(--vi); box-shadow: 0 0 0 1px var(--vi); }
-.card.you { border-color: var(--aml); }
+/* Waiting on you: an amber edge, and on top of its column. */
+.card.you { border-color: var(--aml); box-shadow: inset 3px 0 0 var(--am); padding-left: 12px; }
+.card.you.sel { border-color: var(--vi); box-shadow: inset 3px 0 0 var(--am), 0 0 0 1px var(--vi); }
 .card .row1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .card .cid { font-family: var(--mono); font-size: 11.5px; color: var(--mu); }
 .card .ttl { font-weight: 600; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }

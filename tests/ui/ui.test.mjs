@@ -13,7 +13,8 @@ if (existsSync(PW + '/.browser-libs/fonts.conf')) env.FONTCONFIG_FILE = PW + '/.
 const BASE = process.env.SY_URL, TOKEN = process.env.SY_TOKEN, IDS = JSON.parse(process.env.SY_IDS), SHOTS = process.env.SY_SHOTS, STATE = process.env.SY_STATE;
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok: !!ok }); console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : ' — ' + String(detail).slice(0, 400)}`); };
-const step = async (name, fn) => { try { await fn(); } catch (e) { check(name, false, e.message.split('\n')[0]); } };
+// A failed step says what the last toast said (an error from the server shows there).
+const step = async (name, fn) => { try { await fn(); } catch (e) { const t = await page.evaluate(() => document.querySelector('#toast')?.textContent || '').catch(() => ''); check(name, false, e.message.split('\n')[0] + (t ? ` (last toast: ${t})` : '')); } };
 
 const browser = await chromium.launch({ env, args: ['--disable-dev-shm-usage'] });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -69,7 +70,11 @@ await step('fleet', async () => {
   check('the crow\'s sandboxes are shown', fleet.includes('crow-e2e-1-1'), fleet);
   check('Update and Stop are there', await page.locator('#fleet [data-act=pull]').count() === 1 && await page.locator('#fleet [data-act=stop]').count() === 1);
   check('mode cap from crowmark.toml is read-only', /Mode cap\s*auto/.test(fleet) && await page.locator('#fleet select[data-act=cap]').count() === 0, fleet.slice(0, 300));
-  check('each sandbox shows memory and sessions', /GB/.test(fleet) && / of \d/.test(fleet), fleet.slice(0, 300));
+  check('each sandbox shows memory and what runs ("Running 1 of 5")', /GB/.test(fleet) && /Running\s*\d+ of \d/.test(fleet), fleet.slice(0, 300));
+  // One crow (the usual case): no crow level. The project carries the crow's actions.
+  check('a one-copy project shows project → sandboxes, no crow level', await page.locator('#fleet .crow.solo').count() === 1 && (await page.textContent('#fleet .crow.solo .crowhead .nm')) === 'builds' && !/Copy \d/.test(fleet), fleet.slice(0, 300));
+  check('no "crow" in the fleet\'s words (sandbox names aside)', !/(^|[^\w-])crows?([^\w-]|$)/i.test(fleet), fleet.slice(0, 400));
+  check('Mode cap and the actions sit on the project', await page.locator('#fleet .crow.solo .crowhead [data-act=pull]').count() === 1 && /Mode cap/.test(await page.textContent('#fleet .crow.solo .crowopts')));
   check('the live manual session is listed under its sandbox', await page.locator(`#fleet .slot [data-act=select][data-id="${IDS.manual}"]`).count() === 1);
   check('no New crow button (sandboxes grow by themselves)', !/New crow/i.test(fleet));
   await page.click('#fleet [data-act=pull]');
@@ -86,12 +91,27 @@ await step('board', async () => {
   check('cards flag possible credentials', true);
   check('titles are escaped: no script ran', await page.evaluate(() => window.__xss === undefined));
   check('titles are escaped: shown as text', (await page.textContent(`#board [data-card="${IDS.xss}"] .ttl`)).includes('<img src=x'));
-  const n = parseInt(await page.textContent('#needpill'), 10);
-  check('the top bar counts what waits for you', n >= 8, n);
+  const pill = await page.textContent('#needpill'), n = parseInt(pill, 10);
+  check('the top bar counts what waits for you: "N waiting on you"', n >= 8 && /waiting on you/.test(pill), pill);
   const fits = await page.evaluate(() => { const l = document.querySelector('#lanes'); return l.scrollWidth <= l.clientWidth + 1; });
-  check('the columns fit between fleet and sessions', fits);
-  const list = await page.textContent('#board .needs');
-  check('the Needs you strip lists what waits for you', list.includes('Approve plan') && list.includes('UI question'), list.slice(0, 200));
+  check('the columns fit between fleet and Running', fits);
+  check('no "Needs you" strip or other list: the board itself shows it', await page.locator('#board .needs, #board .nchip').count() === 0 && !/Needs you/i.test(await page.textContent('#board')));
+  // Waiting cards: amber, on top of their column, as many as the count.
+  const lanes = await page.$$eval('#board .lane', ls => ls.map(l => [...l.querySelectorAll('.card')].map(c => c.classList.contains('you'))));
+  const onTop = lanes.every(l => l.indexOf(false) < 0 || !l.slice(l.indexOf(false)).includes(true));
+  check('cards waiting on you sort to the top of their column', onTop, JSON.stringify(lanes));
+  check('as many amber cards as the count says', lanes.flat().filter(Boolean).length === n, `${lanes.flat().filter(Boolean).length} vs ${n}`);
+  check('a waiting card has the amber edge', await page.$eval('#board .card.you', c => getComputedStyle(c).boxShadow.includes('inset')));
+  const qchip = await page.textContent(`#board [data-card="${IDS.question}"] .chip[data-status]`);
+  check('the question card says what it wants', /^Question for you/.test(qchip), qchip);
+  const order = await page.$$eval('#board .card.you', cs => cs.map(c => c.dataset.card));
+  await page.click('#needpill');
+  await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), order[0]);
+  await page.click('#needpill');
+  await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), order[1]);
+  check('clicking the count opens the first waiting card, then the next', true);
+  await page.click('#close-drawer');
+  check('no "crow" on the cards of a one-copy project', !/\bcrow \d/i.test(await page.textContent('#board .lanes')));
   check('cards show the seven-step track', await page.locator(`#board [data-card="${IDS.ready}"] .track i`).count() === 7);
   await page.screenshot({ path: SHOTS + '/1-board.png' });
 });
@@ -183,7 +203,8 @@ await step('approval', async () => {
   check('front-matter is not shown as text', !txt.includes('risk: low'), txt.slice(0, 300));
   check('auto is offered (cap auto, real checks)', !(await page.locator('#approval .mode[data-v=auto]').isDisabled()));
   check('no auto note while assisted is picked', await page.locator('#auto-note').isHidden());
-  check('the approval says where it will run', /Runs on .*crow-e2e-1-1/.test(await page.textContent('#consequence')));
+  const where = await page.textContent('#consequence');
+  check('the approval says where it will run, in plain words', /Runs in crow-e2e-1-1 · \d+ of \d+ running/.test(where) && !/crow \d/.test(where), where);
   await page.click('#approval .mode[data-v=manual]');
   check('manual offers "Open manual sessions in my terminal"', await page.locator('#approval #term-auto').count() === 1);
   check('the approve bar says what to do next, by Approve', /Approve to start building/.test(await page.textContent('#yourcall')) && await page.locator('#yourcall #approve').count() === 1);
@@ -271,8 +292,10 @@ await step('manual session', async () => {
   await page.waitForSelector('#driving');
   await showLive(IDS.manual);
   await termHas('FAKE CLAUDE', 15000);
-  check('the live session is a terminal under Sessions, not a text box', await page.locator(`${pane(IDS.manual)} .send`).count() === 0 && await page.locator(`${pane(IDS.manual)} .screen-text`).count() === 0);
+  check('the live session is a terminal under Running, not a text box', await page.locator(`${pane(IDS.manual)} .send`).count() === 0 && await page.locator(`${pane(IDS.manual)} .screen-text`).count() === 0);
   check('its pane has a tmux-like status line', /\[crow-e2e-1-1\]/.test(await page.textContent(`${pane(IDS.manual)} .tline`)));
+  check('the Running column says "Running", the session reads "Your terminal #id"', (await page.textContent('#sess .colhead h2')) === 'Running' && (await page.textContent(`#sess .stabs [data-key="t:${IDS.manual}"]`)) === `Your terminal #${IDS.manual.slice(0, 4)}`);
+  check('the card header names no crow or sandbox', !/crow/i.test(await page.textContent('#drawer .crumbs')));
   check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(id => window.CM.termText(id), IDS.manual)).includes('Trust this repository'));
   await page.click(`${pane(IDS.manual)} .xterm`);
   await page.keyboard.type('hello ui');
@@ -485,7 +508,7 @@ await step('add project', async () => {
 await step('pause, cancel, log', async () => {
   await page.click('#pause');
   await page.waitForFunction(() => document.querySelector('#pause').textContent.includes('Resume'));
-  check('pause dispatch', true);
+  check('Pause: the board says plainly what it means', /Paused: no new cards start/.test(await page.textContent('#pausebar')) && /Paused/.test(await page.textContent('#top')));
   await page.click('#pause');
   await page.waitForFunction(() => document.querySelector('#pause').textContent.includes('Pause'));
   await open(IDS.cancel);
@@ -502,6 +525,8 @@ await step('edited after approval', async () => {
   await open(IDS.ready);
   await page.waitForSelector('#late-edit', { timeout: 10000 });
   check('a card edited after approval says the build uses the earlier text', (await page.textContent('#late-edit')).includes('earlier text'));
+  await sub('details');
+  check('Details keeps the sandbox name', /Sandbox\s*crow-e2e-1-1/.test(await page.textContent('#drawer .dbody')));
 });
 
 await step('stop and start the sandbox', async () => {
@@ -509,7 +534,7 @@ await step('stop and start the sandbox', async () => {
   await waitStatus(IDS.manual, ['cancelled']);
   await page.click('#fleet [data-act=stop]');
   await page.waitForSelector('#fleet [data-act=start]', { timeout: 10000 });
-  check('a stopped crow shows Start instead of Stop, and Held', await page.locator('#fleet [data-act=stop]').count() === 0 && /Held/.test(await page.textContent('#fleet')));
+  check('a stopped project shows Start instead of Stop, and "Stopped by you"', await page.locator('#fleet [data-act=stop]').count() === 0 && /Stopped by you/.test(await page.textContent('#fleet')));
   await page.click('#fleet [data-act=start]');
   await page.waitForSelector('#fleet [data-act=stop]', { timeout: 10000 });
   check('starting it brings Stop back', true);
@@ -534,9 +559,9 @@ await step('narrow screens', async () => {
   await page.screenshot({ path: SHOTS + '/7-narrow.png' });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(400);
-  check('on a phone: Fleet, Board and Sessions tabs', await page.locator('#ptabs button').count() === 3 && await page.locator('#board').isVisible() && await page.locator('#fleet').isHidden());
+  check('on a phone: Fleet, Board and Running tabs', await page.locator('#ptabs button').count() === 3 && /^Running/.test(await page.textContent('#ptab-sess')) && await page.locator('#board').isVisible() && await page.locator('#fleet').isHidden());
   await page.click('#ptab-sess');
-  check('the Sessions tab shows the sessions', await page.locator('#sess').isVisible() && await page.locator('#board').isHidden());
+  check('the Running tab shows what runs', await page.locator('#sess').isVisible() && await page.locator('#board').isHidden());
   await page.click('#ptab-board');
   await page.screenshot({ path: SHOTS + '/8-phone.png' });
 });

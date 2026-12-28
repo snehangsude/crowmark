@@ -53,7 +53,7 @@ for 30 days.
 
 **Add project** (top right) → give the path to a git repo on your machine.
 Crowmark makes a project folder `~/crowmark/<name>/` with a `crow.toml`,
-clones your repo into its crow 1 (`crow-1/`) and creates a sandbox for it
+clones your repo into it (`crow-1/`) and creates a sandbox for it
 (that can take a minute). Your repo itself isn't touched.
 
 Coming from the slot tool? Choose **Import from slot** in Add project (or
@@ -64,16 +64,18 @@ makes a project of its own from its `sandbox.toml`, hooks and `.env.agents`.
 
 **New card** (or **+** in Backlog), write what you want, then drag it to
 **To do** (or open it and press **Move to To do**).
-Crowmark makes a branch and worktree for it (`cm-<id>`, from the latest
-commit of your repo's branch) and a read-only agent writes a plan: what it
+Crowmark makes a branch and a working folder for it (`cm-<id>`, from the
+latest commit of your repo's branch) and a read-only agent writes a plan: what it
 will touch, which checks prove it works, the steps, and any questions. If
 the card stays in To do, the reason is written under it.
 
-The screen has three columns: **Fleet** on the left (the project's crows,
-their sandboxes, how busy each is and what runs in it), the **board** in
-the middle, and **Sessions** on the right (live sessions). Drag the edges
-to resize them; the arrows fold them away. The ⓘ next to things explain
-them. On a phone the three are tabs.
+The screen has three columns: **Fleet** on the left (the project, its
+sandboxes, how busy each is and what runs in it), the **board** in the
+middle, and **Running** on the right (what's working right now, such as
+*Planning #7f3a*). Cards waiting on you have an amber edge and sit at the
+top of their column; **N waiting on you** in the top bar opens them one
+after another. Drag the edges to resize the columns; the arrows fold them
+away. The ⓘ next to things explain them. On a phone the three are tabs.
 
 ![The board](images/1-board.png)
 
@@ -98,17 +100,18 @@ manual.
 
 Assisted and auto builds run on their own: the card's **Activity** shows
 what the agent does as readable rows (**Raw** for the stream itself), and
-its live activity is under **Sessions**. Answer in the card when it shows
-**Needs you** (the strip above the board lists everything waiting on you). When the build is done,
+its live activity is under **Running**. When it stops for you (a question,
+failed checks), the card turns amber: answer in the card. When the build is done,
 the plan's checks run in the sandbox, then a reviewer agent reads the diff.
 
-Manual builds open a live Claude Code session under **Sessions**: a terminal, so
+Manual builds open a live Claude Code session under **Running** (*Your
+terminal #…*): a terminal, so
 click it and type (arrow keys, Esc, Tab, Ctrl+C and paste work as in your
 own; click outside it to leave). Or press **Open in terminal** to drive the same session from
 your own terminal app (`crowmark attach <card>` does the same from any
 terminal; Ctrl+] detaches and the session keeps running). Tick **Open
 manual sessions in my terminal** to have that happen every time. You can
-also **Take over** an assisted or auto build. Sessions shows one, two or
+also **Take over** an assisted or auto build. Running shows one, two or
 four at a time (2×2 widens over the board).
 
 ![A manual session](images/3-session.png)
@@ -125,12 +128,12 @@ you already have, and it refuses if the commits look like they contain
 credentials (you can override that if they're not real). Then open a pull
 request from your repo as usual.
 
-Drag the card to **Done** when you're finished: its worktree is removed, and
-the branch stays.
+Drag the card to **Done** when you're finished: its working folder is
+removed, and the branch stays.
 
 ## Next
 
-- [README](../README.md): projects and crows, the CLI, config, Docker.
+- [README](../README.md): projects and crows (copies), the CLI, config, Docker.
 - [Troubleshooting](troubleshooting.md): stuck cards, failed plans,
   refused pushes, logs, uninstalling.
 - [SECURITY.md](../SECURITY.md): what is and isn't protected.

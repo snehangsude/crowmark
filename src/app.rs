@@ -220,7 +220,7 @@ impl App {
         for a in &agents {
             match admit(&ws.memory, st.running_on(&a.sandbox), self.external_cached(&a.sandbox)) {
                 Admit::Yes { .. } => return Ok(a.sandbox.clone()),
-                Admit::No { reason } => { why.get_or_insert(if agents.len() > 1 { format!("all {} agents are full ({reason})", agents.len()) } else { reason }); }
+                Admit::No { reason } => { why.get_or_insert(if agents.len() > 1 { format!("all {} sandboxes are full ({reason})", agents.len()) } else { reason }); }
             }
         }
         Err(why.unwrap_or_default())
@@ -465,7 +465,7 @@ impl App {
             return Some(HELD.into());
         }
         if self.state.lock().unwrap().paused {
-            return Some("dispatch is paused".into());
+            return Some("paused: no new cards start".into());
         }
         let ws = self.workspace(t.workspace.as_deref()?)?;
         if t.status == Status::Approved {

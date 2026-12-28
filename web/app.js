@@ -1,7 +1,8 @@
-// Crowmark UI: three columns. Fleet on the left (a project's crows, their
-// sandboxes and what runs in each), the board in the middle (opening a card
-// swaps the board for the card), live sessions on the right (real terminals
-// for manual sessions, the activity stream for headless runs).
+// Crowmark UI: three columns. Fleet on the left (a project, its sandboxes
+// and what runs in each; the crow level shows only when a project has more
+// than one), the board in the middle (opening a card swaps the board for the
+// card), what's running on the right (real terminals for sessions you drive,
+// the activity stream for Crowmark's own runs).
 // Live updates come over /api/cm/stream (server-sent events).
 // Everything from the server is escaped (E/A) or sanitised markdown (MD).
 'use strict';
@@ -20,18 +21,21 @@
   const STEPS = [
     { k: 'plan', name: 'Plan', share: 0.15, help: 'Writes the plan, read-only. Already ran.' },
     { k: 'build', name: 'Build', share: 0.55, help: 'Edits the code. Most of the cost.' },
-    { k: 'sub', name: 'Sub-agents', share: 0.15, help: 'Helpers the builder starts for side tasks.' },
+    { k: 'sub', name: 'Helpers', share: 0.15, help: 'Helpers the builder starts for side tasks.' },
     { k: 'auto', name: 'Auto-answer', share: 0.05, help: 'Auto mode only: answers technical questions.' },
     { k: 'review', name: 'Review', share: 0.10, help: 'Reads the diff; approves or asks for changes.' },
   ];
   const STATUS = {
     queued: ['Queued', 'idle'], blocked: ['Blocked', 'bad'], planning: ['Planning', 'run'], awaiting_approval: ['Approve plan', 'you'],
-    approved: ['Approved', 'idle'], building: ['Building', 'run'], ended: ['Session ended', 'you'], needs_you: ['Needs you', 'you'],
+    approved: ['Approved', 'idle'], building: ['Building', 'run'], ended: ['Session ended', 'you'], needs_you: ['Waiting on you', 'you'],
     ready: ['Ready', 'you'], done: ['Done', 'ok'], failed: ['Failed', 'bad'], cancelled: ['Cancelled', 'idle'],
   };
   const EMPTY = { backlog: 'Add a card with +', todo: 'Drag a card here to plan it', in_progress: 'Nothing running', done: 'Nothing done yet' };
   const STAGES = ['Plan', 'Approve', 'Build', 'Checks', 'Review', 'Ready', 'Push'];
-  const KIND = { plan: 'Plan', build: 'Build', review: 'Review', auto_answer: 'Auto-answer', checks: 'Checks', manual: 'Manual', external: 'Your session' };
+  // What runs, in plain words (the Running column, the fleet, the panes).
+  const KIND = { plan: 'Planning', build: 'Building', review: 'Reviewing', auto_answer: 'Answering', checks: 'Checks', manual: 'Your terminal', external: 'Your session' };
+  // "Planning #7f3a", "Your terminal #e07b", "Your session (docs)".
+  const runName = s => s.kind === 'external' ? `Your session${s.folder ? ` (${s.folder})` : ''}` : `${KIND[s.kind] || cap1(s.kind)} ${sid(s.task)}`;
   const svg = (w, body, fill) => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="${fill ? 'currentColor' : 'none'}" stroke="${fill ? 'none' : 'currentColor'}" stroke-width="2" aria-hidden="true">${body}</svg>`;
   const ICON = {
     info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11 L12 16.5"></path><circle cx="12" cy="7.8" r="0.6" fill="currentColor"></circle></svg>',
@@ -55,13 +59,14 @@
   };
   // ⓘ only where a term isn't obvious; one short line each.
   const TIPS = {
-    crow: ['Crow', 'A set of clones and sandboxes for this project.'],
-    held: ['Held', 'Stopped by you. Its cards wait until you press Start.'],
-    master: ['Master agent', 'Watches running cards. Can pause dispatch or stop a stuck run; can\u2019t approve, answer or push.'],
+    copy: ['Copies', 'Each copy has its own clones of the repos and its own sandboxes, so more cards can run side by side.'],
+    held: ['Stopped by you', 'Its cards wait until you press Start.'],
+    running: ['Running', 'Claude Code sessions working now: Crowmark\u2019s and the ones you opened. Pick one to watch it.'],
+    master: ['Master agent', 'Watches running cards. Can pause new cards or stop a stuck run; can\u2019t approve, answer or push.'],
     openterm: ['Open in terminal', 'Attaches your terminal app to this session. Ctrl+] detaches.'],
     stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Push. Amber: your move.'],
     modes: ['Modes', 'Manual: you drive. Assisted: stops for every question. Auto: answers technical questions itself (needs a real check).'],
-    modecap: ['Mode cap', 'The most automatic build mode this crow allows.'],
+    modecap: ['Mode cap', 'The most automatic build mode cards here may use.'],
     maxsbx: ['Max sandboxes', 'Added when cards wait, up to this many; idle extras are removed.'],
     budget: ['Budget', 'Empty = no limit. When one runs out, it stops and asks you.'],
   };
@@ -125,9 +130,10 @@
   // The repos of a project by name (each crow has its own board project per repo).
   const repoNames = g => [...new Set(g.repos.map(r => r.name))];
   const groupLabel = g => { const n = repoNames(g); return (n.length === 1 ? (n[0] === g.name ? g.name : `${g.name} \u00b7 ${n[0]}`) : `${g.name} \u00b7 ${n.length} repos`) + (g.ws.length ? '' : ' (no sandbox)'); };
+  // More than one crow in the project: only then is the crow level shown ("Copy N").
+  const copies = () => { const g = group(); return !!g && g.ws.length > 1; };
   function group() { const gs = groups(); return gs.find(g => g.key === S.pid || g.repos.some(r => r.id === S.pid)) || gs[0] || null; }
   const repoName = pid => { for (const g of groups()) { const r = g.repos.find(x => x.id === pid); if (r) return r.name; } return ''; };
-  const groupTasks = () => { const g = group(); if (!g) return []; const ids = new Set(g.repos.map(r => r.id)); return S.sy.tasks.filter(t => ids.has(t.project_id)); };
 
   async function loadAll() {
     const [projects, ws, sy, settings, master] = await Promise.all([call('GET', '/api/projects'), call('GET', '/api/cm/projects'), call('GET', '/api/cm/state'), call('GET', '/api/cm/settings'), call('GET', '/api/cm/master').catch(() => S.master)]);
@@ -170,7 +176,7 @@
     }
   }
 
-  // Sessions: one per Claude Code session in a sandbox. From the backend's
+  // What's running: one per Claude Code session in a sandbox. From the backend's
   // per-sandbox list when it sends one, else worked out from the cards.
   function agentSessions(a) {
     if (Array.isArray(a.sessions)) return a.sessions.map((s, i) => ({ ...s, kind: s.stage === 'checks' ? 'checks' : s.kind === 'auto_answer' || s.stage === 'auto_answer' ? 'auto_answer' : s.stage === 'review' && s.kind === 'build' ? 'review' : s.kind || 'build', task: s.task || null, key: s.task && s.kind !== 'external' ? 't:' + s.task : `x:${a.sandbox}:${i}`, sandbox: a.sandbox }));
@@ -197,16 +203,16 @@
     switch (st) {
       case 'queued': return { i: 0, tone: 'idle', label: 'Queued', ball: ['idle', 'Waiting'] };
       case 'blocked': return { i: 0, tone: 'bad', label: 'Blocked', ball: ['bad', 'Blocked'] };
-      case 'planning': return { i: 0, tone: 'run', label: 'Planning', ball: ['agent', 'Agent'] };
+      case 'planning': return { i: 0, tone: 'run', label: 'Planning', ball: ['agent', 'Working'] };
       case 'awaiting_approval': return { i: 1, tone: 'you', label: 'Approve plan', ball: ['you', 'You'] };
       case 'approved': return { i: 2, tone: 'idle', label: 'Approved', ball: ['idle', 'Waiting'] };
       case 'building':
         if (!t.phase) return { i: 2, tone: 'you', label: 'You\u2019re driving', ball: ['you', 'You'] };
-        if (t.phase === 'checks') return { i: 3, tone: 'run', label: 'Checks', ball: ['agent', 'Agent'] };
-        if (t.phase === 'review') return { i: 4, tone: 'run', label: 'Reviewing', ball: ['agent', 'Agent'] };
-        return { i: 2, tone: 'run', label: t.phase === 'auto_answer' ? 'Auto-answering' : 'Building', ball: ['agent', 'Agent'] };
+        if (t.phase === 'checks') return { i: 3, tone: 'run', label: 'Checks', ball: ['agent', 'Working'] };
+        if (t.phase === 'review') return { i: 4, tone: 'run', label: 'Reviewing', ball: ['agent', 'Working'] };
+        return { i: 2, tone: 'run', label: t.phase === 'auto_answer' ? 'Answering' : 'Building', ball: ['agent', 'Working'] };
       case 'ended': return { i: 2, tone: 'you', label: 'Session ended', ball: ['you', 'You'] };
-      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: 'Needs you', ball: ['you', 'You'] };
+      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: ASK[q.source] || 'Waiting on you', ball: ['you', 'You'] };
       case 'ready': return t.pushed ? { i: 6, tone: 'ok', label: 'Pushed', ball: ['you', 'You'] } : { i: 5, tone: 'you', label: 'Ready to push', ball: ['you', 'You'] };
       case 'done': return { i: 7, tone: 'ok', label: 'Done', ball: ['done', 'Done'] };
       case 'failed': return { i: 2, tone: 'bad', label: 'Failed', ball: ['bad', 'Failed'] };
@@ -215,11 +221,19 @@
   }
   const TONE = { run: 'c', you: 'cy', bad: 'cb', ok: 'd', idle: '' };
   const trackHTML = s => `<div class="track" aria-label="Stage: ${s.i >= 0 && s.i < 7 ? STAGES[s.i] : s.i >= 7 ? 'done' : 'not started'}">${STAGES.map((_, i) => `<i class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"></i>`).join('')}</div>`;
-  const NEED = { awaiting_approval: 'Approve plan', needs_you: 'Answer', ready: 'Push branch', ended: 'Finish session', blocked: 'Unblock' };
-  function needList() {
-    return groupTasks().filter(t => NEED[t.status] && !(t.status === 'ready' && t.pushed)).sort((a, b) => (ago(b.updated_at) || 0) - (ago(a.updated_at) || 0))
-      .map(t => ({ t, a: t.status === 'needs_you' && t.question && t.question.source === 'checks' ? 'Checks failed' : t.status === 'needs_you' && t.question && t.question.source === 'secrets' ? 'Credentials?' : NEED[t.status] }));
+  // What a stopped card wants from you, on its chip.
+  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Take over', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error' };
+  // Whose move it is: these wait on you (amber on the board, counted in the top bar).
+  const NEED = new Set(['awaiting_approval', 'needs_you', 'ready', 'ended', 'blocked']);
+  const waits = t => !!(t && NEED.has(t.status) && !(t.status === 'ready' && t.pushed));
+  // A column's cards as shown: the ones waiting on you on top (longest waiting first), then the rest in board order.
+  function laneCards(k) {
+    const cs = S.cards.filter(c => c.column === k), w = cs.filter(c => waits(syTask(c.id)));
+    w.sort((a, b) => (ago(syTask(b.id).updated_at) || 0) - (ago(syTask(a.id).updated_at) || 0));
+    return [...w, ...cs.filter(c => !w.includes(c))];
   }
+  // The cards waiting on you, in the order the board shows them.
+  const needList = () => COLS.flatMap(([k]) => laneCards(k)).map(c => syTask(c.id)).filter(waits);
 
   // ── render ────────────────────────────────────────────────────────────
   // Typing in a field (or a terminal) holds off redrawing its column; a ticked box doesn't.
@@ -242,6 +256,9 @@
     document.body.classList.toggle('dk', dark); document.body.classList.toggle('lt', !dark);
   }
   function render() { renderShell(); renderTop(); renderFleet(); renderBoard(); renderSess(); renderPtabs(); }
+  // While an action runs, buttons drawn meanwhile (a live update) start out
+  // disabled too: a click on them would be dropped (one action at a time).
+  function lockActs(root) { if (S.busy && root) $$('button[data-act]', root).forEach(b => { if (!b.disabled) { b.disabled = true; b.dataset.busy = '1'; } }); }
   function renderShell() {
     applyTheme();
     if (!$('#shell')) {
@@ -250,8 +267,8 @@
           <aside class="col fleet-col" id="fleet" aria-label="Fleet"></aside>
           <div class="handle" id="h1" role="separator" aria-orientation="vertical" aria-label="Resize the fleet column" tabindex="0"></div>
           <main class="col board-col" id="board" aria-label="Board"></main>
-          <div class="handle" id="h2" role="separator" aria-orientation="vertical" aria-label="Resize the sessions column" tabindex="0"></div>
-          <aside class="col sess-col" id="sess" aria-label="Sessions"></aside>
+          <div class="handle" id="h2" role="separator" aria-orientation="vertical" aria-label="Resize the Running column" tabindex="0"></div>
+          <aside class="col sess-col" id="sess" aria-label="Running"></aside>
         </div>
         <nav class="ptabs" id="ptabs" role="tablist" aria-label="Sections"></nav>
         <div id="tip" role="tooltip"></div><dialog id="add" aria-label="Add project"></dialog>`;
@@ -271,33 +288,34 @@
     const eff = document.body.classList.contains('dk') ? 'dark' : 'light';
     $('#top').innerHTML = `<div class="logo"><img src="/static/favicon-32x32.png" alt=""><span class="word">Crowmark</span></div>
       ${gs.length ? `<select class="proj" id="proj" data-act="project" aria-label="Project">${opts}</select>` : ''}
-      ${n ? `<button class="needpill" type="button" data-act="jump" id="needpill"><span class="d" aria-hidden="true"></span><span>${n}<span class="hide-s"> need${n === 1 ? 's' : ''} you</span></span></button>` : ''}
-      ${S.sy.paused ? `<span class="pausedpill hide-s">${ICON.pause} Dispatch paused</span>` : ''}
-      ${S.sy.dispatch_error ? `<span class="errpill hide-s" title="${A(S.sy.dispatch_error)}">dispatcher error</span>` : ''}
+      ${n ? `<button class="needpill" type="button" data-act="jump" id="needpill" title="Open the next card waiting on you" aria-label="${n} waiting on you: open the next one"><span class="d" aria-hidden="true"></span><span>${n}<span class="hide-s"> waiting on you</span></span></button>` : ''}
+      ${S.sy.paused ? `<span class="pausedpill hide-s">${ICON.pause} Paused</span>` : ''}
+      ${S.sy.dispatch_error ? `<span class="errpill hide-s" title="${A(S.sy.dispatch_error)}">Cards can\u2019t start</span>` : ''}
       ${S.sy.sbx_error ? `<span class="errpill" id="sbx-error" title="${A(S.sy.sbx_error)}">sbx needs a restart</span>` : ''}
       <span class="sp"></span>
       <div class="seg hide-s" role="group" aria-label="Theme">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" data-act="theme" data-v="${k}" aria-pressed="${S.theme === k}">${l}</button>`).join('')}</div>
       <button class="ib" type="button" data-act="theme" data-v="${eff === 'dark' ? 'light' : 'dark'}" aria-label="Switch to ${eff === 'dark' ? 'light' : 'dark'} theme" id="theme-toggle">${eff === 'dark' ? ICON.sun : ICON.moon}</button>
       <button class="btn sm" type="button" data-act="add-open" id="add-btn" aria-label="Add project">${ICON.plus}<span class="hide-s">Add project</span></button>
       <button class="ib" type="button" data-act="signout" aria-label="Sign out" title="Sign out">${ICON.out}</button>`;
+    lockActs($('#top'));
   }
 
   // ── fleet ─────────────────────────────────────────────────────────────
   function slotRow(s) {
     const t = s.task ? syTask(s.task) : null, you = isYou(s);
-    const title = s.kind === 'external' ? `Your session${s.task ? ` in ${sid(s.task)} ${(t && t.title) || s.title || ''}` : ' (opened by hand)'}` : `${sid(s.task)} ${(t && t.title) || s.title || ''}`;
+    const title = s.kind === 'external' ? `Your session${s.task ? ` in ${sid(s.task)} ${(t && t.title) || s.title || ''}` : ''}` : `${sid(s.task)} ${(t && t.title) || s.title || ''}`;
     const mode = s.mode || (t && t.mode);
-    const bits = s.kind === 'external' ? [s.task ? 'opened by hand' : 'Not a card', s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.stage === 'taken over' ? 'taken over' : '', rel(s.since || (t && t.updated_at))];
+    const bits = s.kind === 'external' ? [s.folder, rel(s.since)] : [KIND[s.kind] || cap1(s.kind), (s.kind === 'build' || s.kind === 'auto_answer') && mode ? mode : '', s.stage === 'taken over' ? 'taken over' : '', rel(s.since || (t && t.updated_at))];
     const sub = bits.filter(Boolean).join(' \u00b7 ');
     return `<div class="slot ${you ? 'you' : ''}"><span class="g" aria-hidden="true"></span>
       ${s.task ? `<button class="open" type="button" data-act="select" data-id="${A(s.task)}"><span class="stt">${E(title)}</span><span class="sub">${E(sub)}</span></button>`
-        : `<span class="open"><span class="stt">${E(title)}</span><span class="sub">${E(sub)}</span></span>`}
-      <button class="ib" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="Show ${A(title)} live">${ICON.term}</button></div>`;
+        : `<span class="open"><span class="stt">${E(title)}</span>${sub ? `<span class="sub">${E(sub)}</span>` : ''}</span>`}
+      <button class="ib" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="Watch ${A(runName(s))}">${ICON.term}</button></div>`;
   }
   function sbxBlock(a, w, sw) {
     const held = !!sw.held, ss = agentSessions(a), n = ss.length, max = a.max_sessions ?? sw.max_sessions ?? n;
     const up = /run|up/i.test(a.status || '');
-    const st = held ? `<span class="state held"><i></i>Held</span>${tip('held')}` : `<span class="state ${up ? 'run' : 'stop'}"><i></i>${E(up ? 'Running' : cap1(a.status || 'unknown'))}</span>`;
+    const st = held ? `<span class="state held"><i></i>Stopped by you</span>${tip('held')}` : `<span class="state ${up ? 'run' : 'stop'}"><i></i>${E(up ? 'Running' : cap1(a.status || 'unknown'))}</span>`;
     const cpu = typeof a.cpu_pct === 'number' && !held ? Math.max(0, Math.min(100, Math.round(a.cpu_pct))) : null;
     const live = typeof a.mem_used_gb === 'number' && typeof a.mem_total_gb === 'number' && a.mem_total_gb > 0;
     const used = live ? a.mem_used_gb : held ? 0 : (a.est_gb ?? 0), total = live ? a.mem_total_gb : (sw.limit_gb ?? (w.memory || {}).limit_gb ?? 0);
@@ -309,25 +327,32 @@
       <div class="sbxhead"><span class="sbxname">${E(a.sandbox)}</span>${a.auto ? '<span class="chip idle" title="Added for waiting cards; removed when idle">extra</span>' : ''}<span class="sp"></span>${st}</div>
       <div class="metric"><span class="k">CPU</span>${cpu == null ? '<span class="meter none" aria-hidden="true"></span>' : `<span class="meter" aria-hidden="true"><i class="${cpu > 80 ? 'hot' : ''}" style="width:${cpu}%"></i></span>`}<span class="v">${cpu == null ? '\u2014' : cpu + '%'}</span></div>
       <div class="metric"><span class="k">Memory</span><span class="meter" aria-hidden="true"><i class="${pct > 90 ? 'full' : 'mem'}" style="width:${pct}%"></i></span><span class="v" ${live ? '' : 'title="Estimated"'}>${live ? '' : '~'}${(+used).toFixed(1)} / ${(+total).toFixed(1)} GB</span></div>
-      <div class="metric"><span class="k">Sessions</span><span class="pips" aria-hidden="true">${pips}</span><span class="v">${n} of ${max}</span></div>
+      <div class="metric"><span class="k">Running</span><span class="pips" aria-hidden="true">${pips}</span><span class="v">${n} of ${max}</span></div>
       ${a.idle_since && !n ? `<div class="mu" style="font-size:12px">Idle ${E(rel(a.idle_since))}</div>` : ''}
       ${held ? (waiting.length ? `<div class="heldnote">Waiting: ${waiting.map(t => `<button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="select" data-id="${A(t.id)}">${E(sid(t.id))}</button>`).join(' ')}</div>` : '')
-        : `<div class="slots">${ss.map(slotRow).join('')}${free > 0 ? `<div class="slot free"><span class="g" aria-hidden="true"></span><span class="sub" style="padding:2px 0">${free} free</span></div>` : ''}${!ss.length && !free ? '<div class="slot free"><span class="sub">No slots</span></div>' : ''}</div>`}
+        : `<div class="slots">${ss.map(slotRow).join('')}${free > 0 ? `<div class="slot free"><span class="g" aria-hidden="true"></span><span class="sub" style="padding:2px 0">${free} free</span></div>` : ''}${!ss.length && !free ? '<div class="slot free"><span class="sub">Full</span></div>' : ''}</div>`}
     </div>`;
   }
-  function crowBlock(w, first) {
+  // One crow: its actions (Update, Stop/Start), mode cap, max sandboxes, then
+  // its sandboxes. A project with one crow (the usual case) shows it as the
+  // project itself; with more, each is a "Copy N".
+  function crowBlock(w, g, first) {
+    const solo = g.ws.length === 1;
     const sw = syWs(w.id), held = !!sw.held, agents = sw.agents || [];
-    const capCtl = w.from_config ? `<span class="mono">${E(w.mode_cap)}</span>` : `<select class="sel sm" data-act="cap" data-ws="${A(w.id)}" aria-label="Mode cap of ${A(w.id)}">${['manual', 'assisted', 'auto'].map(m => `<option ${m === w.mode_cap ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
+    const of = solo ? '' : ` of copy ${w.crow}`;
+    const capCtl = w.from_config ? `<span class="mono">${E(w.mode_cap)}</span>` : `<select class="sel sm" data-act="cap" data-ws="${A(w.id)}" aria-label="Mode cap${A(of)}">${['manual', 'assisted', 'auto'].map(m => `<option ${m === w.mode_cap ? 'selected' : ''}>${m}</option>`).join('')}</select>`;
     const mx = typeof sw.max_sandboxes === 'number' ? sw.max_sandboxes : null;
     const cfg = w.from_config || sw.from_config;
-    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${tip('maxsbx')}<span class="mu mono">crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${tip('maxsbx')}<span class="mu">(${agents.length} now)</span></div>`;
-    return `<section class="crow" aria-label="Crow ${A(w.crow)}" data-ws="${A(w.id)}">
-      <div class="crowhead"><span class="nm">Crow ${E(w.crow)}</span>${first ? tip('crow') : ''}<span class="sp"></span>
-        <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos in crow ${A(w.crow)}">${ICON.sync} Update</button>
-        ${held ? `<button class="btn sm pri" type="button" data-act="start" data-ws="${A(w.id)}" aria-label="Start crow ${A(w.crow)}\u2019s sandboxes">${ICON.play} Start</button>`
-          : `<button class="btn sm" type="button" data-act="stop" data-ws="${A(w.id)}" aria-label="Stop crow ${A(w.crow)}\u2019s sandboxes">${ICON.stop} Stop</button>`}
+    const maxCtl = mx == null ? '' : cfg ? `<div class="r"><span class="k">Max sandboxes</span><span class="mono">${mx}</span>${first ? tip('maxsbx') : ''}<span class="mu mono">crowmark.toml</span></div>` : `<div class="r"><span class="k">Max sandboxes</span><span class="stepper"><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx - 1}" aria-label="Fewer sandboxes${A(of)}" ${mx <= 1 ? 'disabled' : ''}>${ICON.minus}</button><span id="maxsbx-${A(w.id)}">${mx}</span><button type="button" data-act="maxsbx" data-ws="${A(w.id)}" data-v="${mx + 1}" aria-label="More sandboxes${A(of)}" ${mx >= 8 ? 'disabled' : ''}>${ICON.plus}</button></span>${first ? tip('maxsbx') : ''}<span class="mu">(${agents.length} now)</span></div>`;
+    const name = solo ? `<span class="nm">${E(g.name)}</span>` : `<span class="nm">Copy ${E(w.crow)}</span><span class="mu">\u00b7 separate clones</span>${first ? tip('copy') : ''}`;
+    const repos = solo ? `<div class="r"><span class="k">Repo${repoNames(g).length === 1 ? '' : 's'}</span><span class="repos">${repoNames(g).map(r => `<span class="repo">${E(r)}</span>`).join('')}</span></div>` : '';
+    return `<section class="crow ${solo ? 'solo' : ''}" aria-label="${A(solo ? g.name : `Copy ${w.crow}`)}" data-ws="${A(w.id)}">
+      <div class="crowhead">${name}<span class="sp"></span>
+        <button class="btn sm" type="button" data-act="pull" data-ws="${A(w.id)}" aria-label="Update the repos${A(of)}" title="Fetch the latest from your repos">${ICON.sync} Update</button>
+        ${held ? `<button class="btn sm pri" type="button" data-act="start" data-ws="${A(w.id)}" aria-label="Start the sandboxes${A(of)}">${ICON.play} Start</button>`
+          : `<button class="btn sm" type="button" data-act="stop" data-ws="${A(w.id)}" aria-label="Stop the sandboxes${A(of)}">${ICON.stop} Stop</button>`}
       </div>
-      <div class="crowopts"><div class="r"><span class="k">Workspace</span><span class="ws">${E(w.id)}</span></div><div class="r"><span class="k">Mode cap</span>${capCtl}${first ? tip('modecap') : ''}</div>${maxCtl}
+      <div class="crowopts">${repos}<div class="r"><span class="k">Mode cap</span>${capCtl}${first ? tip('modecap') : ''}</div>${maxCtl}
         ${sw.growing ? '<div class="r grow"><span class="live" aria-hidden="true"></span><span class="t2">Adding a sandbox\u2026</span></div>' : ''}</div>
       ${agents.map(a => sbxBlock(a, w, sw)).join('') || '<div class="sbx"><span class="mu">No sandboxes yet.</span></div>'}
     </section>`;
@@ -349,19 +374,19 @@
       const ags = g ? g.ws.flatMap(w => (syWs(w.id).agents || []).map(a => ({ a, held: syWs(w.id).held, sw: syWs(w.id) }))) : [];
       el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="lcol" aria-label="Show the fleet" id="lcol-open">${ICON.right}</button>
         ${ags.map(({ a, held, sw }) => { const n = agentSessions(a).length, max = a.max_sessions ?? sw.max_sessions ?? n, cpu = typeof a.cpu_pct === 'number' ? Math.round(a.cpu_pct) : null; const short2 = String(a.sandbox).split('-').slice(-2).join('-');
-          return `<button class="railsbx" type="button" data-act="lcol" aria-label="${A(a.sandbox)}: ${held ? 'held' : (cpu == null ? '' : `CPU ${cpu}%, `) + `${n} of ${max} sessions`}"><span class="vbar"><i style="height:${held ? 0 : cpu == null ? Math.round(n / Math.max(1, max) * 100) : cpu}%"></i></span><span>${E(short2)}</span><span>${held ? 'held' : `${n}/${max}`}</span></button>`; }).join('')}</div>`;
+          return `<button class="railsbx" type="button" data-act="lcol" aria-label="${A(a.sandbox)}: ${held ? 'stopped' : (cpu == null ? '' : `CPU ${cpu}%, `) + `running ${n} of ${max}`}"><span class="vbar"><i style="height:${held ? 0 : cpu == null ? Math.round(n / Math.max(1, max) * 100) : cpu}%"></i></span><span>${E(short2)}</span><span>${held ? 'off' : `${n}/${max}`}</span></button>`; }).join('')}</div>`;
       return;
     }
     const nsb = g ? g.ws.reduce((k, w) => k + (syWs(w.id).agents || []).length, 0) : 0;
     keepScroll(el, () => {
       el.innerHTML = `<div class="colhead"><h2>Fleet</h2><span class="sp"></span>
-        <button class="btn sm ${S.sy.paused ? 'amb' : ''}" type="button" data-act="${S.sy.paused ? 'resume' : 'pause'}" id="pause" aria-pressed="${!!S.sy.paused}" title="${S.sy.paused ? 'Resume dispatch' : 'Pause dispatch: nothing new starts'}">${S.sy.paused ? ICON.play + ' Resume' : ICON.pause + ' Pause'}</button>
+        <button class="btn sm ${S.sy.paused ? 'amb' : ''}" type="button" data-act="${S.sy.paused ? 'resume' : 'pause'}" id="pause" aria-pressed="${!!S.sy.paused}" title="${S.sy.paused ? 'Let cards start again' : 'No new cards start; what runs carries on'}">${S.sy.paused ? ICON.play + ' Resume' : ICON.pause + ' Pause'}</button>
         <button class="ib colapse" type="button" data-act="lcol" aria-label="Collapse the fleet" id="lcol">${ICON.left}</button></div>
       <div class="scroll" data-keep="fleet"><div class="fleet-body">
-        ${!g ? '<div class="empty">Add a project to start.</div>' : `
-        <div class="projrow"><span class="nm">${E(g.name)}</span><span class="mu">\u00b7 ${g.ws.length} crow${g.ws.length === 1 ? '' : 's'} \u00b7 ${nsb} sandbox${nsb === 1 ? '' : 'es'}</span></div>
+        ${!g ? '<div class="empty">Add a project to start.</div>' : g.ws.length === 1 ? crowBlock(g.ws[0], g, true) : `
+        <div class="projrow"><span class="nm">${E(g.name)}</span>${g.ws.length ? `<span class="mu">\u00b7 ${g.ws.length} copies \u00b7 ${nsb} sandbox${nsb === 1 ? '' : 'es'}</span>` : ''}</div>
         <div class="repos">${repoNames(g).map(r => `<span class="repo">${E(r)}</span>`).join('')}</div>
-        ${g.ws.length ? g.ws.map((w, i) => crowBlock(w, i === 0)).join('') : '<div class="note">No sandbox. Add its repo with Add project.</div>'}`}
+        ${g.ws.length ? g.ws.map((w, i) => crowBlock(w, g, i === 0)).join('') : '<div class="note">No sandbox. Add its repo with Add project.</div>'}`}
         <section class="master" aria-label="Master agent">
           <div class="h"><span class="live" aria-hidden="true"></span><b>Master agent</b><span class="sp"></span><button class="btn sm" type="button" data-act="master" id="master-open">Open</button></div>
           <div class="note2">${S.master.watch_minutes ? `Every ${E(S.master.watch_minutes)} min` : 'On request'}${S.master.model ? ` \u00b7 <span class="mono">${E(S.master.model)}</span>` : ''}</div>
@@ -369,19 +394,21 @@
         </section>
       </div></div>`;
     });
+    lockActs(el);
   }
 
   // ── board ─────────────────────────────────────────────────────────────
   function cardHTML(c) {
     const t = syTask(c.id), s = stage(t, c), sess = t ? sessOfTask(t.id) : null;
-    const waitingYou = t && NEED[t.status] && !(t.status === 'ready' && t.pushed);
+    const waitingYou = waits(t);
     const ball = waitingYou ? `You \u00b7 ${relS(t.updated_at)}` : s.ball[1];
     const showMode = t && t.mode && ((t.status === 'building' && t.phase && t.phase !== 'checks') || ['needs_you', 'approved'].includes(t.status));
     const mode = showMode ? ` \u00b7 ${t.mode}` : '';
-    const where = [sess ? `crow ${sess.crow ?? '?'} \u00b7 ${String(sess.sandbox).split('-').slice(-2).join('-')}` : '', sess ? rel(sess.since || t.updated_at) : '', t && t.waiting ? t.waiting : ''].filter(Boolean).join(' \u00b7 ');
+    const g = group();
+    const where = [sess && copies() ? `copy ${sess.crow ?? '?'}` : '', sess ? rel(sess.since || t.updated_at) : '', t && t.waiting ? t.waiting : ''].filter(Boolean).join(' \u00b7 ');
     const q = t && t.status === 'needs_you' && t.question && t.question.text ? t.question.text : '';
-    const g = group(), repo = g && repoNames(g).length > 1 ? repoName(c.project_id) : '';
-    return `<article class="card ${c.id === S.sel ? 'sel' : ''} ${s.tone === 'you' ? 'you' : ''}" draggable="true" tabindex="0" role="button" data-card="${A(c.id)}" data-task-id="${A(c.id)}" aria-label="${A(sid(c.id) + ' ' + c.title)}">
+    const repo = g && repoNames(g).length > 1 ? repoName(c.project_id) : '';
+    return `<article class="card ${c.id === S.sel ? 'sel' : ''} ${waitingYou ? 'you' : ''}" draggable="true" tabindex="0" role="button" data-card="${A(c.id)}" data-task-id="${A(c.id)}" aria-label="${A(sid(c.id) + ' ' + c.title)}">
       <span class="row1"><span class="cid">${E(sid(c.id))}</span>${repo ? `<span class="repo">${E(repo)}</span>` : ''}${t || c.column === 'done' ? `<span class="ball ${s.ball[0]}"><i aria-hidden="true"></i>${E(ball)}</span>` : ''}</span>
       <span class="ttl">${E(c.title)}</span>
       ${t && s.i >= 0 && s.i < 7 ? trackHTML(s) : ''}
@@ -393,7 +420,7 @@
     const g = group(); const repos = g ? g.repos : [];
     return `<div class="newcard"><input class="in full" id="nc-title" placeholder="Title" maxlength="300" aria-label="Title" value="${A(S.draft['new|title'] || '')}">
       <textarea class="ta" id="nc-body" placeholder="Description (markdown)" aria-label="Description">${E(S.draft['new|body'] || '')}</textarea>
-      ${repos.length > 1 ? `<select class="sel" id="nc-repo" aria-label="Repo">${repos.map(r => `<option value="${A(r.id)}">${E(r.name)}${r.crow > 1 ? ` (crow ${E(r.crow)})` : ''}</option>`).join('')}</select>` : ''}
+      ${repos.length > 1 ? `<select class="sel" id="nc-repo" aria-label="Repo">${repos.map(r => `<option value="${A(r.id)}">${E(r.name)}${r.crow > 1 ? ` (copy ${E(r.crow)})` : ''}</option>`).join('')}</select>` : ''}
       <div class="row"><select class="sel" id="nc-model" aria-label="Plan model"><option value="">plan: default</option>${MODELS.map(m => `<option>${m}</option>`).join('')}</select>
       <span class="sp"></span><button class="btn sm quiet" type="button" data-act="nc-cancel">Cancel</button><button class="btn sm pri" type="button" data-act="nc-save" data-col="${k}">Add</button></div></div>`;
   }
@@ -407,11 +434,11 @@
         <button class="btn pri" type="button" data-act="add-open">Add project</button></div>`;
       return;
     }
-    const nl = needList(), sessions = allSessions();
+    const sessions = allSessions();
     const open = S.drawer === 'master' || !!S.sel;
     const minL = phone() ? [] : S.minLanes;
     const lanes = COLS.map(([k, name]) => {
-      const cs = S.cards.filter(c => c.column === k);
+      const cs = laneCards(k);
       const body = `<div class="lanebody" data-keep="lane-${k}">${S.newcard === k ? newCardForm(k) : ''}${cs.map(cardHTML).join('') || (S.newcard === k ? '' : `<div class="empty">${EMPTY[k]}</div>`)}</div>`;
       if (minL.includes(k)) return `<section class="lane min ${S.pcol === k ? '' : 'hidep'}" data-col="${k}" aria-label="${A(name)}, collapsed"><div class="lanehead"><button class="ib" type="button" data-act="lane" data-v="${k}" aria-label="Show the ${A(name)} column" id="lane-open-${k}">${k === 'backlog' ? ICON.right : ICON.left}</button><span class="vlabel">${E(name)} \u00b7 ${cs.length}</span></div>${body}</section>`;
       return `<section class="lane ${S.pcol === k ? '' : 'hidep'}" data-col="${k}" aria-label="${A(name)}"><div class="lanehead"><b>${E(name)}</b><span class="ct">${cs.length}</span>${k === 'todo' ? tip('stages') : ''}<span class="sp"></span>
@@ -424,15 +451,15 @@
         <div class="boardbar"><h1>Board</h1><span class="mu">${openCards} open \u00b7 ${sessions.length} running</span><span class="sp"></span>
           <button class="btn sm pri" type="button" data-act="nc-open" data-col="backlog" id="new-card">${ICON.plus} New card</button></div>
         ${S.sy.sbx_error ? `<div class="errbar" id="sbx-notice"><b>sbx needs a restart.</b><span>${E(S.sy.sbx_error)}</span></div>` : ''}
-        ${S.sy.dispatch_error ? `<div class="errbar"><b>Dispatcher error.</b><span>${E(S.sy.dispatch_error)}</span></div>` : ''}
-        ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Dispatch paused. Running sessions carry on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume</button></div>` : ''}
-        ${nl.length ? `<div class="needs" aria-label="Needs you"><span class="lb">Needs you</span>${(S.needsAll ? nl : nl.slice(0, 6)).map(({ t, a }) => `<button class="nchip" type="button" data-act="select" data-id="${A(t.id)}"><span class="a">${E(a)}</span><span>${E(sid(t.id))} ${E(t.title)}</span><span class="w">${E(relS(t.updated_at))}</span></button>`).join('')}${nl.length > 6 ? `<button class="btn sm quiet" type="button" data-act="needs-all" id="needs-more">${S.needsAll ? 'Fewer' : `+${nl.length - 6} more`}</button>` : ''}</div>` : ''}
+        ${S.sy.dispatch_error ? `<div class="errbar"><b>Cards can\u2019t start.</b><span>${E(S.sy.dispatch_error)}</span></div>` : ''}
+        ${S.sy.paused ? `<div class="pausebar" id="pausebar">${ICON.pause}<span>Paused: no new cards start. What\u2019s running carries on.</span><span class="sp"></span><button class="btn sm amb" type="button" data-act="resume">Resume</button></div>` : ''}
         <div class="phonecols" role="tablist" aria-label="Columns">${COLS.map(([k, n]) => `<button class="tab" role="tab" type="button" data-act="pcol" data-v="${k}" aria-selected="${S.pcol === k}">${E(n)} <span class="ct">${S.cards.filter(c => c.column === k).length}</span></button>`).join('')}</div>
         <div class="lanes" id="lanes" style="grid-template-columns:${COLS.map(([k]) => minL.includes(k) ? '44px' : 'minmax(176px,1fr)').join(' ')}">${lanes}</div></div>
         ${open ? (S.drawer === 'master' ? masterHTML() : cardDrawer()) : ''}`;
     });
     $$('#board .yourcall').forEach(groupActs);
     if ($('#est')) estimate();
+    lockActs(el);
   }
 
   // ── the open card ─────────────────────────────────────────────────────
@@ -468,7 +495,7 @@
     return `<section class="drawer" id="drawer" aria-label="Card ${A(sid(S.sel))}">
       <div class="dhead">
         <div class="crumbs"><button class="btn sm" type="button" data-act="close" id="close-drawer">${ICON.back} Board</button><span class="mono mu" title="${A(S.sel)}">${E(sid(S.sel))}</span>${repo ? `<span class="repo">${E(repo)}</span>` : ''}${t ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label)}</span>` : c ? `<span class="chip idle">${E((COLS.find(x => x[0] === c.column) || [, c.column])[1])}</span>` : ''}
-          ${t && t.sandbox ? `<span class="mu">crow ${E(crowOf(t.workspace) ?? '?')} \u00b7 <span class="mono">${E(t.sandbox)}</span></span>` : ''}</div>
+          ${t && t.sandbox && copies() ? `<span class="mu">copy ${E(crowOf(t.workspace) ?? '?')}</span>` : ''}</div>
         <h1 id="card-title">${E(title)}</h1>
         ${t && t.late_edit ? '<div class="note" id="late-edit">Edited after approval: this build uses the earlier text.</div>' : ''}
         ${t && s.i >= 0 ? `<div class="strip" aria-label="Stages">${STAGES.map((n, i) => `<span class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"><i></i><em>${n}</em></span>`).join('')}</div><div class="stagenote">${Math.min(s.i + 1, 7)}/7 \u00b7 ${STAGES[Math.min(s.i, 6)]}</div>` : ''}
@@ -506,7 +533,7 @@
       }
       case 'approved': return `${lb('Approved')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Starting\u2026')}</span>${cancel}`;
       case 'building':
-        if (!t.phase) return `${lb('Your call')}<span class="txt">Type in the terminal under Sessions.</span>${show}${cancel}`;
+        if (!t.phase) return `${lb('Your call')}<span class="txt">Type in the terminal under Running.</span>${show}${cancel}`;
         return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">taking over after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Take over</button>`}${cancel}`;
       case 'ended': return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
@@ -553,7 +580,7 @@
     const d = e.data || {}, at = e.at;
     switch (e.kind) {
       case 'task.queued': return ev('\u25b8', '<div class="t2">Queued for planning</div>', at);
-      case 'tree.ready': return ev('\u25b8', `<div class="t2">Worktree ready \u00b7 base <span class="mono">${E(short(d.base_sha, 7))}</span></div>`, at);
+      case 'tree.ready': return ev('\u25b8', `<div class="t2">Branch ready \u00b7 from <span class="mono">${E(short(d.base_sha, 7))}</span></div>`, at);
       case 'plan.started': return ev('\u25b8', `<div class="t2">Planner started \u00b7 <span class="mono">${E(d.model || '')}</span>${d.sandbox ? ` \u00b7 ${E(d.sandbox)}` : ''}</div>`, at);
       case 'plan.ready': return ev('\u2713', `<div>Plan ready${d.cost_usd != null ? ` \u00b7 $${(+d.cost_usd).toFixed(2)}` : ''} <button type="button" class="mono" style="color:var(--vi);text-decoration:underline" data-act="sub" data-sub="plan">see the plan</button></div>`, at, '', 'okc');
       case 'plan.failed': return ev('\u2717', `<div>Planning failed: ${E(d.error || d.reason || '')}</div>`, at, '', 'badc');
@@ -583,7 +610,7 @@
       case 'task.blocked': return ev('!', `<div class="bad">Blocked: ${E(d.note || d.reason || '')}</div>`, at, '', 'badc');
       case 'task.retried': return ev('\u21bb', '<div>Retried</div>', at);
       case 'budget.extended': return ev('+', '<div>You added budget</div>', at);
-      case 'tree.removed': return ev('\u25a0', '<div class="t2">Worktree removed</div>', at);
+      case 'tree.removed': return ev('\u25a0', '<div class="t2">Working folder removed</div>', at);
       case 'task.edited': return ev('\u270e', '<div class="t2">Card edited</div>', at);
       default: return ev('\u00b7', `<div class="t2 mono">${E(e.kind)}</div>`, at);
     }
@@ -737,7 +764,7 @@
         ${(p.why || []).length ? `<div class="mu">${E(p.why.join('; '))}</div>` : ''}
         <div class="t2" id="auto-note" ${cur === 'auto' ? '' : 'hidden'}>${E(AUTO_NOTE)}</div>
         ${cur === 'manual' ? termSwitch() : ''}
-        ${ag ? `<div class="conseq" id="consequence">Runs on <b>crow ${E(ws ? ws.crow : '?')} \u00b7 ${E(t.sandbox)}</b> \u00b7 session ${n + 1}/${E(max ?? '?')} \u00b7 ~${est.toFixed(1)}/${E(m.limit_gb ?? '?')} GB</div>` : ''}
+        ${ag ? `<div class="conseq" id="consequence">Runs in <b>${copies() ? `copy ${E(ws ? ws.crow : '?')} \u00b7 ` : ''}${E(t.sandbox)}</b> \u00b7 ${n + 1} of ${E(max ?? '?')} running \u00b7 ~${est.toFixed(1)} of ${E(m.limit_gb ?? '?')} GB</div>` : ''}
         <details class="models" id="models" ${S.modelsOpen ? 'open' : ''}><summary data-act="models-toggle">Models &amp; budget <span id="est" class="mu" style="font-weight:400"></span></summary>
           <div class="mtable">${rows}</div>
         <div class="budget"><span class="t2" style="display:inline-flex;align-items:center;gap:4px">Budget ${tip('budget')}</span><label>turns <input class="in num" id="b-turns" data-draft="b-turns" type="number" min="1" placeholder="no limit" value="${A(dv('b-turns', b.budget.turns))}"></label><label>minutes <input class="in num" id="b-min" data-draft="b-min" type="number" min="1" placeholder="no limit" value="${A(dv('b-min', b.budget.minutes))}"></label><label>$ <input class="in num" id="b-usd" data-draft="b-usd" type="number" min="0.01" step="0.01" placeholder="no limit" value="${A(dv('b-usd', b.budget.dollars))}"></label></div>
@@ -795,8 +822,8 @@
     const facts = `<div class="box"><h3>Details</h3>
       <div class="krow"><span class="k">Branch</span><span class="grow mono">${E(t.tree || '\u2014')}</span></div>
       <div class="krow"><span class="k">Sandbox</span><span class="grow mono">${E(t.sandbox || '\u2014')}</span></div>
-      <div class="krow"><span class="k">Workspace</span><span class="grow mono">${E(t.workspace || '\u2014')}${ws ? ` \u00b7 crow ${E(ws.crow)}` : ''}</span></div>
-      ${ws && t.tree ? `<div class="krow"><span class="k">Worktree</span><span class="grow mono">${E(`${ws.root}/crow-${ws.crow}/trees/${t.tree}`)}</span></div>` : ''}
+      <div class="krow"><span class="k">Workspace</span><span class="grow mono">${E(t.workspace || '\u2014')}${ws && copies() ? ` \u00b7 copy ${E(ws.crow)}` : ''}</span></div>
+      ${ws && t.tree ? `<div class="krow"><span class="k">Folder</span><span class="grow mono">${E(`${ws.root}/crow-${ws.crow}/trees/${t.tree}`)}</span></div>` : ''}
       ${t.plan_model ? `<div class="krow"><span class="k">Planned by</span><span class="grow mono">${E(t.plan_model)}</span></div>` : ''}
       ${t.plan ? `<div class="krow"><span class="k">Plan</span><span class="grow mono">${E(short(t.plan.hash, 12))}${t.base_sha ? ` \u00b7 base ${E(short(t.base_sha, 10))}` : ''}</span></div>` : ''}
       ${t.approval ? `<div class="krow"><span class="k">Mode</span><span class="grow">${E(t.approval.mode)} \u00b7 build <span class="mono">${E(t.approval.models.build)}</span> \u00b7 review <span class="mono">${E(t.approval.models.review)}</span></span></div>` : ''}
@@ -822,7 +849,7 @@
       <div class="yourcall"><span class="lb">Master</span><span class="sp"></span><button class="btn pri" type="button" data-act="ask" id="ask-btn" ${S.busy ? 'disabled' : ''}>${S.busy === 'ask' ? 'Asking\u2026' : 'Ask'}</button></div></section>`;
   }
 
-  // ── sessions ──────────────────────────────────────────────────────────
+  // ── running ───────────────────────────────────────────────────────────
   // Manual sessions are xterm.js terminals on the attach WebSocket (the same
   // connection `crowmark attach` uses: your browser session, Origin checked),
   // so every key reaches the session as a terminal sends it. One terminal per
@@ -931,7 +958,7 @@
     return out.join('\n');
   };
 
-  // A headless run as a terminal would show it: tool calls and replies.
+  // One of Crowmark's own runs as a terminal would show it: tool calls and replies.
   function streamHTML(t) {
     const rid = t && t.current_run, r = rid && S.runs[rid];
     const head = `<span class="dim">${E(t ? `${stage(t).label.toLowerCase()} \u00b7 read\u2011only` : '')}</span>\n\n`;
@@ -960,12 +987,12 @@
   }
   function tline(s, all) {
     const mine = all.filter(x => x.sandbox === s.sandbox);
-    return `<div class="tline"><span class="sb">[${E(s.sandbox)}]</span>${mine.map((x, i) => { const nm = `${i}:${x.task && x.kind !== 'external' ? 'cm-' + short(x.task, 4) : 'you'}`; return x.key === s.key ? `<span class="${isYou(x) ? 'on' : 'onv'}">${E(nm)}*</span>` : `<span>${E(nm)}</span>`; }).join('')}</div>`;
+    return `<div class="tline"><span class="sb">[${E(s.sandbox)}]</span>${mine.map((x, i) => { const nm = `${i}:${x.task && x.kind !== 'external' ? sid(x.task) : 'you'}`; return x.key === s.key ? `<span class="${isYou(x) ? 'on' : 'onv'}">${E(nm)}*</span>` : `<span>${E(nm)}</span>`; }).join('')}</div>`;
   }
   function paneHTML(s, all) {
     const ext = s.kind === 'external', t = s.task && !ext ? syTask(s.task) : null, you = isYou(s), solo = S.sfocus && S.layout === 1;
     const kind = s.kind, mode = s.mode || (t && t.mode);
-    const who = s.task && !ext ? `${{ plan: 'Planner', build: `Builder${mode ? ' \u00b7 ' + mode : ''}`, review: 'Reviewer', auto_answer: 'Auto-answerer', checks: 'Checks', manual: 'You\u2019re driving' }[kind] || cap1(kind)}` : `Your session \u00b7 ${s.sandbox}`;
+    const who = s.task && !ext ? `${KIND[kind] || cap1(kind)}${(kind === 'build' || kind === 'auto_answer') && mode ? ' \u00b7 ' + mode : ''}` : runName(s);
     const term = kind === 'manual' && liveTerm(t);
     const headless = !you && !!t;
     let body, foot;
@@ -990,17 +1017,17 @@
     } else if (t) {
       body = `<pre class="term-out"><span class="dim">${E(t.status === 'ended' ? 'Session ended.' : 'Not running.')}</span></pre>`; foot = '';
     } else {
-      body = `<pre class="term-out"><span class="dim">Opened by hand in ${E(s.sandbox)}${s.folder ? ` (${E(s.folder)})` : ''}.\nNot viewable here.</span></pre>`;
+      body = `<pre class="term-out"><span class="dim">You opened this one yourself${s.folder ? ` (${E(s.folder)})` : ''}.\nIt can\u2019t be shown here.</span></pre>`;
       foot = '';
     }
-    return `<section class="pane ${you ? 'you' : ''} ${S.focusPane === s.key ? 'focus' : ''}" data-key="${A(s.key)}" ${t ? `data-task="${A(t.id)}"` : ''} aria-label="Session ${A(s.task ? sid(s.task) : 'yours')}">
+    return `<section class="pane ${you ? 'you' : ''} ${S.focusPane === s.key ? 'focus' : ''}" data-key="${A(s.key)}" ${t ? `data-task="${A(t.id)}"` : ''} aria-label="${A(runName(s))}">
       <div class="phead"><div class="r1">${you ? '<span class="youdot" aria-hidden="true"></span>' : '<span class="live" aria-hidden="true"></span>'}
         <span class="who ${you ? (t ? 'you' : 'ext') : 'agent'}">${E(who)}</span>
         ${term ? `<button class="btn sm" type="button" data-act="open-term" data-id="${A(t.id)}" aria-label="Open in terminal">${ICON.term} Open<span class="wide"> in terminal</span></button>` : ''}
         ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">taking over</span>' : `<button class="btn sm pri" type="button" data-act="takeover" data-id="${A(t.id)}">${ICON.term} Take over</button>`) : ''}
         <button class="ib lay" type="button" data-act="solo" data-key="${A(s.key)}" aria-label="${solo ? 'Back to split' : 'Expand this pane'}">${solo ? ICON.shrink : ICON.expand}</button>
         <button class="ib" type="button" data-act="closepane" data-key="${A(s.key)}" aria-label="Close this pane">${ICON.close}</button></div>
-        ${t ? `<button type="button" class="pt" data-act="select" data-id="${A(t.id)}"><span class="mono mu">${E(sid(t.id))}</span> ${E(t.title)}</button>` : `<span class="pt">${E(s.task && s.title ? `In ${sid(s.task)} ${s.title}` : s.folder || 'Opened by hand')}</span>`}
+        ${t ? `<button type="button" class="pt" data-act="select" data-id="${A(t.id)}"><span class="mono mu">${E(sid(t.id))}</span> ${E(t.title)}</button>` : `<span class="pt">${E(s.task && s.title ? `In ${sid(s.task)} ${s.title}` : 'Not a card')}</span>`}
       </div>${body}${tline(s, all)}${foot}</section>`;
   }
   function shownPanes(all) {
@@ -1014,26 +1041,31 @@
   }
   function renderSess() {
     const el = $('#sess'); if (!el) return;
+    // A terminal whose session is over lets go of the keyboard, so the column
+    // redraws now (a focused terminal holds redraws off) instead of whenever
+    // the focus moves: its 'ended' message can come after the news that it ended.
+    for (const [id, T] of TT) if (T.term && T.el.contains(document.activeElement) && !liveTerm(syTask(id))) T.term.blur();
     if (editing(el)) { dirty.sess = true; return; }
     dirty.sess = false;
     const all = allSessions();
     if (rcol()) {
-      el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="rcol" aria-label="Show the sessions" id="rcol-open">${ICON.left}</button>${all.map(s => `<button class="railsbx" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="${A(s.kind !== 'external' ? sid(s.task) + ' ' + (KIND[s.kind] || s.kind) : 'Your session')}">${isYou(s) ? '<span class="youdot"></span>' : '<span class="live"></span>'}<span>${E(s.kind !== 'external' ? sid(s.task) : 'you')}</span></button>`).join('')}</div>`;
+      el.innerHTML = `<div class="rail"><button class="ib" type="button" data-act="rcol" aria-label="Show what\u2019s running" id="rcol-open">${ICON.left}</button>${all.map(s => `<button class="railsbx" type="button" data-act="showsess" data-key="${A(s.key)}" aria-label="${A(runName(s))}">${isYou(s) ? '<span class="youdot"></span>' : '<span class="live"></span>'}<span>${E(s.kind !== 'external' ? sid(s.task) : 'you')}</span></button>`).join('')}</div>`;
       termMount();
       return;
     }
     const shown = shownPanes(all);
     keepScroll(el, () => {
-      el.innerHTML = `<div class="colhead"><button class="ib colapse" type="button" data-act="rcol" aria-label="Collapse the sessions" id="rcol">${ICON.right}</button><h2>Sessions</h2><span class="ct">${all.length}</span><span class="sp"></span>
+      el.innerHTML = `<div class="colhead"><button class="ib colapse" type="button" data-act="rcol" aria-label="Collapse the Running column" id="rcol">${ICON.right}</button><h2>Running</h2><span class="ct">${all.length}</span>${tip('running')}<span class="sp"></span>
         <span class="seg lay" role="group" aria-label="Panes">${[1, 2, 4].map(n => `<button type="button" data-act="layout" data-v="${n}" aria-pressed="${S.layout === n}" id="layout-${n}" aria-label="${n === 1 ? 'One pane' : n === 2 ? 'Two panes' : 'Four panes'}">${n === 4 ? '2\u00d72' : n}</button>`).join('')}</span>
-        <button class="ib lay" type="button" data-act="sfocus" aria-label="${S.sfocus ? 'Give the board its column back' : 'Widen the sessions over the board'}" id="sfocus">${S.sfocus ? ICON.shrink : ICON.expand}</button></div>
-      ${all.length ? `<div class="stabs" role="group" aria-label="Choose sessions">${all.map(s => `<button class="stab ${isYou(s) ? (s.kind === 'external' ? 'you ext' : 'you') : ''}" type="button" data-act="showsess" data-key="${A(s.key)}" aria-pressed="${shown.some(x => x.key === s.key)}"><i aria-hidden="true"></i>${E(s.kind === 'external' ? 'Your session' : `${sid(s.task)} ${KIND[s.kind] || cap1(s.kind)}`)}</button>`).join('')}</div>
-      <div class="panes l${S.layout} n${shown.length}">${shown.map(s => paneHTML(s, all)).join('') || '<div class="empty">No pane open. Pick a session above.</div>'}</div>`
-        : '<div class="empty">No sessions running.</div>'}`;
+        <button class="ib lay" type="button" data-act="sfocus" aria-label="${S.sfocus ? 'Give the board its column back' : 'Widen over the board'}" id="sfocus">${S.sfocus ? ICON.shrink : ICON.expand}</button></div>
+      ${all.length ? `<div class="stabs" role="group" aria-label="Choose what to watch">${all.map(s => `<button class="stab ${isYou(s) ? (s.kind === 'external' ? 'you ext' : 'you') : ''}" type="button" data-act="showsess" data-key="${A(s.key)}" aria-pressed="${shown.some(x => x.key === s.key)}"><i aria-hidden="true"></i>${E(runName(s))}</button>`).join('')}</div>
+      <div class="panes l${S.layout} n${shown.length}">${shown.map(s => paneHTML(s, all)).join('') || '<div class="empty">Nothing open. Pick one above.</div>'}</div>`
+        : '<div class="empty">Nothing running</div>'}`;
     });
     termMount();
+    lockActs(el);
   }
-  // Only the headless streams, for run output (cheap, and keeps terminals alone).
+  // Only the streams of Crowmark's own runs, for run output (cheap, and keeps terminals alone).
   function renderStreams() {
     for (const pre of $$('#sess pre[data-stream]')) {
       const t = syTask(pre.dataset.stream); if (!t) continue;
@@ -1045,7 +1077,7 @@
   function renderPtabs() {
     const el = $('#ptabs'); if (!el) return;
     const n = needList().length, live = allSessions().length;
-    el.innerHTML = [['fleet', 'Fleet', `${live} live`], ['board', 'Board', n ? `${n} need you` : ''], ['sess', 'Sessions', `${live}`]].map(([k, l, b]) => `<button type="button" role="tab" aria-selected="${S.ptab === k}" data-act="ptab" data-v="${k}" id="ptab-${k}">${l}${b ? `<span class="${k === 'board' ? 'bdg' : 'mu'}">${E(b)}</span>` : ''}</button>`).join('');
+    el.innerHTML = [['fleet', 'Fleet', ''], ['board', 'Board', n ? `${n} waiting` : ''], ['sess', 'Running', `${live}`]].map(([k, l, b]) => `<button type="button" role="tab" aria-selected="${S.ptab === k}" data-act="ptab" data-v="${k}" id="ptab-${k}">${l}${b ? `<span class="${k === 'board' ? 'bdg' : 'mu'}">${E(b)}</span>` : ''}</button>`).join('');
   }
   // After the shown panes change: fetch what they need (run output, pane ids), then redraw them.
   function panesChanged() { render(); refreshPanes().then(() => { renderSess(); renderStreams(); }).catch(() => {}); }
@@ -1060,14 +1092,15 @@
   // ── add project ───────────────────────────────────────────────────────
   function addDialog() {
     const a = S.adding; const d = $('#add'); if (!d) return;
-    const wsOpts = S.cmws.map(w => `<option value="${A(w.id)}">${E(w.id)}</option>`).join('');
+    // One choice per project (a repo added to it goes into every copy).
+    const wsOpts = groups().filter(g => g.ws.length).map(g => `<option value="${A(g.ws[0].id)}">${E(g.name)}</option>`).join('');
     d.innerHTML = `<h2>Add project</h2>
-      <div class="seg" role="tablist">${[['new', 'New repo'], ['into', 'Into workspace'], ['import', 'Import from slot']].map(([k, l]) => `<button type="button" aria-pressed="${a.kind === k}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.cmws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
+      <div class="seg" role="tablist">${[['new', 'New project'], ['into', 'Add to a project'], ['import', 'Import from slot']].map(([k, l]) => `<button type="button" aria-pressed="${a.kind === k}" data-act="add-kind" data-kind="${k}" ${k === 'into' && !S.cmws.length ? 'disabled' : ''}>${l}</button>`).join('')}</div>
       ${a.kind === 'import' ? `<p class="t2">Crowmark only reads it, and makes a new project in <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span>.</p>
         <label class="f" for="ap-import">Slot folder or sandbox.toml (full path)</label><input class="in full" id="ap-import" placeholder="/home/you/my-slot">`
       : `<label class="f" for="ap-repo">Git repo (full path)</label><input class="in full" id="ap-repo" placeholder="/home/you/code/my-app">
         <label class="f" for="ap-name">Name (optional)</label><input class="in full" id="ap-name" placeholder="my-app">
-        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Workspace</label><select class="sel" id="ap-ws">${wsOpts}</select>`
+        ${a.kind === 'into' ? `<label class="f" for="ap-ws">Project</label><select class="sel" id="ap-ws">${wsOpts}</select>`
         : `<label class="f" for="ap-mem">Sandbox memory</label><select class="sel" id="ap-mem">${['4g', '6g', '8g', '12g', '16g'].map(m => `<option>${m}</option>`).join('')}</select>
         <p class="t2">Creates <span class="mono">${E(S.projectsDir)}/&lt;name&gt;</span> with its own sandbox.</p>`}`}
       ${a.log ? `<pre class="pre" id="add-log">${E(a.log.join('\n'))}</pre>` : ''}
@@ -1109,10 +1142,10 @@
     cap: el => act('cap', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/mode_cap`, { mode_cap: el.value }), 'Mode cap saved').catch(() => {}),
     maxsbx: el => act('maxsbx', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/max_sandboxes`, { max_sandboxes: +el.dataset.v }), `Max sandboxes: ${el.dataset.v}`).catch(() => {}),
     pull: el => act('pull', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/pull`), r => r.results.map(x => `${x.project}: ${x.message}`).join(' \u00b7 ')).catch(() => {}),
-    stop: el => { if (confirm('Stop this crow\'s sandboxes? Your sessions in them stop too.')) act('stop', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/stop`), 'Sandboxes stopped').catch(() => {}); },
+    stop: el => { if (confirm('Stop these sandboxes? Anything running in them stops too.')) act('stop', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/stop`), 'Sandboxes stopped').catch(() => {}); },
     start: el => act('start', () => call('POST', `/api/cm/workspaces/${encodeURIComponent(el.dataset.ws)}/start`), 'Started').catch(() => {}),
-    pause: () => act('pause', () => call('POST', '/api/cm/dispatch/pause'), 'Dispatch paused').catch(() => {}),
-    resume: () => act('resume', () => call('POST', '/api/cm/dispatch/resume'), 'Dispatch resumed').catch(() => {}),
+    pause: () => act('pause', () => call('POST', '/api/cm/dispatch/pause'), 'Paused: no new cards start').catch(() => {}),
+    resume: () => act('resume', () => call('POST', '/api/cm/dispatch/resume'), 'Resumed').catch(() => {}),
     signout: () => call('DELETE', '/api/session').finally(() => location.reload()),
     'add-open': () => { S.adding = { kind: 'new' }; addDialog(); $('#add').showModal(); },
     'add-close': () => { S.adding = null; $('#add').close(); },
@@ -1125,8 +1158,8 @@
         .then(r => { Object.assign(S.adding, { log: r.log, skipped: r.skipped || [], warnings: r.warnings || [], done: true }); addDialog(); })
         .catch(e => { if (S.adding) { S.adding.error = e.message; addDialog(); } });
     },
-    'needs-all': () => { S.needsAll = !S.needsAll; renderBoard(); },
-    jump: () => { const n = needList()[0]; if (n) select(n.t.id); },
+    // The top bar's "N waiting on you": opens the first, then the next each time.
+    jump: () => { const l = needList(); if (!l.length) return; const i = l.findIndex(t => t.id === S.sel); select(l[(i + 1) % l.length].id); },
     master: () => { S.drawer = 'master'; S.sel = null; S.task = null; S.ptab = 'board'; S.sfocus = false; render(); loadMaster().then(renderBoard).catch(() => {}); },
     sub: el => { S.sub = el.dataset.sub; S.subPicked = true; renderBoard(); refreshTask().then(renderBoard); },
     agent: el => { S.agent = el.dataset.v; renderBoard(); },
@@ -1256,10 +1289,18 @@
     if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('send')) { e.preventDefault(); const b = e.target.parentNode.querySelector('[data-act=send]'); if (b) b.click(); }
   });
   document.addEventListener('focusout', () => setTimeout(() => { if (dirty.fleet) renderFleet(); if (dirty.board) renderBoard(); if (dirty.sess) renderSess(); }, 0));
-  // Drag cards between columns.
-  document.addEventListener('dragstart', e => { const c = e.target.closest && e.target.closest('[data-card]'); if (c) { S.dragging = true; e.dataTransfer.setData('text/plain', c.dataset.card); } });
+  // Drag cards between columns. The board holds still from the press on a
+  // card: a redraw between the press and the drag's start would swap the
+  // card for a copy and leave the browser dragging an element that's gone.
+  let dragOn = false;
+  const holdOff = () => { if (!S.dragging || dragOn) return; S.dragging = false; if (dirty.board) renderBoard(); };
+  document.addEventListener('pointerdown', e => { if (e.button === 0 && e.target.closest && e.target.closest('#board [data-card]')) S.dragging = true; }, true);
+  document.addEventListener('pointerup', holdOff, true);
+  document.addEventListener('pointercancel', () => setTimeout(holdOff, 0), true);
+  addEventListener('blur', holdOff);
+  document.addEventListener('dragstart', e => { const c = e.target.closest && e.target.closest('[data-card]'); if (c) { S.dragging = true; dragOn = true; e.dataTransfer.setData('text/plain', c.dataset.card); } });
   // The drag is over (dropped or abandoned): catch up on what changed meanwhile.
-  document.addEventListener('dragend', () => { S.dragging = false; $$('.lane.drop').forEach(l => l.classList.remove('drop')); if (dirty.board) renderBoard(); });
+  document.addEventListener('dragend', () => { dragOn = false; S.dragging = false; $$('.lane.drop').forEach(l => l.classList.remove('drop')); if (dirty.board) renderBoard(); });
   document.addEventListener('dragover', e => { const col = e.target.closest && e.target.closest('.lane'); if (col) { e.preventDefault(); col.classList.add('drop'); } });
   document.addEventListener('dragleave', e => { const col = e.target.closest && e.target.closest('.lane'); if (col && !col.contains(e.relatedTarget)) col.classList.remove('drop'); });
   document.addEventListener('drop', e => {
@@ -1325,6 +1366,11 @@
     await loadTask();
     const t = S.task;
     if (!t) return;
+    // The card is read after the board's list: when it's newer, the list takes
+    // its state, so the card and the Running column never disagree (a session
+    // shown as ended in the card while its terminal is still up beside it).
+    const lt = syTask(t.id);
+    if (lt && !(Date.parse(lt.updated_at) > Date.parse(t.updated_at))) Object.assign(lt, { status: t.status, phase: t.phase, take_over: t.take_over, question: t.question, pushed: t.pushed, updated_at: t.updated_at });
     // The card moved on (planned, built, pushed): show its own tab, unless you picked one.
     if (t.status !== S.subStatus) { if (!S.subPicked) S.sub = ownTab(t); S.subStatus = t.status; S.subPicked = false; }
     await loadFeed().catch(() => {});

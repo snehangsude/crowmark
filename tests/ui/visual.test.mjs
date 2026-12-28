@@ -2,7 +2,8 @@
 // (it sets up the server and the 'shop' project's cards). Changes nothing on
 // the server: states that need data the server doesn't have (paused, a held
 // crow, CPU and memory samples, per-sandbox session lists) are made by
-// editing /api/cm/state on its way to the page.
+// editing /api/cm/state on its way to the page; the one-copy states (the
+// usual project, one crow) hide shop's second crow from /api/cm/projects.
 //
 // Every state is shot at 1440×900, 1280×800 (desktop states) and 390×844
 // (phone states), with the system in light and in dark. Checked in each:
@@ -50,6 +51,15 @@ const AUG = {
   held: s => { const w = s.workspaces.find(x => x.id === 'shop-c2'); if (w) w.held = true; },
   sbx: s => { s.sbx_error = 'sbx stopped answering (the daemon was upgraded): run `sbx daemon restart`, then reload.'; },
 };
+// Edits to /api/cm/projects.
+const PAUG = {
+  onecopy: p => { p.workspaces = p.workspaces.filter(w => w.id !== 'shop-c2'); },
+};
+// What the fleet must say: one crow → no crow level; two → "Copy N · separate clones".
+const fleetText = p => p.evaluate(() => (document.querySelector('#fleet') || {}).textContent || '');
+const ONE_COPY = async p => { const f = await fleetText(p); return [['one copy: project → sandboxes, no crow level', await p.locator('#fleet .crow.solo').count() === 1 && !/Copy \d|(^|[^\w-])crows?([^\w-]|$)/i.test(f), f.slice(0, 300)]]; };
+const TWO_COPIES = async p => { const f = await fleetText(p); return [['two copies: "Copy 1/2 · separate clones"', /Copy 1\s*· separate clones/.test(f) && /Copy 2\s*· separate clones/.test(f) && await p.locator('#fleet .crow.solo').count() === 0, f.slice(0, 300)]]; };
+const RUNNING = async p => { const h = await p.evaluate(() => [...document.querySelectorAll('#sess .colhead h2, #sess .stab')].map(e => e.textContent)); return [['the Running column reads in plain words', h[0] === 'Running' && h.slice(1).every(x => /^(Planning|Building|Checks|Reviewing|Answering|Your terminal) #\w{4}$|^Your session( \(.+\))?$/.test(x)), h.join(' | ')]]; };
 
 const card = id => async p => {
   const sel = `#board [data-card="${id}"]`;
@@ -59,8 +69,9 @@ const card = id => async p => {
 const click = sel => async p => { await p.click(sel); };
 const wait = sel => async p => { await p.waitForSelector(sel, { timeout: 15000 }); };
 const DESKTOP = {
-  'board': { steps: [] },
-  'board-metrics': { aug: ['metrics'], steps: [] },
+  'board': { steps: [], expect: [TWO_COPIES, RUNNING] },
+  'board-one-copy': { paug: ['onecopy'], aug: ['metrics'], steps: [], expect: [ONE_COPY, RUNNING] },
+  'board-metrics': { aug: ['metrics'], steps: [], expect: [TWO_COPIES, RUNNING] },
   'held': { aug: ['metrics', 'held'], steps: [] },
   'paused': { aug: ['paused', 'sbx'], steps: [] },
   'card-approve': { steps: [card(IDS.v_approve), wait('#approval')] },
@@ -89,6 +100,7 @@ const PHONE = {
   'p-board': { steps: [] },
   'p-fleet': { steps: [click('#ptab-fleet')] },
   'p-fleet-metrics': { aug: ['metrics', 'held'], steps: [click('#ptab-fleet')] },
+  'p-fleet-one-copy': { paug: ['onecopy'], aug: ['metrics'], steps: [click('#ptab-fleet')], expect: [ONE_COPY] },
   'p-sessions': { steps: [click('#ptab-sess')] },
   'p-card-question': { steps: [card(IDS.v_question), wait('#question')] },
   'p-card-approve': { steps: [click('.phonecols [data-v=todo]'), card(IDS.v_approve), wait('#approval')] },
@@ -96,7 +108,7 @@ const PHONE = {
   'p-paused': { aug: ['paused'], steps: [] },
   'p-master': { steps: [click('#ptab-fleet'), click('#master-open'), wait('#master-chat')] },
 };
-const TIP_STATES = new Set(['board', 'board-metrics', 'held', 'card-approve-manual', 'card-manual', 'sessions-1', 'p-board', 'p-fleet-metrics', 'p-sessions', 'p-card-approve', 'collapsed']);
+const TIP_STATES = new Set(['board', 'board-one-copy', 'board-metrics', 'held', 'card-approve-manual', 'card-manual', 'sessions-1', 'p-board', 'p-fleet-metrics', 'p-sessions', 'p-fleet-one-copy', 'p-card-approve', 'collapsed']);
 const NO_THREE = new Set(['collapsed', 'sessions-2x2', 'sessions-wide', 'sessions-1']);
 const VIEWPORTS = [{ name: '1440', width: 1440, height: 900, states: DESKTOP }, { name: '1280', width: 1280, height: 800, states: DESKTOP }, { name: '390', width: 390, height: 844, states: PHONE }];
 
@@ -206,6 +218,7 @@ for (const vp of VIEWPORTS) {
       page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)|Unexpected response code: 409/.test(m.text())) errors.push(m.text()); });
       page.on('request', r => { const u = new URL(r.url()); if (!['127.0.0.1', 'localhost'].includes(u.hostname) && /^(https?|wss?):$/.test(u.protocol)) external.push(r.url()); });
       if (spec.aug) await page.route('**/api/cm/state', async route => { const res = await route.fetch(); const j = await res.json(); for (const a of spec.aug) AUG[a](j); await route.fulfill({ response: res, json: j }); });
+      if (spec.paug) await page.route('**/api/cm/projects', async route => { if (route.request().method() !== 'GET') return route.continue(); const res = await route.fetch(); const j = await res.json(); for (const a of spec.paug) PAUG[a](j); await route.fulfill({ response: res, json: j }); });
       try {
         await page.goto(BASE + '/');
         await page.waitForSelector('#board .card', { state: 'attached', timeout: 15000 });
@@ -227,6 +240,7 @@ for (const vp of VIEWPORTS) {
       }
       check(`${tag}: no page errors`, errors.length === 0, errors.join(' | '));
       check(`${tag}: nothing fetched from the internet`, external.length === 0, external.join(' | '));
+      for (const e of spec.expect || []) for (const [name, ok, detail] of await e(page)) check(`${tag}: ${name}`, ok, detail);
       if (TIP_STATES.has(state) && !process.env.NO_TIPS) {
         const n = await page.locator('[data-tip]').count();
         for (let i = 0; i < n; i++) {

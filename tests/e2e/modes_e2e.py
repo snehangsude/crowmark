@@ -1266,7 +1266,7 @@ def main():
             assert call("POST", "/api/cm/dispatch/pause")[0] == 200
             assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 3})[0] == 200
             time.sleep(2)
-            assert waiting(c)["waiting"] == "dispatch is paused" and "crow-shop-1-3" not in boxes()
+            assert waiting(c)["waiting"] == "paused: no new cards start" and "crow-shop-1-3" not in boxes()
             assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 2})[0] == 200
             assert call("POST", "/api/cm/dispatch/resume")[0] == 200
             # Room on agent 2 again: the card goes there.

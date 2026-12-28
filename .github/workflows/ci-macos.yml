@@ -1,0 +1,52 @@
+name: CI · macOS
+
+# The macOS checks, in a workflow of their own. GitHub's macOS (arm64)
+# runners are often short, and a job that never gets one ends "cancelled":
+# kept apart, that leaves the main CI run's result alone, while a real
+# failure here still fails this run (red, not grey).
+#
+# Cancelled here means no runner was free in time, or a newer push to the same
+# pull request replaced the run: re-run it, it is not a test result. One job,
+# so each run needs one macOS runner.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its queued or running macOS run, so
+# runs don't pile up waiting for runners. On main every commit keeps its run.
+concurrency:
+  group: ci-macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: macos-latest · build, unit tests, install.sh
+    runs-on: macos-latest
+    # Counts from when a runner picks the job up, not time queued for one.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: git identity for the test repos
+        run: |
+          git config --global user.name "crowmark-ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: It starts and answers
+        run: |
+          export CROWMARK_DATA="$RUNNER_TEMP/data" CROWMARK_PROJECTS="$RUNNER_TEMP/projects" CROWMARK_LISTEN=127.0.0.1:7878
+          ./target/release/crowmark --version
+          ./target/release/crowmark serve & pid=$!
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:7878/api/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:7878/api/health
+          kill $pid || true
+      - name: install.sh from a local copy of the releases
+        if: ${{ !cancelled() }}
+        run: python3 tests/install/install_sh.py

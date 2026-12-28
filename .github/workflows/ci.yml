@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# macOS runs in ci-macos.yml, apart from this, so that a shortage of GitHub's
+# macOS runners (a job that never gets one ends "cancelled") can't make this
+# run red.
+
 permissions:
   contents: read
 
@@ -40,13 +44,9 @@ jobs:
       - name: UI in Chromium
         run: PW_DIR="$RUNNER_TEMP/pw" python3 tests/ui/run_ui.py
 
-  other-os:
-    name: ${{ matrix.os }} · build and unit tests
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-2022]
-    runs-on: ${{ matrix.os }}
+  windows:
+    name: windows-2022 · build and unit tests
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,7 +65,7 @@ jobs:
           export CROWMARK_DATA="$RUNNER_TEMP/data" CROWMARK_PROJECTS="$RUNNER_TEMP/projects" CROWMARK_LISTEN=127.0.0.1:7878
           ./target/release/crowmark --version
           ./target/release/crowmark serve & pid=$!
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:7878/api/health && break; sleep 1; done
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:7878/api/health && break; sleep 1; done
           curl -fsS http://127.0.0.1:7878/api/health
           kill $pid || true
 
@@ -79,16 +79,11 @@ jobs:
       - run: python3 tests/docker/smoke.py
 
   install-sh:
-    name: ${{ matrix.os }} · install.sh
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: ubuntu-24.04 · install.sh
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck (POSIX sh)
-        if: runner.os == 'Linux'
         run: shellcheck --shell=sh install.sh && dash -n install.sh
       - name: Install from a local copy of the releases
         run: python3 tests/install/install_sh.py

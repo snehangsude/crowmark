@@ -15,7 +15,7 @@ python3 tests/e2e/e2e.py          # dispatcher, sessions, admission, restarts
 python3 tests/e2e/modes_e2e.py    # modes, checks, review, push/pull, secrets, master, CLI
 # UI in Chromium: a folder with playwright installed
 mkdir -p ../pw && (cd ../pw && npm init -y && npm i playwright@1 && npx playwright install chromium)
-PW_DIR=../pw python3 tests/ui/run_ui.py
+PW_DIR=../pw python3 tests/ui/run_ui.py   # both UI suites; add `visual` or `functional` for one
 python3 tests/docker/smoke.py     # the Docker image (needs Docker)
 python3 tests/install/install_sh.py  # install.sh (macOS or Linux; shellcheck it too)
 ```
@@ -24,6 +24,12 @@ CI runs all of these on Linux, and `cargo test` plus a start-up check on
 macOS and Windows. The macOS checks are a separate workflow (`CI · macOS`),
 because GitHub's macOS runners are often short: there, **cancelled** means
 no runner was free (re-run it), **failed** is a real failure.
+
+The visual suite (`tests/ui/visual.test.mjs`) shoots every UI state at
+1440, 1280 and 390 px wide in light and dark into `$UI_SHOTS/visual` and
+checks overflow, clipping, contrast, tooltips and the three columns; look
+at the shots when you change the UI. `SY_WEB_DIR=web` makes it serve the
+working tree's `web/` without a rebuild, `ONLY=<regex>` picks states.
 
 The screenshots in `docs/images` come from the UI with the fakes (a small
 web app repo and realistic cards): `PW_DIR=../pw python3 tests/ui/docs_shots.py`.

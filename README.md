@@ -5,7 +5,7 @@ sandboxes that plan and build them. One Rust binary, one browser tab.
 
 ```
 card → To do → worktree + read-only plan → you approve → build (manual | assisted | auto)
-     → checks → reviewer → Ready → Push branch → Done (worktree removed)
+     → checks → reviewer → Ready → Send to my repo → Done (worktree removed)
 ```
 
 Runs on macOS, Windows and Linux, wherever Docker's `sbx` runs (see
@@ -73,7 +73,7 @@ crow 1's is named after the project, crow N's `<name>-c<N>`.
 
 The UI only shows crows when a project has more than one: a project with
 one crow (the usual case) shows as the project and its sandboxes, with
-Update, Stop/Start, the mode cap and max sandboxes on it. With two or more,
+Update, Stop/Start, max sandboxes and (under Settings) the mode cap on it. With two or more,
 each crow is a **Copy N · separate clones** with its own controls.
 
 ```text
@@ -174,8 +174,8 @@ crow. A failed import leaves nothing behind, so you can just run it again.
 | Bring clones up to date with your repos | Update | `crowmark pull <ws>` (also runs before each plan) |
 | Plan a card | move it to To do | — |
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
-| Send a card's branch to your repo | Push branch | `crowmark push <card> [--allow-secrets]` |
-| Drive a build yourself | Take over, Reopen session | — |
+| Send a card's branch to your repo | Send to my repo | `crowmark push <card> [--allow-secrets]` |
+| Drive a build yourself | Continue myself, Reopen session | — |
 | Drive a card's live session from your terminal | Open in terminal | `crowmark attach <card>` (Ctrl+] detaches) |
 | Claude Code in a sandbox, in your terminal | — | `crowmark start <ws> [--card id] [--crow n] [--agent n]` |
 | Stop a workspace's sandboxes (its cards wait) | Stop (Fleet) | `crowmark stop <ws>` |
@@ -223,7 +223,7 @@ push.
 
 The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
 
-- Your repo is only changed when you click **Push branch**: your repo
+- Your repo is only changed when you click **Send to my repo**: your repo
   fetches the branch from the clone (the clone never pushes), everything
   new is scanned for credentials, and your branch is created or
   fast-forwarded, never rewritten.
@@ -279,7 +279,7 @@ it has on the host).
    ~/crowmark`), and add a line under `volumes:` for each folder of repos
    you'll add (`- ${HOME}/code:${HOME}/code`) and any slot folder to
    import. The slot folder can be read-only (`…:ro`), unless the repos its
-   `sandbox.toml` points to are inside it: Push branch writes to those.
+   `sandbox.toml` points to are inside it: Send to my repo writes to those.
 
 4. Build and start it:
 

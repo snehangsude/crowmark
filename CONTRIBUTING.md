@@ -52,7 +52,7 @@ its release in place.
 
 ## Ground rules
 
-- **Your repo is only changed by Push branch.** Don't add code that writes to
+- **Your repo is only changed by Send to my repo (push).** Don't add code that writes to
   the user's repositories any other way.
 - **Host git never reads a worktree.** Anything that checks out files or
   reads uncommitted changes in a crow runs inside the sandbox

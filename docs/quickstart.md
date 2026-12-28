@@ -99,7 +99,7 @@ manual.
 ## 6. Watch it build
 
 Assisted and auto builds run on their own: the card's **Activity** shows
-what the agent does as readable rows (**Raw** for the stream itself), and
+what the agent does as readable rows (**⋯ → Show raw output** for the stream itself), and
 its live activity is under **Running**. When it stops for you (a question,
 failed checks), the card turns amber: answer in the card. When the build is done,
 the plan's checks run in the sandbox, then a reviewer agent reads the diff.
@@ -111,7 +111,7 @@ own; click outside it to leave). Or press **Open in terminal** to drive the same
 your own terminal app (`crowmark attach <card>` does the same from any
 terminal; Ctrl+] detaches and the session keeps running). Tick **Open
 manual sessions in my terminal** to have that happen every time. You can
-also **Take over** an assisted or auto build. Running shows one, two or
+also **Continue myself** on an assisted or auto build. Running shows one, two or
 four at a time (2×2 widens over the board).
 
 ![A manual session](images/3-session.png)
@@ -123,7 +123,7 @@ review and the diff.
 
 ![Changes](images/4-changes.png)
 
-**Push branch** copies the branch into your repo. It never rewrites a branch
+**Send to my repo** copies the card's branch into your repo. It never rewrites a branch
 you already have, and it refuses if the commits look like they contain
 credentials (you can override that if they're not real). Then open a pull
 request from your repo as usual.

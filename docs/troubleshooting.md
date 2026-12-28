@@ -161,19 +161,19 @@ the same `crowmark attach <card>`. In Docker, run it from the folder with
 These terminals and desktops haven't all been tried yet: if yours doesn't
 work, the pasted command does.
 
-## Push branch is refused
+## Send to my repo is refused
 
 The message says which:
 
 - **looks like it contains credentials**: the findings are listed. Remove
-  them (Reopen session or Take over, then commit), or, if they're not real,
+  them (Reopen session or Continue myself, then commit), or, if they're not real,
   push anyway: confirm in the UI, or `crowmark push <card> --allow-secrets`.
   That is journaled (`secrets_overridden`).
 - **has commits the card's branch doesn't: not overwriting it**: the branch
   in your repo moved on (not a fast-forward). Crowmark never rewrites a
   branch: merge or rename it in your repo, then push again.
 - **the branch changes terraform files** / **the build changed terraform**:
-  terraform only goes out after a session you drove. Take over,
+  terraform only goes out after a session you drove. Continue myself,
   check it there, then push.
 - **uncommitted file(s) in the worktree**: open a session and commit them.
 - **push once the build has stopped**: wait for Ready (or for the card to

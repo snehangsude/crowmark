@@ -1719,6 +1719,8 @@ def main():
         assert call("POST", "/api/cm/settings", {"open_sessions_in_terminal": "yes"})[0] == 422
         auto = planned_and_approved("[m] Opens by itself", "manual")
         wait_for(lambda: any(auto in x["argv"] for x in opened()), "a terminal for the new session")
+        # Journaled once the terminal program has started (it may have written its log first).
+        wait_for(lambda: [e["data"] for e in journal(auto) if e["kind"] == "session.terminal_opened"], "the opened terminal journaled")
         assert [e["data"] for e in journal(auto) if e["kind"] == "session.terminal_opened"] == [{"terminal": str(fake), "auto": True}]
         took = planned_and_approved("[m][ask] Taken over", "assisted")
         status_is(took, "needs_you")

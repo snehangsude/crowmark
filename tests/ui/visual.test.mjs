@@ -83,7 +83,7 @@ const DESKTOP = {
   'card-done': { steps: [card(IDS.v_done), wait('#feed .ev')] },
   'card-manual': { steps: [card(IDS.v_manual), wait('#driving')] },
   'card-building': { steps: [card(IDS.v_build), wait('#feed .ev')] },
-  'card-building-raw': { steps: [card(IDS.v_build), wait('#feed .ev'), click('#raw')] },
+  'card-building-raw': { steps: [card(IDS.v_build), wait('#feed .ev'), click('#act-more summary'), click('#raw')] },
   'card-planning': { steps: [card(IDS.v_plan), wait('#feed .ev')] },
   'card-failed': { steps: [card(IDS.v_failed)] },
   'card-details': { steps: [card(IDS.v_backlog), wait('#card-edit')] },
@@ -134,7 +134,9 @@ function pageChecks() {
     const scroller = /(auto|scroll)/.test(cs.overflowX + cs.overflowY);
     if (!scroller && !['TEXTAREA', 'INPUT', 'SELECT'].includes(el.tagName) && cs.display !== 'inline') {
       if (el.scrollWidth > el.clientWidth + 1) out.overflow.push('text wider than its box (' + el.scrollWidth + '>' + el.clientWidth + '): ' + desc(el));
-      if (cs.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1) out.overflow.push('text taller than its clipped box: ' + desc(el));
+      // A line-clamped preview (e.g. a card's question) is cut on purpose when its full text is in a title.
+      const clampOk = cs.webkitLineClamp !== 'none' && (el.closest('[title]')?.title || '').length >= (el.textContent || '').replace(/[\u201c\u201d\u2026]/g, '').trim().length - 1;
+      if (cs.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1 && !clampOk) out.overflow.push('text taller than its clipped box: ' + desc(el));
     }
     if (el.tagName === 'SELECT' && el.scrollWidth > el.clientWidth + 1) out.overflow.push('select text cut: ' + desc(el));
     if (cs.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1) out.overflow.push('ellipsis cuts text: ' + desc(el));
@@ -206,8 +208,9 @@ for (const vp of VIEWPORTS) {
   for (const theme of ['dark', 'light']) {
     const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme });
     { const p = await ctx.newPage(); await p.goto(BASE + '/?token=' + encodeURIComponent(TOKEN)); await p.close(); }
-    // Each state starts from the same place: the shop project, default layout and widths.
-    await ctx.addInitScript(pid => { for (const k of ['cm-layout', 'cm-theme', 'cm-wl', 'cm-wr']) localStorage.removeItem(k); localStorage.setItem('cm-project', pid); }, IDS.v_project);
+    // Each state starts from the same place: the shop project, default layout and widths, and
+    // the fleet and Running opened (a first visit folds them to rails; ui.test.mjs checks that).
+    await ctx.addInitScript(pid => { for (const k of ['cm-layout', 'cm-theme', 'cm-wl', 'cm-wr']) localStorage.removeItem(k); localStorage.setItem('cm-project', pid); localStorage.setItem('cm-seen', '1'); localStorage.setItem('cm-lcol', 'open'); localStorage.setItem('cm-rcol', 'open'); }, IDS.v_project);
     if (WEB) await webFromDisk(ctx);
     for (const [state, spec] of Object.entries(vp.states)) {
       const tag = `${vp.name}-${theme}-${state}`;
@@ -277,7 +280,8 @@ if (!ONLY || ONLY.test('resize')) {
   if (WEB) await webFromDisk(ctx);
   const page = await ctx.newPage();
   await page.goto(BASE + '/?token=' + encodeURIComponent(TOKEN));
-  await page.evaluate(pid => { for (const k of ['cm-layout', 'cm-theme', 'cm-wl', 'cm-wr']) localStorage.removeItem(k); localStorage.setItem('cm-project', pid); }, IDS.v_project);
+  // The fleet and Running opened, as in the states above.
+  await page.evaluate(pid => { for (const k of ['cm-layout', 'cm-theme', 'cm-wl', 'cm-wr']) localStorage.removeItem(k); localStorage.setItem('cm-project', pid); localStorage.setItem('cm-seen', '1'); localStorage.setItem('cm-lcol', 'open'); localStorage.setItem('cm-rcol', 'open'); }, IDS.v_project);
   await page.goto(BASE + '/');
   await page.waitForSelector('#board .card');
   const h = await page.locator('#h1').boundingBox();

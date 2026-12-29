@@ -80,7 +80,7 @@ code, .code { font-family: var(--mono); font-size: 12px; background: var(--p3); 
 /* ---------- top bar ---------- */
 .top { height: var(--toph); display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--ln); background: var(--p1); min-width: 0; }
 .logo { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; white-space: nowrap; }
-.logo img { width: 20px; height: 20px; border-radius: 5px; display: block; }
+.logo .crow { width: 24px; height: 24px; display: block; flex: none; color: var(--tx); }
 .proj { height: 32px; padding: 0 8px; border: 1px solid var(--ln2); border-radius: 8px; font-weight: 600; background: var(--p1); max-width: 240px; min-width: 0; }
 .needpill { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 99px; background: var(--amb); color: var(--am); border: 1px solid var(--aml); font-weight: 600; white-space: nowrap; }
 .needpill .d { width: 7px; height: 7px; border-radius: 50%; background: var(--am); }

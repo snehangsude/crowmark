@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo.svg" alt="Crowmark logo: a geometric crow in flight" width="120" height="120">
+  </picture>
+</p>
+
 # Crowmark
 
 A board of cards per project, and Claude Code agents in Docker `sbx`

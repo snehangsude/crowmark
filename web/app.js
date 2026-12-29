@@ -37,6 +37,8 @@
   // "Planning #7f3a", "Your terminal #e07b", "Your session (docs)".
   const runName = s => s.kind === 'external' ? `Your session${s.folder ? ` (${s.folder})` : ''}` : `${KIND[s.kind] || cap1(s.kind)} ${sid(s.task)}`;
   const svg = (w, body, fill) => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="${fill ? 'currentColor' : 'none'}" stroke="${fill ? 'none' : 'currentColor'}" stroke-width="2" aria-hidden="true">${body}</svg>`;
+  // The Crowmark crow (same shape as /static/favicon.svg); currentColor follows the theme.
+  const CROW = '<svg class="crow" viewBox="0 0 155.75 155.75" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M94.9 112.5 115 146 139.6 150.6 117.5 123.8ZM42.1 91.2 61.6 112 96.1 122.2 88.1 109.1 65.1 97.5 54.6 77.1ZM5.4 60.4 28.1 61.8 35.9 69.4 40.8 87 65 59.2 48.6 43.8 33.9 44 25.6 50.6 12.1 54.2ZM150.2 5 83.6 43.8 57.4 73.9 68.1 94.8 113 117.2 95.9 91.4 75.4 85.6 110.1 87.9 132.5 70.4 77.8 76.5 79.4 73.6 128.8 62.5 150 37.1 85 61.6 87.4 57.2 134.1 34.4ZM34.2 52.6a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0Z"/></svg>';
   const ICON = {
     info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11 L12 16.5"></path><circle cx="12" cy="7.8" r="0.6" fill="currentColor"></circle></svg>',
     term: svg(14, '<path d="M4 17 L10 11 L4 5"></path><path d="M12 19 L20 19"></path>'),
@@ -299,7 +301,7 @@
     const gs = groups(), g = group(), n = needList().length;
     const opts = gs.map(x => `<option value="${A(x.key)}" ${g && x.key === g.key ? 'selected' : ''}>${E(groupLabel(x))}</option>`).join('');
     const eff = document.body.classList.contains('dk') ? 'dark' : 'light';
-    $('#top').innerHTML = `<div class="logo"><img src="/static/favicon-32x32.png" alt=""><span class="word">Crowmark</span></div>
+    $('#top').innerHTML = `<div class="logo">${CROW}<span class="word">Crowmark</span></div>
       ${gs.length ? `<select class="proj" id="proj" data-act="project" aria-label="Project">${opts}</select>` : ''}
       ${n ? `<button class="needpill" type="button" data-act="jump" id="needpill" title="Open the next card waiting on you" aria-label="${n} waiting on you: open the next one"><span class="d" aria-hidden="true"></span><span>${n}<span class="hide-s"> waiting on you</span></span></button>` : ''}
       ${S.sy.paused ? `<span class="pausedpill hide-s">${ICON.pause} Paused</span>` : ''}

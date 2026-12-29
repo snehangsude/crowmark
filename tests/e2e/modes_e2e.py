@@ -1269,12 +1269,15 @@ def main():
             assert waiting(c)["waiting"] == "paused: no new cards start" and "crow-shop-1-3" not in boxes()
             assert call("POST", "/api/cm/workspaces/shop/max_sandboxes", {"max_sandboxes": 2})[0] == 200
             assert call("POST", "/api/cm/dispatch/resume")[0] == 200
-            # Room on agent 2 again: the card goes there.
+            # Room on agent 2 again: the card goes there. Agent 1 stays full
+            # until it has: each sandbox is sampled on its own clock, so with
+            # both emptied at once the card takes whichever is seen empty
+            # first (agent 1 on a tie), which is right but not this check.
             call("POST", f"/api/cm/tasks/{a}/cancel", {})
             count("crow-shop-1-2", 0)
-            count("crow-shop-1-1", 0)
             t = status_is(c, "awaiting_approval")
             assert t["sandbox"] == "crow-shop-1-2", t["sandbox"]
+            count("crow-shop-1-1", 0)
             # Nothing runs in agent 2 now: idle for the threshold, it's
             # stopped (never removed); agent 1 never is.
             idle = wait_for(lambda: shop_ws()["agents"][1]["idle_since"], "agent 2 idle", 25)

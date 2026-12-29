@@ -128,7 +128,6 @@ code, .code { font-family: var(--mono); font-size: 12px; background: var(--p3); 
 .crowopts .k { color: var(--mu); min-width: 92px; }
 .crowopts .ws { font-family: var(--mono); font-size: 11.5px; color: var(--t2); overflow-wrap: anywhere; }
 .crowopts .r.grow { flex-wrap: nowrap; align-items: flex-start; }
-.crowopts .r.mx { flex-wrap: nowrap; }
 .crowopts .now { white-space: nowrap; }
 details.more summary { cursor: pointer; color: var(--mu); font-size: 12px; list-style: none; display: inline-flex; align-items: center; gap: 5px; border-radius: 5px; }
 details.more summary::-webkit-details-marker { display: none; }

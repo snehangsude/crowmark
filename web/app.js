@@ -1014,7 +1014,8 @@
   function paneHTML(s, all) {
     const ext = s.kind === 'external', t = s.task && !ext ? syTask(s.task) : null, you = isYou(s), solo = S.sfocus && S.layout === 1;
     const kind = s.kind, mode = s.mode || (t && t.mode);
-    const who = s.task && !ext ? `${KIND[kind] || cap1(kind)}${(kind === 'build' || kind === 'auto_answer') && mode ? ' \u00b7 ' + mode : ''}` : runName(s);
+    // The mode gives way in a narrow pane (it's also on the card and in the fleet).
+    const whoH = s.task && !ext ? `${E(KIND[kind] || cap1(kind))}${(kind === 'build' || kind === 'auto_answer') && mode ? `<span class="wide"> \u00b7 ${E(mode)}</span>` : ''}` : E(runName(s));
     const term = kind === 'manual' && liveTerm(t);
     const headless = !you && !!t;
     let body, foot;
@@ -1044,7 +1045,7 @@
     }
     return `<section class="pane ${you ? 'you' : ''} ${S.focusPane === s.key ? 'focus' : ''}" data-key="${A(s.key)}" ${t ? `data-task="${A(t.id)}"` : ''} aria-label="${A(runName(s))}">
       <div class="phead"><div class="r1">${you ? '<span class="youdot" aria-hidden="true"></span>' : '<span class="live" aria-hidden="true"></span>'}
-        <span class="who ${you ? (t ? 'you' : 'ext') : 'agent'}">${E(who)}</span>
+        <span class="who ${you ? (t ? 'you' : 'ext') : 'agent'}">${whoH}</span>
         ${term ? `<button class="btn sm" type="button" data-act="open-term" data-id="${A(t.id)}" aria-label="Open in terminal">${ICON.term} Open<span class="wide"> in terminal</span></button>` : ''}
         ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">you continue next</span>' : `<button class="btn sm" type="button" data-act="takeover" data-id="${A(t.id)}" aria-label="Continue myself">${ICON.term} Continue<span class="wide"> myself</span></button>`) : ''}
         <button class="ib lay" type="button" data-act="solo" data-key="${A(s.key)}" aria-label="${solo ? 'Back to split' : 'Expand this pane'}">${solo ? ICON.shrink : ICON.expand}</button>

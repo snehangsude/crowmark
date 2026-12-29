@@ -95,7 +95,7 @@ pub fn headless_brief(t: &Task, b: &Binding) -> String {
     ));
     if let Some(plan) = &t.plan {
         if !plan.checks.is_empty() {
-            p.push_str("\nWhen you're done, these checks must pass (they'll be run for you afterwards):\n");
+            p.push_str("\nWhen you're done, these checks must pass, i.e. exit 0 (they'll be run for you afterwards):\n");
             for c in &plan.checks {
                 p.push_str(&format!("- {c}\n"));
             }
@@ -370,12 +370,12 @@ impl App {
             }
             if !passed {
                 let failing: Vec<String> = results.iter().filter(|r| !r.passed)
-                    .map(|r| format!("$ {}\n(exit {})\n{}", r.cmd, r.exit_code, r.output)).collect();
+                    .map(runner::CheckResult::describe).collect();
                 let now = self.fresh(&t.id).ok_or("task vanished")?;
                 let left = budget_left(&b, &now.spent, &now.extra_budget);
                 if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
                     self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true,
-                        "prompt": format!("These checks failed. Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))}))?;
+                        "prompt": format!("These checks failed (a check passes only when it exits 0). Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))}))?;
                     return Ok(());
                 }
                 return self.ask(&t.id, "checks", "technical", &format!("{} of {} checks failed.", failing.len(), results.len()), json!({"failing": failing}));

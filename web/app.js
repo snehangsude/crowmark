@@ -482,9 +482,10 @@
 
   // ── the open card ─────────────────────────────────────────────────────
   const planBody = text => String(text || '').replace(/^---\n[\s\S]*?\n---\n?/, '');
-  const planFacts = plan => {
-    const li = xs => (xs || []).map(x => `<span class="tool">${E(x)}</span>`).join('') || '<span class="mu">none</span>';
-    return `<div class="krow"><span class="k">Touches</span><span class="grow">${li(plan.touches)}</span></div><div class="krow"><span class="k">Checks</span><span class="grow">${li(plan.checks)}</span></div>`;
+  // warns: one short line (or null) per check, from the proposal; shown under that check.
+  const planFacts = (plan, warns) => {
+    const li = (xs, ws) => (xs || []).map((x, i) => `<span class="tool">${E(x)}</span>${ws && ws[i] ? `<div class="cwarn" data-check-warn="${i}">${E(ws[i])}</div>` : ''}`).join('') || '<span class="mu">none</span>';
+    return `<div class="krow"><span class="k">Touches</span><span class="grow">${li(plan.touches)}</span></div><div class="krow"><span class="k">Checks</span><span class="grow">${li(plan.checks, warns)}</span></div>`;
   };
   const secretsWarn = list => list && list.length ? `<div class="warn" id="secrets-warn"><b>Possible credentials</b> (masked): ${list.map(f => `${E(f.kind)}${f.file ? ` in ${E(f.file)}:${E(f.line)}` : f.line ? ` (line ${E(f.line)})` : ''} <span class="mono">${E(f.preview)}</span>`).join('; ')}</div>` : '';
   function budgetLeft(t) {
@@ -608,7 +609,7 @@
       case 'step.started': return ev('\u25b8', `<div class="t2">${E({ build: d.resumed ? 'Builder resumed' : 'Builder started', checks: 'Checks started', review: 'Reviewer started', auto_answer: 'Auto-answerer started' }[d.phase] || 'Step started')}${d.mode ? ` \u00b7 ${E(d.mode)}` : ''}</div>`, at);
       case 'run.started': return '';
       case 'run.finished': return d.is_error || d.cancelled || (d.exit_code != null && d.exit_code !== 0) ? ev('\u2717', `<div>Run ${d.cancelled ? 'stopped' : 'failed'}${d.exit_code != null ? ` (exit ${E(d.exit_code)})` : ''}</div>`, at, '', 'badc') : '';
-      case 'checks.finished': return ev(d.passed ? '\u2713' : '\u2717', `<div>Checks ${d.passed ? '<span class="ok">passed</span>' : '<span class="bad">failed</span>'}</div>${(d.results || []).map(r => `<div class="krow"><span class="${r.passed ? 'ok' : 'bad'}">${r.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(r.cmd)}</span><span class="mu">${r.seconds != null ? E(r.seconds) + ' s' : ''}</span></div>${!r.passed && r.output ? `<pre class="pre">${E(String(r.output).slice(-1500))}</pre>` : ''}`).join('')}`, at, '', d.passed ? 'okc' : 'badc');
+      case 'checks.finished': return ev(d.passed ? '\u2713' : '\u2717', `<div>Checks ${d.passed ? '<span class="ok">passed</span>' : '<span class="bad">failed</span>'}</div>${(d.results || []).map(r => `<div class="krow"><span class="${r.passed ? 'ok' : 'bad'}">${r.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(r.cmd)}</span><span class="mu">${r.seconds != null ? E(r.seconds) + ' s' : ''}</span></div>${r.passed ? '' : String(r.output || '').trim() ? `<pre class="pre">${E(String(r.output).slice(-1500))}</pre>` : `<div class="mu">exited ${E(r.exit_code)}, no output</div>`}`).join('')}`, at, '', d.passed ? 'okc' : 'badc');
       case 'review.finished': return ev('R', `<div>Reviewer: <b class="${d.approved ? 'ok' : 'amt'}">${d.approved ? 'approve' : 'changes wanted'}</b></div>${d.notes ? `<div class="md">${MD(d.notes)}</div>` : ''}`, at, 'say');
       case 'question.asked': return ev('?', `<div><b>Asked you:</b> ${E(d.text || (d.question && d.question.text) || '')}</div>`, at, 'qa', 'q');
       case 'question.answered': return ev('\u21b3', `<div>You answered: <b>${E(d.text || '')}</b></div>`, at);
@@ -781,7 +782,7 @@
       ? `<span class="mono">${E(t.plan_model || b.models.plan)}</span>` : `<select class="sel" id="m-${s.k}" data-act="est" data-draft="m-${s.k}" aria-label="${A(s.name)} model">${MODELS.map(x => `<option ${x === dv('m-' + s.k, b.models[s.k]) ? 'selected' : ''}>${x}</option>`).join('')}</select>`}`).join('');
     return `<div id="approval" style="display:flex;flex-direction:column;gap:12px">
       <div class="box you"><h3>Plan ${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}${p.terraform ? '<span class="chip bad">terraform \u2192 manual only</span>' : ''}</h3>
-        ${secretsWarn(p.secrets)}${planFacts(plan)}<div class="md">${MD(planBody(plan.text))}</div></div>
+        ${secretsWarn(p.secrets)}${planFacts(plan, p.check_warnings)}<div class="md">${MD(planBody(plan.text))}</div></div>
       <div class="box" id="approve-box"><div class="lead">Choose how much it may decide alone.</div><div class="row"><h3>Mode ${tip('modes')}</h3>
         <span class="seg modes" role="radiogroup" aria-label="Mode">${(p.modes || []).map(x => `<button class="mode" type="button" role="radio" aria-checked="${cur === x.requested}" data-act="mode" data-v="${A(x.requested)}" ${x.available ? '' : 'disabled'} ${x.available ? (x.effective !== x.requested ? `title="Runs as ${A(x.effective)}"` : '') : 'title="Not available here"'}>${E(cap1(x.requested))}${x.available && x.effective !== x.requested ? ` \u2192 ${E(x.effective)}` : ''}</button>`).join('')}</span></div>
         ${(p.why || []).length ? `<div class="mu">${E(p.why.join('; '))}</div>` : ''}

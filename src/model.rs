@@ -221,6 +221,47 @@ pub fn is_real_check(c: &str) -> bool {
     !segs.iter().all(|(_, s)| trivial(s))
 }
 
+/// One short line when a check looks like it relies on what it prints rather
+/// than its exit code (Crowmark only looks at the exit code). Shown next to
+/// the check on the approval card; it never blocks approval.
+pub fn check_warning(c: &str) -> Option<&'static str> {
+    let (cmd, comment) = split_comment(c);
+    let comment = comment.map(|s| s.to_ascii_lowercase());
+    let wants_nothing = comment.as_deref().is_some_and(|s| ["nothing", "no output", "no match", "empty", "no result", "0 match", "zero"].iter().any(|w| s.contains(w)));
+    let bare_grep = shell_segments(cmd).iter().any(|(_, s)| {
+        let w = command_words(s);
+        let is_grep = w.first().is_some_and(|f| matches!(f.rsplit('/').next().unwrap_or(f), "grep" | "egrep" | "fgrep" | "rg"));
+        is_grep && !w.iter().any(|x| {
+            *x == "--quiet" || *x == "--silent"
+                || (x.starts_with('-') && !x.starts_with("--") && x.len() > 1 && x[1..].chars().all(|ch| ch.is_ascii_alphabetic()) && x.contains('q'))
+        })
+    });
+    if bare_grep && wants_nothing {
+        return Some("This check passes only if grep finds something: use `! grep -q …` to require no match");
+    }
+    if bare_grep {
+        return Some("This check passes only if grep finds something");
+    }
+    let expects = comment.as_deref()
+        .is_some_and(|s| ["should", "expect", "print", "output", "return", "nothing", "empty", "=>", "->"].iter().any(|w| s.contains(w)));
+    expects.then_some("Only the exit code counts: the comment\u{2019}s expected output isn\u{2019}t checked")
+}
+
+/// A check without its trailing `# comment` (a `#` after a blank, outside quotes).
+fn split_comment(c: &str) -> (&str, Option<&str>) {
+    let (mut sq, mut dq, mut prev_blank) = (false, false, true);
+    for (i, ch) in c.char_indices() {
+        match ch {
+            '\'' if !dq => sq = !sq,
+            '"' if !sq => dq = !dq,
+            '#' if !sq && !dq && prev_blank => return (c[..i].trim_end(), Some(c[i..].trim())),
+            _ => {}
+        }
+        prev_blank = ch.is_whitespace() || ch == ';';
+    }
+    (c, None)
+}
+
 /// A shell command split at `;`, newlines, `&&`, `||`, `|` and `&`, each part
 /// with the operator before it. Quotes aren't parsed: a split inside one only
 /// makes a check look less real, never more.
@@ -404,6 +445,22 @@ mod tests {
         let (m, why) = effective_mode("auto", "auto", &p);
         assert_eq!(m, "assisted");
         assert!(why[0].contains("real check"));
+    }
+
+    #[test]
+    fn checks_that_rely_on_output() {
+        let w = check_warning(r#"grep -n "v0.3.1" README.md # should print nothing"#).unwrap();
+        assert!(w.contains("only if grep finds something") && w.contains("! grep -q"), "{w}");
+        assert_eq!(check_warning("grep -c 'X' f"), Some("This check passes only if grep finds something"));
+        assert_eq!(check_warning("grep -rn TODO src"), Some("This check passes only if grep finds something"));
+        assert!(check_warning("make build && grep -n foo out.txt").is_some());
+        assert!(check_warning("python3 tool.py --version # expect 1.2").unwrap().contains("exit code"));
+        assert!(check_warning("ls dist # should list app.js").is_some());
+        for ok in ["pytest -q", "! grep -q 'v0.3.1' README.md", "grep -q foo f", "grep -nq foo f", "grep --quiet foo f",
+                   r#"test "$(grep -c 'X' f)" -eq 1"#, "[ \"$(grep -c X f)\" = 1 ]", "! grep -rn TODO src", "cargo test # unit tests",
+                   "grep -q '#' f", "echo 'a # should print' | wc -l"] {
+            assert_eq!(check_warning(ok), None, "{ok}");
+        }
     }
 
     #[test]

@@ -259,6 +259,9 @@ if "# Task\n" in prompt:
     checks = "  - " + os.environ.get("FAKE_CHECKS", "pytest -q") + "\n"
     if "[m]" in title:
         checks = "  - echo ok\n" if "[nochecks]" in title else "  - bash check.sh\n"
+    if "[grepcheck]" in title:
+        # A check that means "no match" but fails when grep finds nothing.
+        checks = '  - grep -n "zzz-gone" README.md # should print nothing\n'
     leak = "\nThe config has AWS_KEY=" + "AKIA" + "ZZZZ1111YYYY2222" + " in it.\n" if "[secretplan]" in title else ""
     finish(0, f"Here's the plan.\n\n---\ntitle: {clean}\nrisk: low\ntouches:\n{touches}checks:\n{checks}---\n## Steps\n1. Change it{fb}{leak}\n## Questions\nnone\n")
 

@@ -343,7 +343,7 @@ pub fn build_prompt(t: &Task, b: &Binding, plan_in_context: bool) -> String {
     }
     if let Some(plan) = &t.plan {
         if !plan.checks.is_empty() {
-            p.push_str("\nWhen you're done, run these checks and report the results:\n");
+            p.push_str("\nWhen you're done, run these checks and report the results (a check passes only when it exits 0):\n");
             for c in &plan.checks {
                 p.push_str(&format!("- {c}\n"));
             }

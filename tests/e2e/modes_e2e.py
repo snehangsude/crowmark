@@ -484,6 +484,19 @@ def main():
         tid = planned_and_approved("[m][checkfail] Fix null case", "assisted")
         t = status_is(tid, "needs_you")
         assert t["question"]["source"] == "checks" and "FAILED test_empty" in t["question"]["failing"][0]
+        assert "exited 1:" in t["question"]["failing"][0], t["question"]["failing"]
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        # A check that relies on what grep prints: warned about on the plan, and
+        # its silent failure says so.
+        tid = card("[grepcheck] Drop the old version")
+        t = status_is(tid, "awaiting_approval")
+        w = t["proposal"]["check_warnings"]
+        assert len(w) == 1 and "only if grep finds something" in w[0], w
+        code, body = approve(tid, "assisted")
+        assert code == 200, body
+        t = status_is(tid, "needs_you")
+        f = t["question"]["failing"]
+        assert t["question"]["source"] == "checks" and f == ['$ grep -n "zzz-gone" README.md # should print nothing\nexited 1, no output'], f
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
     @scenario

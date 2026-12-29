@@ -22,7 +22,7 @@ use crate::admission::{admit, Admit};
 use crate::config::{Config, Workspace};
 use crate::workspaces::Agent;
 use crate::journal::{write_atomic, Entry, Journal};
-use crate::model::{effective_mode, parse_plan, Binding, Budget, Models};
+use crate::model::{check_warning, effective_mode, parse_plan, Binding, Budget, Models};
 use crate::board::link::{BoardEvent, BoardLink, ACTOR};
 use crate::board::Board;
 use crate::runner;
@@ -638,7 +638,8 @@ impl App {
             mode, criteria_hash: plan.criteria_hash(), budget: d.budget.clone(), models: d.models.clone(),
         };
         Some(json!({"binding": binding, "why": why, "modes": modes, "mode_cap": ws.mode_cap, "terraform": plan.touches_terraform(),
-                    "planned_by": t.plan_model, "secrets": t.secrets}))
+                    "planned_by": t.plan_model, "secrets": t.secrets,
+                    "check_warnings": plan.checks.iter().map(|c| check_warning(c)).collect::<Vec<_>>()}))
     }
 
     pub async fn approve(self: &Arc<Self>, id: &str, asked: ApproveRequest) -> Result<Value, ApiError> {
@@ -1069,15 +1070,26 @@ pub fn plan_prompt(t: &Task) -> String {
         "touches:\n",
         "  - <each file you expect to change>\n",
         "checks:\n",
-        "  - <shell commands that prove the change works, e.g. the test command; omit if there are none>\n",
+        "  - <shell commands that exit 0 only when the change works, e.g. the test command; omit if there are none>\n",
         "---\n",
         "## Steps\n",
         "<numbered, concrete steps>\n",
         "## Questions\n",
         "<product decisions you need from the user, or \"none\">\n",
     ));
+    p.push_str(CHECKS_RULE);
     p
 }
+
+/// How a check is judged, for every prompt that writes or must satisfy checks.
+pub const CHECKS_RULE: &str = concat!(
+    "\n# Checks\n",
+    "Each check is a shell command, judged only by its exit code: it must exit 0 when the change is correct and non-zero otherwise. ",
+    "Nobody reads what it prints.\n",
+    "- No match expected: `! grep -q 'v0.3.1' README.md` (not `grep -n 'v0.3.1' README.md`, which fails when it finds nothing).\n",
+    "- Exact count: `test \"$(grep -c 'X' f)\" -eq 1`.\n",
+    "- No comments with the expected output (`# should print nothing`), and no commands that only print (`cat`, `ls`, `grep -n`, `echo`).\n",
+);
 
 /// Why a card waits in a workspace whose sandboxes you stopped.
 pub const HELD: &str = "sandbox stopped: start it to continue";
@@ -1120,6 +1132,16 @@ mod tests {
             seq: i as u64 + 1, at: format!("t{i}"), task_id: Some("a".into()), kind: k.to_string(), actor: "x".into(), data: d.clone(),
         }).collect();
         State::replay(&es).tasks["a"].clone()
+    }
+
+    #[test]
+    fn plan_prompt_says_checks_go_by_exit_code() {
+        let t = replay(&[("task.queued", json!({"title": "Drop v0.3.1 from the README", "workspace": "w"}))]);
+        let p = plan_prompt(&t);
+        assert!(p.contains("must exit 0 when the change is correct and non-zero otherwise"), "{p}");
+        assert!(p.contains("`! grep -q 'v0.3.1' README.md`"));
+        assert!(p.contains(r#"`test "$(grep -c 'X' f)" -eq 1`"#));
+        assert!(p.contains("No comments with the expected output") && p.contains("no commands that only print"));
     }
 
     #[test]

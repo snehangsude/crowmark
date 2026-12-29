@@ -186,6 +186,24 @@ pub struct CheckResult {
     pub output: String,
 }
 
+impl CheckResult {
+    /// The command, how it exited and what it printed, for the user and the builder.
+    /// A silent failure says so: `grep` finding nothing exits 1 without a word.
+    pub fn describe(&self) -> String {
+        let how = match self.exit_code {
+            124 => "timed out (exit 124)".to_string(),
+            -1 => "couldn't run".to_string(),
+            n => format!("exited {n}"),
+        };
+        let out = self.output.trim_end();
+        if out.is_empty() {
+            format!("$ {}\n{how}, no output", self.cmd)
+        } else {
+            format!("$ {}\n{how}:\n{out}", self.cmd)
+        }
+    }
+}
+
 /// Runs with `pipefail`, so `pytest | tail` fails when pytest does.
 pub async fn run_check(sandbox: &str, tree: &str, cmd: &str, timeout_s: u64) -> CheckResult {
     let sb: Result<String, String> = Ok(sandbox.to_string());
@@ -278,5 +296,14 @@ mod tests {
         std::fs::write(&p, format!("{}\nlast line", "x".repeat(10_000))).unwrap();
         assert_eq!(super::file_tail(&p, 11), "x\nlast line");
         assert_eq!(super::file_tail(&d.path().join("missing"), 12), "");
+    }
+
+    #[test]
+    fn failed_checks_say_how_they_exited() {
+        let r = |code, out: &str| super::CheckResult { cmd: "grep -n v0.3.1 README.md".into(), exit_code: code, passed: false, seconds: 0, output: out.into() };
+        assert_eq!(r(1, "").describe(), "$ grep -n v0.3.1 README.md\nexited 1, no output");
+        assert_eq!(r(1, "\n").describe(), "$ grep -n v0.3.1 README.md\nexited 1, no output");
+        assert_eq!(r(2, "FAILED test_x\n").describe(), "$ grep -n v0.3.1 README.md\nexited 2:\nFAILED test_x");
+        assert!(r(124, "").describe().contains("timed out (exit 124), no output"));
     }
 }

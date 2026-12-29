@@ -21,9 +21,14 @@ python3 tests/install/install_sh.py  # install.sh (macOS or Linux; shellcheck it
 ```
 
 CI runs all of these on Linux, and `cargo test` plus a start-up check on
-macOS and Windows. The macOS checks are a separate workflow (`CI · macOS`),
-because GitHub's macOS runners are often short: there, **cancelled** means
-no runner was free (re-run it), **failed** is a real failure.
+Windows, on every push to `main` and every pull request. The macOS checks
+(`cargo test`, a start-up check, `install.sh`) are a separate workflow,
+`CI · macOS`, that runs weekly (Sundays 03:00 UTC) and on demand (Actions →
+CI · macOS → **Run workflow**), not on every push: GitHub's macOS runners are
+often short, and waiting for one left a cancelled run on most pushes. Run it
+by hand before a release or after macOS-specific changes. There,
+**cancelled** means no runner was free (re-run it), **failed** is a real
+failure. Release tags also build the macOS binary (see Releases).
 
 The visual suite (`tests/ui/visual.test.mjs`) shoots every UI state at
 1440, 1280 and 390 px wide in light and dark into `$UI_SHOTS/visual` and

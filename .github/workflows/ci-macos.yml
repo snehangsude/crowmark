@@ -1,26 +1,28 @@
 name: CI · macOS
 
-# The macOS checks, in a workflow of their own. GitHub's macOS (arm64)
-# runners are often short, and a job that never gets one ends "cancelled":
-# kept apart, that leaves the main CI run's result alone, while a real
-# failure here still fails this run (red, not grey).
+# The macOS checks, in a workflow of their own, run weekly and on demand
+# rather than on every push. GitHub's macOS (arm64) runners are often short,
+# and a job that never gets one ends "cancelled": on every push that left a
+# cancelled run on most commits. Sunday early morning (UTC) runners are
+# freer. Run it by hand from the Actions tab ("Run workflow") before a
+# release or after macOS-specific changes. Release tags build the macOS
+# binary in release.yml, which doesn't wait on this.
 #
-# Cancelled here means no runner was free in time, or a newer push to the same
-# pull request replaced the run: re-run it, it is not a test result. One job,
+# Cancelled here means no runner was free in time: re-run it, it is not a
+# test result. A real failure still fails the run (red, not grey). One job,
 # so each run needs one macOS runner.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  schedule:
+    - cron: "0 3 * * 0" # Sundays 03:00 UTC
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a pull request replaces its queued or running macOS run, so
-# runs don't pile up waiting for runners. On main every commit keeps its run.
+# One run per branch at a time; a second one waits rather than replacing it.
 concurrency:
-  group: ci-macos-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   macos:

@@ -339,7 +339,9 @@ restart the server to apply it.
 No real sbx or Claude account needed: the tests use fakes. `cargo test`
 runs the unit tests; [CONTRIBUTING.md](CONTRIBUTING.md) lists the
 end-to-end, UI, Docker and installer tests. CI runs all of them on Linux,
-and the unit tests and a start-up check on macOS and Windows.
+and the unit tests and a start-up check on Windows, on every push. The macOS
+unit tests and start-up check run weekly and on demand, since GitHub's macOS
+runners are often short; release tags build the macOS binary too.
 
 ## Platforms
 
@@ -348,7 +350,7 @@ them.
 
 | | sbx needs | Crowmark status |
 |---|---|---|
-| macOS 14+, Apple silicon | Hypervisor.framework | unit tests and a start-up check in CI |
+| macOS 14+, Apple silicon | Hypervisor.framework | unit tests and a start-up check in CI (weekly) |
 | Windows 11, x64 | Windows Hypervisor Platform | unit tests and a start-up check in CI |
 | Linux x64/arm64 (e.g. Ubuntu 24.04) | KVM (`/dev/kvm`, your user in the `kvm` group) | full test suite against a fake sbx |
 

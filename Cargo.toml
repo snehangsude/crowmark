@@ -1,6 +1,6 @@
 [package]
 name = "crowmark"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "A board of cards per project; Claude Code agents in sbx sandboxes plan and build them."
 license = "MIT"

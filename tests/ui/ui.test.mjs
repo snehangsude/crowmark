@@ -178,7 +178,14 @@ await step('drag a card', async () => {
   await page.waitForSelector('#ce-title');
   const id = await page.evaluate(() => window.CM.state.sel);
   await page.click('#close-drawer');
-  await page.dragAndDrop(`#board [data-card="${id}"]`, '#board .lane[data-col=done]');
+  // Let the board settle (a refresh landing between press and drag start drops the drag), and try once more if it did.
+  const inDone = () => page.evaluate(i => !!document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id);
+  for (let i = 0; i < 2 && !(await inDone()); i++) {
+    await page.waitForTimeout(500);
+    await page.dragAndDrop(`#board [data-card="${id}"]`, '#board .lane[data-col=done]');
+    await page.mouse.up();
+    await page.waitForTimeout(1500);
+  }
   await page.waitForFunction(i => document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
   check('dragging moves the card', true);
 });
@@ -293,6 +300,58 @@ await step('terraform', async () => {
   check('nor on its Changes tab', await page.locator('#push-btn, #push-bar').count() === 0);
 });
 
+// Stops only you can clear: one line, the command in a Copy box, the one button that fits.
+const shot1280 = async name => { await page.setViewportSize({ width: 1280, height: 800 }); await page.waitForTimeout(300); await page.screenshot({ path: `${SHOTS}/${name}.png` }); await page.setViewportSize({ width: 1440, height: 900 }); await page.waitForTimeout(200); };
+const copied = async () => { await page.click('#block-cmd [data-act=copy]'); await toastHas(/Copied|Selected/); return true; };
+await step('network block', async () => {
+  check('the board says what stopped it', /^Network blocked/.test(await page.textContent(`#board [data-card="${IDS.netblock}"] .chip[data-status]`)) &&
+    (await page.textContent(`#board [data-card="${IDS.netblock}"] .q`)).includes('Network blocked: pypi.org'));
+  await open(IDS.netblock);
+  await page.waitForSelector('#block-cmd');
+  check('network: the host command to run, monospace, with Copy', (await page.textContent('#block-cmd .cbtext')) === 'sbx policy allow network pypi.org' &&
+    /mono/i.test(await page.$eval('#block-cmd .cbtext', e => getComputedStyle(e).fontFamily + e.className)) && await page.locator('#block-cmd [data-act=copy]').count() === 1);
+  check('network: one short line', (await page.textContent('#block-line')).length < 120, await page.textContent('#block-line'));
+  check('network: Copy works (or selects it)', await copied());
+  check('network: Retry is the main button, no answer box', await page.locator('#retry-block.pri').count() === 1 && await page.locator('#answer').count() === 0 && await page.locator('#takeover').count() === 1);
+  await shot1280('b1-netblock');
+  await page.click('#retry-block');
+  await waitStatus(IDS.netblock, ['approved', 'building', 'ready']);
+  check('Retry continues the build', true);
+});
+
+await step('corporate block', async () => {
+  await open(IDS.corp);
+  await page.waitForSelector('#question');
+  check('corporate policy: no sbx command, ask IT', await page.locator('#block-cmd').count() === 0 && /organisation.*IT/.test(await page.textContent('#block-line')) && !/sbx policy/.test(await page.textContent('#drawer')));
+});
+
+await step('login needed', async () => {
+  await open(IDS.login);
+  await page.waitForSelector('#question');
+  const a = await page.$eval('#block-line a.ext', e => ({ href: e.href, target: e.target, rel: e.rel }));
+  check('login: the link opens in a new tab, noopener', a.href === 'https://github.com/login/device' && a.target === '_blank' && /noopener/.test(a.rel), JSON.stringify(a));
+  check('login: the code and the attach command', /7A2B-C3D4/.test(await page.textContent('#block-line')) && (await page.textContent('#block-cmd .cbtext')) === `crowmark attach ${IDS.login}`);
+  check('login: Continue myself is the main button', await page.locator('#takeover.pri').count() === 1 && await page.locator('#retry-block').count() === 1);
+  await shot1280('b2-login');
+});
+
+await step('tool not allowed', async () => {
+  await open(IDS.toolrefused);
+  await page.waitForSelector('#block-cmd');
+  check('tool: names the tool and what it wanted', (await page.textContent('#question .question')) === 'Tool not allowed: WebFetch(https://docs.rs/regex/latest/regex/)');
+  check('tool: the CLI command to copy', (await page.textContent('#block-cmd .cbtext')) === `crowmark allow ${IDS.toolrefused} 'WebFetch(domain:docs.rs)'`);
+  check('tool: Allow for this card and Continue myself', await page.locator('#allow-tool.pri').count() === 1 && await page.locator('#takeover').count() === 1);
+  await shot1280('b3-tool');
+  await page.click('#allow-tool');
+  await toastHas(/Allowed WebFetch\(domain:docs.rs\)/);
+  await waitStatus(IDS.toolrefused, ['approved', 'building', 'ready']);
+  check('Allow for this card continues the build', true);
+  await open(IDS.pushrefused);
+  await page.waitForSelector('#question');
+  check('git push: says why, no Allow, no command; only Continue myself', /never push/.test(await page.textContent('#block-line')) && await page.locator('#allow-tool, #block-cmd').count() === 0 && await page.locator('#takeover.pri').count() === 1);
+  await shot1280('b4-push');
+});
+
 await step('budget', async () => {
   await open(IDS.budget);
   await page.waitForSelector('#question');
@@ -368,6 +427,10 @@ await step('manual session', async () => {
   await page.uncheck('#term-auto');
   await toastHas(/stay in the browser/);
   check('and off again', (await api('GET', '/api/cm/settings')).body.open_sessions_in_terminal === false);
+});
+
+await step('links in terminals', async () => {
+  check('the web-links addon is loaded (local file)', await page.evaluate(() => typeof window.WebLinksAddon === 'object' && typeof window.WebLinksAddon.WebLinksAddon === 'function'));
 });
 
 await step('session keys', async () => {

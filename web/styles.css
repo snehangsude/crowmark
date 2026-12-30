@@ -284,6 +284,10 @@ details.models > .budget, details.models > .binds { margin-top: 10px; }
 .budget { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
 .budget label { color: var(--mu); display: inline-flex; align-items: center; gap: 5px; }
 .tool { display: inline-block; font: 11.5px var(--mono); border: 1px solid var(--ln); border-radius: 6px; padding: 0 6px; margin: 2px 4px 2px 0; color: var(--t2); overflow-wrap: anywhere; }
+.copybox { display: flex; gap: 8px; align-items: flex-start; margin-top: 8px; }
+.copybox .pre { flex: 1; min-width: 0; user-select: all; }
+.blockline { margin: 6px 0 0; overflow-wrap: anywhere; }
+a.ext { color: var(--vi); text-decoration: underline; overflow-wrap: anywhere; }
 .pre { font: 12px/1.5 var(--mono); background: var(--p2); border: 1px solid var(--ln); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 460px; overflow: auto; margin: 0; }
 .screen { background: var(--tbg); color: var(--tfg); border-color: var(--tbg); min-height: 200px; }
 

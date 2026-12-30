@@ -52,6 +52,11 @@ def functional_fixture(ids):
     ids["cancel"] = M.card("[m] UI cancel me")
     ids["reject"] = M.card("[m] UI replan me")
     ids["leak"] = M.planned_and_approved("[m][leak] UI leaky", "assisted")
+    # Block stops, one at a time (each holds a session until its run is stopped).
+    for k, title in (("netblock", "[m][netblock] UI pip install"), ("corp", "[m][netblock-corp] UI partner call"), ("login", "[m][login] UI deploy"),
+                     ("toolrefused", "[m][toolrefused] UI docs lookup"), ("pushrefused", "[m][pushrefused] UI pusher")):
+        ids[k] = M.planned_and_approved(title, "assisted")
+        M.status_is(ids[k], "needs_you")
     # A repo for "Add project".
     newrepo = new_repo("uishop")
     ids["newrepo"] = str(newrepo)
@@ -63,7 +68,7 @@ def functional_fixture(ids):
     ids["slot"] = str(uislot)
     for k in ("approve", "nochecks", "cancel", "reject"):
         M.status_is(ids[k], "awaiting_approval")
-    for k in ("question", "tf", "budget", "xss", "leak"):
+    for k in ("question", "tf", "budget", "xss", "leak", "netblock", "corp", "login", "toolrefused", "pushrefused"):
         M.status_is(ids[k], "needs_you")
     M.status_is(ids["ready"], "ready")
     M.status_is(ids["manual"], "building")

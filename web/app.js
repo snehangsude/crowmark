@@ -232,7 +232,10 @@
   const TONE = { run: 'c', you: 'cy', bad: 'cb', ok: 'd', idle: '' };
   const trackHTML = s => `<div class="track" aria-label="Stage: ${s.i >= 0 && s.i < 7 ? STAGES[s.i] : s.i >= 7 ? 'done' : 'not started'}">${STAGES.map((_, i) => `<i class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"></i>`).join('')}</div>`;
   // What a stopped card wants from you, on its chip.
-  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Continue myself', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error' };
+  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Continue myself', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
+  // Stops only you can clear (see blocks.rs): what to run, open or allow.
+  const BLOCKS = new Set(['network', 'login', 'tool']);
+  const isBlock = t => !!(t && t.status === 'needs_you' && t.question && BLOCKS.has(t.question.source));
   // Whose move it is: these wait on you (amber on the board, counted in the top bar).
   const NEED = new Set(['awaiting_approval', 'needs_you', 'ready', 'ended', 'blocked']);
   const waits = t => !!(t && NEED.has(t.status) && !(t.status === 'ready' && t.pushed));
@@ -431,7 +434,7 @@
       <span class="ttl">${E(c.title)}</span>
       ${t && s.i >= 0 && s.i < 7 ? trackHTML(s) : ''}
       ${t ? `<span class="row3">${s.i < 7 ? `<span class="chip ${s.tone}" data-status="${A(t.status)}">${E(s.label + mode)}</span>` : `<span class="chip ok" data-status="${A(t.status)}">Done</span>`}${where ? `<span class="mu">${E(where)}</span>` : ''}${t.pushed ? '<span class="mu">sent to your repo</span>' : ''}${t.secrets ? '<span class="chip bad">credentials?</span>' : ''}</span>` : ''}
-      ${q ? `<span class="q" title="${A(q)}"><span class="qt">\u201c${E(q.length > 240 ? q.slice(0, 240) + '\u2026' : q)}\u201d</span></span>` : ''}
+      ${q ? `<span class="q" title="${A(q)}"><span class="qt">${isBlock(t) ? E(short(q, 240)) : `\u201c${E(q.length > 240 ? q.slice(0, 240) + '\u2026' : q)}\u201d`}</span></span>` : ''}
     </article>`;
   }
   function newCardForm(k) {
@@ -494,7 +497,7 @@
     return parts.length ? `<div class="mu">Budget left: ${parts.join(' \u00b7 ')}</div>` : '';
   }
   const hasBudget = t => { const b = t.approval && t.approval.budget; return !!(b && (b.turns != null || b.minutes != null || b.dollars != null)); };
-  const SRC = { agent: 'Question', checks: 'Checks failed', review: 'Review: changes wanted', terraform: 'Terraform: manual only', budget: 'Budget used up', secrets: 'Possible credentials', error: 'Error' };
+  const SRC = { agent: 'Question', checks: 'Checks failed', review: 'Review: changes wanted', terraform: 'Terraform: manual only', budget: 'Budget used up', secrets: 'Possible credentials', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
   const ownTab = t => !t ? 'details' : t.status === 'awaiting_approval' ? 'plan' : t.status === 'ready' ? 'changes' : 'activity';
   function cardDrawer() {
     const c = S.cards.find(x => x.id === S.sel), lt = syTask(S.sel), t = S.task && S.task.id === S.sel ? { ...lt, ...S.task } : lt;
@@ -557,6 +560,7 @@
         return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">you continue after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`}${cancel}`;
       case 'ended': return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
+        if (isBlock(t)) return blockCall(t, lb);
         const tf = t.question && t.question.source === 'terraform';
         return `${lb('Your call')}<span class="txt">${tf ? 'Infrastructure changes are yours to make: continue it yourself.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
       }
@@ -570,12 +574,54 @@
     }
   }
 
+  // A block stop's buttons: the one way on that fits it, and Continue myself.
+  function blockCall(t, lb) {
+    const q = t.question, failed = '<button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>';
+    const mine = pri => `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`;
+    const retry = pri => `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="retry" id="retry-block">Retry</button>`;
+    if (q.source === 'network') return `${lb('Your call')}<span class="txt">${q.managed ? 'Blocked by policy: ask IT, or continue yourself.' : 'Allow the host on your machine, then retry.'}</span>${failed}${mine(false)}${retry(true)}`;
+    if (q.source === 'login') return `${lb('Your call')}<span class="txt">Sign in, then retry, or continue yourself.</span>${failed}${retry(false)}${mine(true)}`;
+    if (q.allowable === false) return `${lb('Your call')}<span class="txt">This is never allowed: continue yourself.</span>${failed}${mine(true)}`;
+    return `${lb('Your call')}<span class="txt">Allow it for this card, or continue yourself.</span>${failed}${mine(false)}<button class="btn pri" type="button" data-act="allow" data-rule="${A(q.rule || '')}" id="allow-tool">Allow for this card</button>`;
+  }
+
+  // A command to copy, in a monospace box (select-all if the clipboard is refused).
+  const copyBox = (text, id) => `<div class="copybox"${id ? ` id="${A(id)}"` : ''}><pre class="pre cbtext">${E(text)}</pre><button class="btn sm" type="button" data-act="copy">Copy</button></div>`;
+  // A link from agent output: http(s) only, a new tab that can't reach back to this one.
+  const safeUrl = u => { try { const x = new URL(u); return ['http:', 'https:'].includes(x.protocol) ? x.href : ''; } catch { return ''; } };
+  const extLink = u => { const h = safeUrl(u); return h ? `<a class="ext mono" href="${A(h)}" target="_blank" rel="noopener noreferrer">${E(h)}</a>` : ''; };
+
+  // What a block stop needs from you: one line, and the thing to copy or open.
+  function blockBox(t) {
+    const q = t.question || {};
+    let line = '', more = '';
+    if (q.source === 'network') {
+      const host = `<b class="mono">${E(q.host || '')}</b>`;
+      if (q.managed) line = `${host} is blocked by your ${/system/i.test(q.origin || '') ? 'system' : 'organisation'}\u2019s network policy. Ask your IT team to allow it.`;
+      else { line = `Run this on your machine (not in the sandbox) to allow ${host}, then Retry.`; more = copyBox((q.commands || []).join('\n'), 'block-cmd'); }
+    } else if (q.source === 'login') {
+      const link = extLink(q.url || '');
+      line = link ? `It\u2019s waiting for a sign-in: ${link}${q.code ? ` \u00b7 code <b class="mono">${E(q.code)}</b>` : ''}` : `It\u2019s waiting for a sign-in${q.login_command ? ` (<code>${E(q.login_command)}</code>)` : ''}.`;
+      more = `<div class="mu">Or Continue myself and finish it in the terminal:</div>${copyBox(q.attach || `crowmark attach ${t.id}`, 'block-cmd')}`;
+    } else if (q.source === 'tool') {
+      if (q.allowable === false) line = E(q.why || 'This tool is never allowed.');
+      else { line = `Allow <code>${E(q.rule || q.tool || '')}</code> for this card only, from here or a terminal:`; more = copyBox(q.command || '', 'block-cmd'); }
+    }
+    return `<div class="box you" id="question"><div class="row"><span class="chip you">${E(SRC[q.source] || 'Stopped')}</span><span class="mu">\u00b7 waiting ${E(rel(t.updated_at))}</span></div>
+      <div class="question">${E(q.text || '')}</div><p class="blockline" id="block-line">${line}</p>${more}${budgetLeft(t)}</div>`;
+  }
+  // Network blocks seen in your live session: what to run on your machine.
+  function sessionBlocks(t) {
+    const bs = (t.session_blocks || []).slice(-3);
+    return bs.map(b => `<div class="note" id="session-block"><div><b>Network blocked:</b> <span class="mono">${E(b.host)}</span>${b.managed ? ` \u00b7 blocked by ${/system/i.test(b.origin || '') ? 'system' : 'your organisation\u2019s'} policy: ask IT` : ' \u00b7 run this on your machine, then try again in the session:'}</div>${b.managed ? '' : copyBox((b.commands || []).join('\n'))}</div>`).join('');
+  }
+
   // Activity: the card's journal, with each run's transcript in readable rows.
   function activityTab(t, c) {
     if (!t) return `<div class="box"><h3>Description</h3><div class="md">${MD((c && c.body) || '*(no description)*')}</div></div>`;
     let top = '';
     if (ownTab(t) === 'activity') {
-      if (t.status === 'needs_you') top = questionBox(t) + pushBox(t);
+      if (t.status === 'needs_you') top = (isBlock(t) ? blockBox(t) : questionBox(t)) + pushBox(t);
       else if (t.status === 'ended') top = endedBox(t) + pushBox(t);
       else if (t.status === 'building' && !t.phase) top = drivingBox(t);
       else if (t.status === 'building') top = budgetLeft(t) ? `<div class="box" id="running">${budgetLeft(t)}</div>` : '';
@@ -592,7 +638,7 @@
     if (k.startsWith('plan.') || k === 'task.rejected' || k === 'tree.ready') return 'plan';
     if (k.startsWith('review.') || (k === 'step.started' && d.phase === 'review') || (k === 'run.finished' && d.phase === 'review')) return 'review';
     if (k === 'run.started' && d.run_id) return AGENT_OF[runKind(d.run_id)] || 'all';
-    if (k.startsWith('question.') || k.startsWith('checks.') || k.startsWith('build.') || k === 'step.started' || k === 'run.finished' || k.startsWith('session.') || k === 'takeover.requested' || k === 'budget.extended') return 'build';
+    if (k.startsWith('question.') || k.startsWith('checks.') || k.startsWith('build.') || k === 'step.started' || k === 'run.finished' || k.startsWith('session.') || k === 'takeover.requested' || k === 'budget.extended' || k === 'tool.allowed' || k === 'block.retried') return 'build';
     return 'all';
   }
   const ev = (ic, html, at, cls = '', icCls = '') => `<div class="ev ${cls}"><span class="ic ${icCls}" aria-hidden="true">${ic}</span><div class="bd">${html}</div><span class="tm">${E(hhmm(at))}</span></div>`;
@@ -611,7 +657,10 @@
       case 'run.finished': return d.is_error || d.cancelled || (d.exit_code != null && d.exit_code !== 0) ? ev('\u2717', `<div>Run ${d.cancelled ? 'stopped' : 'failed'}${d.exit_code != null ? ` (exit ${E(d.exit_code)})` : ''}</div>`, at, '', 'badc') : '';
       case 'checks.finished': return ev(d.passed ? '\u2713' : '\u2717', `<div>Checks ${d.passed ? '<span class="ok">passed</span>' : '<span class="bad">failed</span>'}</div>${(d.results || []).map(r => `<div class="krow"><span class="${r.passed ? 'ok' : 'bad'}">${r.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(r.cmd)}</span><span class="mu">${r.seconds != null ? E(r.seconds) + ' s' : ''}</span></div>${r.passed ? '' : String(r.output || '').trim() ? `<pre class="pre">${E(String(r.output).slice(-1500))}</pre>` : `<div class="mu">exited ${E(r.exit_code)}, no output</div>`}`).join('')}`, at, '', d.passed ? 'okc' : 'badc');
       case 'review.finished': return ev('R', `<div>Reviewer: <b class="${d.approved ? 'ok' : 'amt'}">${d.approved ? 'approve' : 'changes wanted'}</b></div>${d.notes ? `<div class="md">${MD(d.notes)}</div>` : ''}`, at, 'say');
-      case 'question.asked': return ev('?', `<div><b>Asked you:</b> ${E(d.text || (d.question && d.question.text) || '')}</div>`, at, 'qa', 'q');
+      case 'question.asked': return BLOCKS.has(d.source) ? ev('!', `<div><b>Stopped:</b> ${E(d.text || '')}</div>`, at, 'qa', 'q') : ev('?', `<div><b>Asked you:</b> ${E(d.text || (d.question && d.question.text) || '')}</div>`, at, 'qa', 'q');
+      case 'tool.allowed': return ev('+', `<div>${e.actor === 'you' || e.actor === 'admin' ? 'You allowed' : 'Allowed'} <code>${E(d.rule || '')}</code> for this card</div>`, at, '', 'okc');
+      case 'block.retried': return ev('\u21bb', `<div>You retried${d.host ? ` after allowing <span class="mono">${E(d.host)}</span>` : d.source === 'login' ? ' after signing in' : ''}</div>`, at);
+      case 'session.network_blocked': return ev('!', `<div>Network blocked in the session: <span class="mono">${E(d.host || '')}</span></div>`, at, '', 'badc');
       case 'question.answered': return ev('\u21b3', `<div>You answered: <b>${E(d.text || '')}</b></div>`, at);
       case 'question.auto_answered': return ev('A', `<div>Auto answered: ${E((d.question && d.question.text) || d.question || '')} \u2192 <b>${E(d.answer || d.text || '')}</b></div>`, at);
       case 'secrets.found': return ev('!', `<div class="bad">Possible credentials found${d.count ? ` (${E(d.count)})` : ''}</div>`, at, '', 'badc');
@@ -753,7 +802,7 @@
     const others = d.viewers != null ? d.viewers - (T && T.ready ? 1 : 0) : 0;
     return `<div class="box you" id="driving">
       <div class="row"><button class="btn pri" type="button" data-act="open-term" id="open-term" ${S.busy ? 'disabled' : ''}>${ICON.term} Open in terminal</button>${tip('openterm')}${others > 0 ? `<span class="mu">+${others} terminal${others > 1 ? 's' : ''} attached</span>` : ''}</div>
-      ${termSwitch()}${termCmdView(t.id, true)}</div>`;
+      ${termSwitch()}${termCmdView(t.id, true)}${sessionBlocks(t)}</div>`;
   }
   // Sending the result to your repo: once there is one to send (Ready, ended,
   // done), or when the only stop is possible credentials (send anyway or not).
@@ -892,6 +941,8 @@
     const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME,
       fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' });
     const fit = new window.FitAddon.FitAddon(); term.loadAddon(fit);
+    // Links in the output open in a new tab (http/https only, no way back to this page).
+    if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon((e, uri) => { const h = safeUrl(uri); if (h) window.open(h, '_blank', 'noopener,noreferrer'); }));
     // Ctrl+V (⌘V) pastes, and Ctrl+Shift+C (⌘C) copies a selection, as in a
     // terminal app: left to the browser (xterm.js then pastes as the
     // program asked, bracketed or not) instead of sent as control keys.
@@ -1250,7 +1301,7 @@
       if (!fb.trim()) { S.sub = 'plan'; renderBoard(); const f = $('#feedback'); if (f) { f.focus(); f.scrollIntoView({ block: 'center' }); } toast('Say what the planner should change'); return; }
       act('reject', () => call('POST', `/api/cm/tasks/${tid()}/reject`, { feedback: fb }), 'Sent back to the planner').then(clearDrafts('feedback', ...APPROVAL)).catch(() => {});
     },
-    retry: () => act('retry', () => call('POST', `/api/cm/tasks/${tid()}/retry`), 'Queued again').catch(() => {}),
+    retry: () => { const block = isBlock(syTask(S.sel)); act('retry', () => call('POST', `/api/cm/tasks/${tid()}/retry`), block ? 'Retrying' : 'Queued again').catch(() => {}); },
     cancel: el => { if (confirm(el.dataset.discard ? 'Discard this plan? The card goes back to Backlog.' : 'Cancel this card? It goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
     answer: () => {
       const add = { turns: num('#add-turns'), minutes: num('#add-min'), dollars: num('#add-usd') };
@@ -1278,6 +1329,13 @@
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(c.command).then(done, fallback); else fallback();
     },
     'term-retry': el => { termDrop(el.dataset.id); renderSess(); },
+    copy: el => {
+      const pre = $('.cbtext', el.closest('.copybox')); if (!pre) return;
+      const done = () => toast('Copied');
+      const fallback = () => { const r = document.createRange(); r.selectNodeContents(pre); const s = getSelection(); s.removeAllRanges(); s.addRange(r); try { if (!document.execCommand('copy')) throw new Error(); done(); } catch { toast('Selected: press Ctrl+C to copy'); } };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(pre.textContent).then(done, fallback); else fallback();
+    },
+    allow: el => act('allow', () => call('POST', `/api/cm/tasks/${tid()}/allow`, { rule: el.dataset.rule }), r => r.continued ? `Allowed ${r.rule}: it carries on` : `Allowed ${r.rule}`).catch(() => {}),
     send: el => {
       const id = el.dataset.id, inp = el.parentNode.querySelector('.send');
       act('send', () => call('POST', `/api/cm/tasks/${encodeURIComponent(id)}/send`, { text: inp ? inp.value : '' }), 'Sent').then(() => { delete S.draft['|send-' + id]; renderSess(); }).catch(() => {});

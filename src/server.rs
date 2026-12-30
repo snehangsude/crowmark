@@ -33,6 +33,7 @@ web! {
     "purify.min.js" => "text/javascript; charset=utf-8",
     "xterm.min.js" => "text/javascript; charset=utf-8",
     "xterm-addon-fit.min.js" => "text/javascript; charset=utf-8",
+    "xterm-addon-web-links.min.js" => "text/javascript; charset=utf-8",
     "xterm.css" => "text/css; charset=utf-8",
     "index.html" => "text/html; charset=utf-8",
     "login.html" => "text/html; charset=utf-8",

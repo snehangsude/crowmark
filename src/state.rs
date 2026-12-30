@@ -59,6 +59,8 @@ pub struct Task {
     /// Why it's blocked/failed/cancelled, or the user's replan feedback.
     pub note: Option<String>,
     pub tree: Option<String>,
+    /// Its worktree was removed (Done, or cancelled before it was built); the branch stays.
+    pub tree_removed: bool,
     /// The branch's commit when it was planned (what an approval binds to).
     pub base_sha: Option<String>,
     /// What the card's changes are measured from (diff view, build checks,
@@ -230,6 +232,7 @@ impl State {
                     note: None,
                     // A re-queued task (moved back to todo after finishing) keeps its history.
                     tree: None,
+                    tree_removed: false,
                     base_sha: None,
                     diff_base: None,
                     plan: None,
@@ -316,6 +319,7 @@ impl State {
                 t.note = s(d, "reason");
             }
             "tree.ready" => {
+                t.tree_removed = false;
                 t.tree = s(d, "tree");
                 t.base_sha = s(d, "base_sha");
                 t.diff_base = s(d, "diff_base");
@@ -390,7 +394,7 @@ impl State {
                     t.build_sessions += 1;
                     t.session_blocks.clear();
                     t.phase = None;
-                    t.take_over = false;
+                    t.take_over = d.get("take_over").and_then(Value::as_bool).unwrap_or(false);
                     t.question = None;
                 }
                 t.exit_status = None;
@@ -505,6 +509,7 @@ impl State {
                 }
             }
             "task.edited" => t.edit(d),
+            "tree.removed" => t.tree_removed = t.tree.is_none() || t.tree == s(d, "tree"),
             "step.resumed" => {
                 t.status = Status::Approved;
                 t.phase = None;

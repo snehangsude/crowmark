@@ -127,7 +127,7 @@ impl App {
         }
         let reopen = start == Start::Reopen;
         let binding = t.approval.clone().ok_or("approved without a binding")?;
-        let tree = t.tree.clone().ok_or("no worktree")?;
+        let tree = t.tree.clone().filter(|_| !t.tree_removed).ok_or("the card has no worktree (it was removed)")?;
         // The conversation to resume, always by id (`--continue` can't see
         // conversations `claude -p` started: see `slot::sessions`).
         let (source, headless) = match start {
@@ -193,6 +193,9 @@ impl App {
     pub async fn terminal_session(&self, id: &str, sandbox: Option<&str>) -> Result<Value, ApiError> {
         let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         let tree = t.tree.clone().ok_or_else(|| ApiError::Conflict("that card has no worktree yet (it's planned first)".into(), json!({})))?;
+        if t.tree_removed {
+            return Err(ApiError::Conflict(format!("that card's worktree was removed (its branch {tree} stays): move it to To do to plan it again"), json!({})));
+        }
         self.workspace(t.workspace.as_deref().unwrap_or("")).ok_or_else(|| ApiError::Conflict("that card's workspace was removed".into(), json!({})))?;
         let sandbox = match sandbox {
             // Another agent sandbox of the crow (`--agent`): one Crowmark knows.

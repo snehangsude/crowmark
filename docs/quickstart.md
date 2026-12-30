@@ -101,7 +101,8 @@ manual.
 Assisted and auto builds run on their own: the card's **Activity** shows
 what the agent does as readable rows (**⋯ → Show raw output** for the stream itself), and
 its live activity is under **Running**. When it stops for you (a question,
-failed checks), the card turns amber: answer in the card. When the build is done,
+failed checks), the card turns amber: answer in the card (after failed checks, the
+build is told what failed along with your note). When the build is done,
 the plan's checks run in the sandbox, then a reviewer agent reads the diff.
 
 Manual builds open a live Claude Code session under **Running** (*Your
@@ -111,7 +112,8 @@ own; click outside it to leave). Or press **Open in terminal** to drive the same
 your own terminal app (`crowmark attach <card>` does the same from any
 terminal; Ctrl+] detaches and the session keeps running). Tick **Open
 manual sessions in my terminal** to have that happen every time. You can
-also **Continue myself** on an assisted or auto build. Running shows one, two or
+also **Continue myself** on an assisted or auto build: a run in progress gets up
+to 2 minutes to finish, then it's stopped and your session opens. Running shows one, two or
 four at a time (2×2 widens over the board).
 
 ![A manual session](images/3-session.png)
@@ -129,7 +131,8 @@ credentials (you can override that if they're not real). Then open a pull
 request from your repo as usual.
 
 Drag the card to **Done** when you're finished: its working folder is
-removed, and the branch stays.
+removed, and the branch stays. A card still being planned or built can't go
+to Done: cancel it first, or wait until it's ready.
 
 ## Next
 

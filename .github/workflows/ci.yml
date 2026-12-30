@@ -35,6 +35,8 @@ jobs:
         run: python3 tests/e2e/e2e.py
       - name: Modes end-to-end
         run: python3 tests/e2e/modes_e2e.py
+      - name: Edge cases end-to-end
+        run: python3 tests/e2e/edge_e2e.py
       - name: Playwright
         run: |
           mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"

@@ -89,7 +89,7 @@ each crow is a **Copy N · separate clones** with its own controls.
   hooks/<phase>/          post-clone, post-setup: scripts run when a crow is made
   runs/                   transcripts of headless runs
   crow-1/                 crow 1: shared with its sandboxes
-    <repo>/               the clone
+    <name>/               the clone: the project's name when you give one, else the repo's
     trees/cm-<id>/        one worktree per card
     tasks/
   crow-2/ …
@@ -248,7 +248,8 @@ The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
 - Auto needs a check that can fail (`true`, `x || true`, `x &` don't
   count); checks run with `pipefail`.
 - The server listens on loopback only; every `/api` route needs the admin
-  token or its browser session. `journal.jsonl` is append-only, and state
+  token or its browser session, except `/api/health` (for health checks)
+  and `/api/session` (signing in). `journal.jsonl` is append-only, and state
   is replayed from it on restart.
 
 The `git push`/terraform denials and the read-only planner are Claude Code
@@ -327,12 +328,13 @@ field; `crowmark check` validates a file.
 | `CROWMARK_DATA` | Linux `~/.local/share/crowmark`, macOS `~/Library/Application Support/crowmark`, Windows `%APPDATA%\crowmark` (Docker: `/data`) |
 | `CROWMARK_LISTEN` | `127.0.0.1:7878` |
 | `CROWMARK_PROJECTS` | `~/crowmark` (where Add project and imports put project folders) |
-| `CROWMARK_ADMIN_TOKEN` | unset: the token is made on first start and kept in `admin.token` in the data dir (private to you) |
+| `CROWMARK_ADMIN_TOKEN` | unset: the token is made on first start and kept in `admin.token` in the data dir (private to you). When set (16+ characters), that is the token, for the server and the CLI alike: the CLI doesn't fall back to `admin.token` |
 | `CROWMARK_URL` | for the CLI: the server's address (https, or http to localhost only) |
 | `CROWMARK_ALLOWED_HOSTS` | none: extra `Host` names to accept, comma-separated (for a reverse proxy) |
 | `CROWMARK_SBX` | `sbx` (the sbx program; tests point it at a fake) |
 | `CROWMARK_IDLE_STOP_SECS` | `600`: how long an extra agent sandbox may sit idle before it's stopped |
 | `CROWMARK_SAMPLE_SECS` | `10`: how often each running agent sandbox's usage and sessions are read |
+| `CROWMARK_TAKEOVER_WAIT_SECS` | `120`: how long **Continue myself** waits for a running build step to finish before stopping it |
 | `CROWMARK_SKIP_KVM_CHECK`, `CROWMARK_TEST_HOLD` | tests only, never in real use |
 
 `crowmark token rotate` replaces the token and signs every browser out;
@@ -342,7 +344,8 @@ restart the server to apply it.
 
 No real sbx or Claude account needed: the tests use fakes. `cargo test`
 runs the unit tests; [CONTRIBUTING.md](CONTRIBUTING.md) lists the
-end-to-end, UI, Docker and installer tests. CI runs all of them on Linux,
+end-to-end (`tests/e2e/e2e.py`, `modes_e2e.py`, and `edge_e2e.py`, edge
+cases written from the docs alone), UI, Docker and installer tests. CI runs all of them on Linux,
 and the unit tests and a start-up check on Windows, on every push. The macOS
 unit tests and start-up check run weekly and on demand, since GitHub's macOS
 runners are often short; release tags build the macOS binary too.

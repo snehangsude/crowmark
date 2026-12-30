@@ -79,7 +79,8 @@ def raw(method, path, body=None, headers=None, timeout=15, host_header=None):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
-        hdrs = {} if host_header is False else {"Host": host_header or f"127.0.0.1:{port}"}
+        # host_header: None = this server's address, False = no Host at all, else sent as given ("" included).
+        hdrs = {} if host_header is False else {"Host": f"127.0.0.1:{port}" if host_header is None else host_header}
         hdrs.update(headers or {})
         for k, v in hdrs.items():
             if v is not None:
@@ -187,7 +188,7 @@ DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "TERMINAL", "DBUS_SESSION_BUS_ADDRESS")
 def env(extra=None):
     e = {k: v for k, v in os.environ.items() if not k.startswith("CROWMARK_") and k not in DESKTOP}
     e.update(FAKE_SBX_STATE=str(sbx_state), CROWMARK_SKIP_KVM_CHECK="1", NO_COLOR="1", CROWMARK_TEST_HOLD=str(tmp / "hold"),
-             CROWMARK_SAMPLE_SECS="1", CROWMARK_IDLE_STOP_SECS="3", HOME=str(tmp / "home"),
+             CROWMARK_SAMPLE_SECS="1", CROWMARK_IDLE_STOP_SECS="3", CROWMARK_TAKEOVER_WAIT_SECS="5", HOME=str(tmp / "home"),
              PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}")
     e.update(extra or {})
     return e
@@ -537,11 +538,13 @@ def auth_wrong_scheme():
 
 
 @scenario
-def auth_health_route_is_protected():
-    """AMBIGUOUS. README: "every `/api` route needs the admin token or its browser session".
-    Read literally, /api/health is an /api route too."""
+def auth_health_route_is_public():
+    """README: "every `/api` route needs the admin token or its browser session, except `/api/health` (for health
+    checks) and `/api/session` (signing in)"."""
     code, body = call("GET", "/api/health", auth=False)
-    assert code in (401, 403), f"/api/health answered {code} without a token: {body}"
+    assert code == 200, f"/api/health answered {code} without a token: {body}"
+    code, body = call("GET", "/api/health", token="wrong-token-0123456789")
+    assert code == 200, f"/api/health answered {code} with a wrong token: {body}"
 
 
 @scenario
@@ -875,8 +878,8 @@ def add_project_over_api():
     _, pr = call("GET", "/api/cm/projects")
     txt = json.dumps(pr)
     assert '"max_sandboxes"' in txt and '"growing"' in txt and a["sandbox"] in txt, "GET /api/cm/projects has the same agents"
-    # AMBIGUOUS: README's layout shows crow-N/<repo>/ "the clone": named after the repo even when the project is named.
-    assert [c.name for c in clones] == ["shopapp"], [c.name for c in clones]
+    # README's layout: crow-N/<name>/ "the clone: the project's name when you give one, else the repo's".
+    assert [c.name for c in clones] == ["shop"], [c.name for c in clones]
 
 
 def need_shop():

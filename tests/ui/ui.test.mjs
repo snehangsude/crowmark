@@ -46,6 +46,11 @@ const open = async id => {
 const sub = async name => { await page.click(`#drawer #tab-${name}`); };
 const pane = id => `#sess .pane[data-task="${id}"]`;
 const newCardForm = async () => { if (await page.locator('#close-drawer').count()) await page.click('#close-drawer'); await page.click('#board .lane[data-col=backlog] [data-act=nc-open]'); await page.waitForSelector('#nc-title'); };
+// Find and read in one step, inside the page. page.$eval finds the element,
+// then reads it in a second round trip: a live redraw in between leaves it a
+// detached copy, whose styles read empty and whose size is zero.
+const read = (sel, fn, arg) => page.evaluate(`(${fn})(document.querySelector(${JSON.stringify(sel)}), ${JSON.stringify(arg ?? null)})`);
+const readAll = (sel, fn, arg) => page.evaluate(`(${fn})([...document.querySelectorAll(${JSON.stringify(sel)})], ${JSON.stringify(arg ?? null)})`);
 const toastHas = async re => { await page.waitForFunction(r => new RegExp(r).test(document.querySelector('#toast').textContent), re.source, { timeout: 10000 }); return true; };
 
 // ── sign in ───────────────────────────────────────────────
@@ -85,8 +90,8 @@ await step('fleet', async () => {
   check('Mode cap and the actions sit on the project', await page.locator('#fleet .crow.solo .crowhead [data-act=pull]').count() === 1 && /Mode cap/.test(await page.textContent('#fleet .crow.solo .crowopts')));
   check('Mode cap waits under Settings (folded)', !(await page.locator('#fleet .crowopts details.more').evaluate(d => d.open)) && await page.locator('#fleet .crowopts details.more summary').isVisible());
   check('Stop looks destructive, unlike Update and Pause', await page.locator('#fleet [data-act=stop].bad').count() === 1 && await page.locator('#fleet [data-act=pull].bad, #pause.bad').count() === 0);
-  check('the Max sandboxes line doesn\'t wrap', await page.$eval('#fleet .crowopts .r.mx', r => { const m = [...r.children].map(c => { const b = c.getBoundingClientRect(); return b.top + b.height / 2; }); return Math.max(...m) - Math.min(...m) < 6; }));
-  check('the sandbox badge and meters are not green', await page.$eval('#fleet .sbx .state', e => getComputedStyle(e).color) !== await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--gr')) && await page.$$eval('#fleet .meter i', is => is.every(i => !/\bmem\b/.test(i.className))));
+  check('the Max sandboxes line doesn\'t wrap', await read('#fleet .crowopts .r.mx', r => { const m = [...r.children].map(c => { const b = c.getBoundingClientRect(); return b.top + b.height / 2; }); return Math.max(...m) - Math.min(...m) < 6; }));
+  check('the sandbox badge and meters are not green', await read('#fleet .sbx .state', e => getComputedStyle(e).color) !== await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--gr')) && await readAll('#fleet .meter i', is => is.every(i => !/\bmem\b/.test(i.className))));
   check('the live manual session is listed under its sandbox', await page.locator(`#fleet .slot [data-act=select][data-id="${IDS.manual}"]`).count() === 1);
   check('no New crow button (sandboxes grow by themselves)', !/New crow/i.test(fleet));
   await page.click('#fleet [data-act=pull]');
@@ -95,7 +100,7 @@ await step('fleet', async () => {
 });
 
 await step('board', async () => {
-  const heads = await page.$$eval('#board .lane', ls => ls.map(l => l.dataset.col));
+  const heads = await readAll('#board .lane', ls => ls.map(l => l.dataset.col));
   check('four columns', heads.join('|') === 'backlog|todo|in_progress|done', heads);
   const st = await page.getAttribute(`#board [data-card="${IDS.question}"] .chip[data-status]`, 'data-status');
   check('cards show their status', st === 'needs_you', st);
@@ -109,16 +114,16 @@ await step('board', async () => {
   check('the columns fit between fleet and Running', fits);
   check('no "Needs you" strip or other list: the board itself shows it', await page.locator('#board .needs, #board .nchip').count() === 0 && !/Needs you/i.test(await page.textContent('#board')));
   // Waiting cards: amber, on top of their column, as many as the count.
-  const lanes = await page.$$eval('#board .lane', ls => ls.map(l => [...l.querySelectorAll('.card')].map(c => c.classList.contains('you'))));
+  const lanes = await readAll('#board .lane', ls => ls.map(l => [...l.querySelectorAll('.card')].map(c => c.classList.contains('you'))));
   const onTop = lanes.every(l => l.indexOf(false) < 0 || !l.slice(l.indexOf(false)).includes(true));
   check('cards waiting on you sort to the top of their column', onTop, JSON.stringify(lanes));
   check('as many amber cards as the count says', lanes.flat().filter(Boolean).length === n, `${lanes.flat().filter(Boolean).length} vs ${n}`);
-  check('a waiting card has the amber edge', await page.$eval('#board .card.you', c => getComputedStyle(c).boxShadow.includes('inset')));
+  check('a waiting card has the amber edge', await read('#board .card.you', c => getComputedStyle(c).boxShadow.includes('inset')));
   const qchip = await page.textContent(`#board [data-card="${IDS.question}"] .chip[data-status]`);
   check('the question card says what it wants', /^Question for you/.test(qchip), qchip);
-  check('the question preview is cut to two lines on the board', await page.$eval(`#board [data-card="${IDS.question}"] .q .qt`, q => getComputedStyle(q).webkitLineClamp === '2' && q.offsetHeight <= 2 * parseFloat(getComputedStyle(q).lineHeight) + 1));
+  check('the question preview is cut to two lines on the board', await read(`#board [data-card="${IDS.question}"] .q .qt`, q => getComputedStyle(q).webkitLineClamp === '2' && q.offsetHeight <= 2 * parseFloat(getComputedStyle(q).lineHeight) + 1));
   check('New card is a plain (not filled) button on the board', await page.locator('#new-card.pri').count() === 0 && await page.locator('#board .boardview .btn.pri').count() === 0);
-  const order = await page.$$eval('#board .card.you', cs => cs.map(c => c.dataset.card));
+  const order = await readAll('#board .card.you', cs => cs.map(c => c.dataset.card));
   await page.click('#needpill');
   await page.waitForFunction(i => window.CM.state.sel === i && document.querySelector('#drawer #card-title'), order[0]);
   await page.click('#needpill');
@@ -178,16 +183,29 @@ await step('drag a card', async () => {
   await page.waitForSelector('#ce-title');
   const id = await page.evaluate(() => window.CM.state.sel);
   await page.click('#close-drawer');
-  // Let the board settle (a refresh landing between press and drag start drops the drag), and try once more if it did.
-  const inDone = () => page.evaluate(i => !!document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id);
-  for (let i = 0; i < 2 && !(await inDone()); i++) {
-    await page.waitForTimeout(500);
-    await page.dragAndDrop(`#board [data-card="${id}"]`, '#board .lane[data-col=done]');
-    await page.mouse.up();
-    await page.waitForTimeout(1500);
-  }
+  const sel = `#board [data-card="${id}"]`;
+  check('cards are draggable', await page.getAttribute(sel, 'draggable') === 'true');
+  // A real press on a card holds the board still until it's let go: a
+  // redraw between the press and the drag's start would drop the drag.
+  const b = await page.locator(sel).boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down();
+  const held = await page.evaluate(async s => { const el = document.querySelector(s); await window.CM.refresh(); return window.CM.state.dragging && document.querySelector(s) === el; }, sel);
+  await page.mouse.up();
+  check('a press on a card holds the board still, and letting go frees it', held && !(await page.evaluate(() => window.CM.state.dragging)));
+  // The drag itself, as the browser delivers it (dragstart, over and drop on
+  // the column, dragend). Not page.dragAndDrop: Playwright decides whether a
+  // drag started from a zero-delay timer after its first mouse move; when the
+  // page's dragstart lands after that timer, the drag it intercepted is never
+  // finished (no drop, no dragend) and the page stays mid-drag.
+  await page.evaluate(s => {
+    const el = document.querySelector(s), col = document.querySelector('#board .lane[data-col=done]'), dt = new DataTransfer();
+    el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    for (const t of ['dragenter', 'dragover', 'drop']) col.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    el.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+  }, sel);
   await page.waitForFunction(i => document.querySelector(`#board .lane[data-col=done] [data-card="${i}"]`), id, { timeout: 10000 });
-  check('dragging moves the card', true);
+  check('dragging moves the card', !(await page.evaluate(() => window.CM.state.dragging)));
 });
 
 await step('a live update mid-drag keeps the drag', async () => {
@@ -309,7 +327,7 @@ await step('network block', async () => {
   await open(IDS.netblock);
   await page.waitForSelector('#block-cmd');
   check('network: the host command to run, monospace, with Copy', (await page.textContent('#block-cmd .cbtext')) === 'sbx policy allow network pypi.org' &&
-    /mono/i.test(await page.$eval('#block-cmd .cbtext', e => getComputedStyle(e).fontFamily + e.className)) && await page.locator('#block-cmd [data-act=copy]').count() === 1);
+    /mono/i.test(await read('#block-cmd .cbtext', e => getComputedStyle(e).fontFamily + e.className)) && await page.locator('#block-cmd [data-act=copy]').count() === 1);
   check('network: one short line', (await page.textContent('#block-line')).length < 120, await page.textContent('#block-line'));
   check('network: Copy works (or selects it)', await copied());
   check('network: Retry is the main button, no answer box', await page.locator('#retry-block.pri').count() === 1 && await page.locator('#answer').count() === 0 && await page.locator('#takeover').count() === 1);
@@ -328,7 +346,7 @@ await step('corporate block', async () => {
 await step('login needed', async () => {
   await open(IDS.login);
   await page.waitForSelector('#question');
-  const a = await page.$eval('#block-line a.ext', e => ({ href: e.href, target: e.target, rel: e.rel }));
+  const a = await read('#block-line a.ext', e => ({ href: e.href, target: e.target, rel: e.rel }));
   check('login: the link opens in a new tab, noopener', a.href === 'https://github.com/login/device' && a.target === '_blank' && /noopener/.test(a.rel), JSON.stringify(a));
   check('login: the code and the attach command', /7A2B-C3D4/.test(await page.textContent('#block-line')) && (await page.textContent('#block-cmd .cbtext')) === `crowmark attach ${IDS.login}`);
   check('login: Continue myself is the main button', await page.locator('#takeover.pri').count() === 1 && await page.locator('#retry-block').count() === 1);
@@ -642,7 +660,7 @@ await step('columns, theme', async () => {
   check('one theme control: no System/Light/Dark switch in the bar', await page.locator('#top .seg').count() === 0 && await page.locator('#theme-menu').count() === 0);
   const dark = await page.evaluate(() => document.body.classList.contains('dk'));
   await page.click('#theme-toggle');
-  check('the theme button opens a menu: System, Light, Dark', (await page.$$eval('#theme-menu [role=menuitemradio]', bs => bs.map(b => b.textContent))).join('|') === 'System|Light|Dark');
+  check('the theme button opens a menu: System, Light, Dark', (await readAll('#theme-menu [role=menuitemradio]', bs => bs.map(b => b.textContent))).join('|') === 'System|Light|Dark');
   await page.click(`#theme-menu [data-v=${dark ? 'light' : 'dark'}]`);
   check('picking one switches light/dark and closes the menu', await page.evaluate(d => document.body.classList.contains('dk') !== d, dark) && await page.locator('#theme-menu').count() === 0);
   await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
@@ -664,13 +682,13 @@ await step('narrow screens', async () => {
   await page.waitForTimeout(400);
   const w = await page.evaluate(() => ({ sess: document.querySelector('#sess').offsetWidth, min: [...document.querySelectorAll('#board .lane.min')].map(l => l.dataset.col) }));
   check('at 1280 the fleet is a rail, Running ≤ 345px, Done not folded', await page.locator('#lcol-open').count() === 1 && w.sess <= 345 && w.min.length === 0, JSON.stringify(w));
-  const tall = await page.$$eval('#board .lane[data-col=in_progress] .ttl', ts => ts.filter(t => !/[^\s]{24,}/.test(t.textContent)).map(t => Math.round(t.offsetHeight / parseFloat(getComputedStyle(t).lineHeight))).filter(n => n > 2));
+  const tall = await readAll('#board .lane[data-col=in_progress] .ttl', ts => ts.filter(t => !/[^\s]{24,}/.test(t.textContent)).map(t => Math.round(t.offsetHeight / parseFloat(getComputedStyle(t).lineHeight))).filter(n => n > 2));
   check('In progress titles keep to two lines at 1280', tall.length === 0, JSON.stringify(tall));
   await page.screenshot({ path: SHOTS + '/7b-1280.png' });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(400);
   check('on a phone: Fleet, Board and Running tabs', await page.locator('#ptabs button').count() === 3 && /^Running/.test(await page.textContent('#ptab-sess')) && await page.locator('#board').isVisible() && await page.locator('#fleet').isHidden());
-  const tabs = await page.$$eval('#ptabs button', bs => bs.map(b => ({ svg: !!b.querySelector('.pti svg'), top: Math.round(b.querySelector('.ptl').getBoundingClientRect().top) })));
+  const tabs = await readAll('#ptabs button', bs => bs.map(b => ({ svg: !!b.querySelector('.pti svg'), top: Math.round(b.querySelector('.ptl').getBoundingClientRect().top) })));
   check('phone tabs have icons, labels lined up', tabs.every(t => t.svg) && new Set(tabs.map(t => t.top)).size === 1, JSON.stringify(tabs));
   check('the phone "+" in the top bar says what it adds', /Project/.test(await page.textContent('#add-btn')) && await page.locator('#add-btn .show-s').isVisible());
   await page.click('#ptab-sess');

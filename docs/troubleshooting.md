@@ -161,6 +161,19 @@ the same `crowmark attach <card>`. In Docker, run it from the folder with
 These terminals and desktops haven't all been tried yet: if yours doesn't
 work, the pasted command does.
 
+## Reopen session or Continue myself exits at once
+
+Sessions resume the card's Claude Code conversation by id (`claude --resume
+<id>`, never `--continue`, which can't see conversations a headless build
+started). The first time a session opens one a headless run started, it
+forks it into an interactive copy with the whole history, which `/resume`
+in Claude Code lists. If the conversation is gone from the sandbox (it was
+reset or recreated), the session starts fresh with a brief from the card and
+the card says so. If Claude Code exits within seconds with an error, the card
+shows its last line ("Claude exited: …"); the full screen is in the card's
+terminal. Usually that's a login problem in the sandbox: open a shell in it
+(`sbx exec -it <sandbox> bash -l`) and run `claude` once.
+
 ## Send to my repo is refused
 
 The message says which:

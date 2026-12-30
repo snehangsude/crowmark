@@ -2,6 +2,11 @@
 //! Crowmark runs (see `term`), inside the task's worktree, resuming the
 //! planning session so the plan is already in context. You drive it from the
 //! UI (or the API).
+//!
+//! Every session resumes the card's conversation by id (`--resume`, never
+//! `--continue`); one a headless run started is forked into an interactive
+//! one so Claude Code's `/resume` lists it. If it's gone, the session starts
+//! fresh with a brief from the card, and says so.
 
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -12,15 +17,17 @@ use crate::state::{Status, Task};
 use crate::term::Pane;
 
 pub const MAX_INPUT: usize = 20_000;
+/// A session that fails sooner than this shows Claude's last words on the card.
+const QUICK_EXIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How an interactive session starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Start {
     /// First manual session: resumes the planning session with the build brief.
     New,
-    /// After it exited: `--continue` the latest session in the worktree.
+    /// After it exited: resumes the card's conversation, by id.
     Reopen,
-    /// You take over a headless build: resumes its session, no brief.
+    /// You take over a headless build: resumes its conversation, no brief.
     TakeOver,
 }
 
@@ -63,29 +70,58 @@ impl App {
         let reopen = start == Start::Reopen;
         let binding = t.approval.clone().ok_or("approved without a binding")?;
         let tree = t.tree.clone().ok_or("no worktree")?;
-        let mut claude: Vec<String> = Vec::new();
-        if reopen {
-            // Most recent session in this worktree = this task's build session.
-            claude.push("--continue".into());
-        } else if start == Start::TakeOver {
-            if let Some(s) = t.session_id.as_ref().or(t.plan_session.as_ref()) {
-                claude.extend(["--resume".into(), s.clone()]);
+        // The conversation to resume, always by id (`--continue` can't see
+        // conversations `claude -p` started: see `slot::sessions`).
+        let (source, headless) = match start {
+            Start::New => (t.plan_session.clone(), true),
+            _ => match &t.session_id {
+                Some(s) => (Some(s.clone()), t.session_headless),
+                None => (t.plan_session.clone(), true),
+            },
+        };
+        let mut missing = None;
+        if let Some(s) = &source {
+            let (sb, id) = (sandbox.clone(), s.clone());
+            match tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(true) => {}
+                Ok(false) => missing = Some(s.clone()),
+                // Can't tell: resume anyway (Claude Code says so if it isn't there).
+                Err(e) => { let _ = self.record(Some(&t.id), "session.check_failed", "crowmark", json!({"session": s, "error": e})); }
             }
-        } else if let Some(s) = &t.plan_session {
+        }
+        let resume = source.clone().filter(|_| missing.is_none());
+        // A headless conversation is forked into an interactive one, which
+        // `/resume` lists; a new one gets its id from here. Either way
+        // Crowmark knows the id the session holds.
+        let fork = resume.is_some() && headless;
+        let new_id = (resume.is_none() || fork).then(crate::slot::sessions::new_id);
+        let mut claude: Vec<String> = Vec::new();
+        if let Some(s) = &resume {
             claude.extend(["--resume".into(), s.clone()]);
+            if fork {
+                claude.push("--fork-session".into());
+            }
+        }
+        if let Some(id) = &new_id {
+            claude.extend(["--session-id".into(), id.clone()]);
         }
         claude.extend(["--model".into(), binding.models.build.clone()]);
         // Agents don't push; Crowmark does (Push branch), after a credential scan.
         claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
         if start == Start::New {
-            claude.push(build_prompt(t, &binding, t.plan_session.is_some()));
+            claude.push(build_prompt(t, &binding, resume.is_some()));
+        } else if resume.is_none() {
+            claude.push(recovery_prompt(t, missing.is_some()));
         }
+        let notice = missing.as_ref().map(|id| format!(
+            "The card's earlier conversation ({id}) wasn't found in the sandbox: this is a fresh Claude Code session, briefed from the card."));
         // Claude in the card's worktree, inside its sandbox (cwd: the crow folder the sandbox mounts).
         // It records its pid inside the sandbox: stopping the local `sbx exec`
         // doesn't stop Claude there, so stopping the session kills that pid too.
         let session_run = crate::slot::headless::new_run_id("session");
         let pidfile = crate::slot::headless::pidfile_path(&session_run);
-        let argv = crate::slot::sbx::subdir_argv(&sandbox, &format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)), &claude, Some(&pidfile));
+        let banner = notice.as_ref().map(|n| format!("Crowmark: {n}"));
+        let argv = crate::slot::sbx::subdir_argv(&sandbox, &format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)), &claude, Some(&pidfile), banner.as_deref());
         let crow_dir = crate::slot::paths::crow_dir(&ws.root, ws.crow);
         self.pre_trust(t, &sandbox, &tree).await;
         let (sb, run) = (sandbox.clone(), session_run.clone());
@@ -93,7 +129,8 @@ impl App {
         let pane = self.term.open_with_cleanup(&crow_dir, &argv, Some(cleanup)).await?;
         self.record(Some(&t.id), "build.started", "crowmark", json!({
             "mode": binding.mode, "pane": pane, "window": tree, "session_run": session_run, "reopen": reopen, "take_over": start == Start::TakeOver,
-            "resumed_plan_session": !reopen && t.plan_session.is_some(), "model": binding.models.build, "sandbox": sandbox,
+            "resumed_plan_session": start == Start::New && resume.is_some(), "model": binding.models.build, "sandbox": sandbox,
+            "session_id": new_id.clone().or(resume.clone()), "resumed": resume, "forked": fork, "session_missing": missing, "notice": notice,
         }))?;
         if self.open_in_terminal() {
             let (me, id) = (self.clone(), t.id.clone());
@@ -129,11 +166,26 @@ impl App {
             }
             let data = match self.term.pane(&pane).await {
                 Pane::Alive => continue,
-                Pane::Dead { status } => json!({"exit_status": status, "reason": match status {
-                    Some(0) => "the session exited".to_string(),
-                    Some(n) => format!("the session exited with status {n}"),
-                    None => "the session exited".to_string(),
-                }}),
+                Pane::Dead { status } => {
+                    let mut reason = match status {
+                        Some(0) => "the session exited".to_string(),
+                        Some(n) => format!("the session exited with status {n}"),
+                        None => "the session exited".to_string(),
+                    };
+                    // Over in a few seconds, with an error: what Claude said is the reason.
+                    let quick = self.term.ran_for(&pane).map(|d| d < QUICK_EXIT).unwrap_or(false);
+                    let mut tail = None;
+                    if quick && status.map(|n| n != 0).unwrap_or(false) {
+                        if let Ok(text) = self.term.capture(&pane, 40).await {
+                            let lines = last_lines(&text, 5);
+                            if let Some(last) = lines.last() {
+                                reason = format!("Claude exited: {last} (status {})", status.unwrap_or(1));
+                            }
+                            tail = Some(lines);
+                        }
+                    }
+                    json!({"exit_status": status, "reason": reason, "screen_tail": tail})
+                }
                 Pane::Gone => json!({"exit_status": null, "reason": "the session closed when Crowmark restarted: reopen to continue it"}),
             };
             // Re-check under the journal: a cancel may have landed meanwhile.
@@ -352,4 +404,78 @@ pub fn build_prompt(t: &Task, b: &Binding, plan_in_context: bool) -> String {
     p.push_str(&format!("\nCommit on this worktree's branch. Approval: {} (budget: {}).\n",
         &b.plan_hash[..12.min(b.plan_hash.len())], b.budget.describe()));
     p
+}
+
+/// The brief for a fresh session that should have resumed the card's
+/// conversation (it's gone, or there never was one): what the card is, its
+/// plan, and what happened last.
+pub fn recovery_prompt(t: &Task, missing: bool) -> String {
+    let mut p = String::new();
+    if missing {
+        p.push_str("Crowmark couldn't find this card's earlier Claude Code conversation, so this is a fresh session. Catch up from the card below and the worktree (git log, git status), then carry on with the user.\n\n");
+    } else {
+        p.push_str("You're picking up this card's work in its worktree. Catch up from the card below and the worktree (git log, git status), then carry on with the user.\n\n");
+    }
+    p.push_str(&format!("Card: {}\n", t.title));
+    let plan = t.plan.as_ref();
+    if let Some(title) = plan.and_then(|p| p.title.as_ref()).filter(|x| x.as_str() != t.title) {
+        p.push_str(&format!("Plan title: {title}\n"));
+    }
+    if let Some(plan) = plan {
+        let text: String = plan.text.chars().take(3000).collect();
+        p.push_str(&format!("\nThe approved plan{}:\n\n{text}\n", if text.len() < plan.text.len() { " (start)" } else { "" }));
+        if !plan.checks.is_empty() {
+            p.push_str("\nChecks (a check passes only when it exits 0):\n");
+            for c in &plan.checks {
+                p.push_str(&format!("- {c}\n"));
+            }
+        }
+    }
+    let mut last = Vec::new();
+    if let Some(passed) = t.checks.as_ref().and_then(|c| c.get("passed")).and_then(|v| v.as_bool()) {
+        last.push(format!("the last checks {}", if passed { "passed" } else { "failed" }));
+    }
+    if let Some(q) = t.question.as_ref().and_then(|q| q.get("text")).and_then(|v| v.as_str()) {
+        last.push(format!("Crowmark stopped for the user: {}", q.chars().take(600).collect::<String>()));
+    }
+    if let Some(n) = t.note.as_deref().filter(|n| !n.is_empty()) {
+        last.push(format!("last note: {}", n.chars().take(300).collect::<String>()));
+    }
+    if !last.is_empty() {
+        p.push_str(&format!("\nWhat happened last: {}.\n", last.join("; ")));
+    }
+    p.push_str("\nCommit on this worktree's branch. Don't push: Crowmark does.\n");
+    p
+}
+
+/// The last `n` non-blank lines of a screen, trimmed.
+pub fn last_lines(text: &str, n: usize) -> Vec<String> {
+    let v: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    v[v.len().saturating_sub(n)..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_tail() {
+        assert_eq!(last_lines("a\n\n  b  \nNo conversation found to continue\n\n", 2), ["b", "No conversation found to continue"]);
+        assert!(last_lines("\n \n", 3).is_empty());
+    }
+
+    #[test]
+    fn brief_for_a_fresh_session() {
+        let plan = crate::model::Plan { text: "## Steps\n1. Change it".into(), hash: "h".into(), title: Some("Fix it".into()), risk: None, touches: vec![], checks: vec!["pytest -q".into()] };
+        let q = crate::journal::Entry { seq: 1, at: "t1".into(), task_id: Some("a".into()), kind: "task.queued".into(), actor: "x".into(), data: json!({"title": "The card"}) };
+        let mut t = crate::state::State::replay(&[q]).tasks["a"].clone();
+        t.plan = Some(plan);
+        t.question = Some(json!({"text": "Checks failed"}));
+        let p = recovery_prompt(&t, true);
+        assert!(p.starts_with("Crowmark couldn't find"), "{p}");
+        for want in ["Card: The card", "Plan title: Fix it", "1. Change it", "- pytest -q", "Crowmark stopped for the user: Checks failed"] {
+            assert!(p.contains(want), "{want} in {p}");
+        }
+        assert!(!recovery_prompt(&t, false).contains("couldn't find"));
+    }
 }

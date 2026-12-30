@@ -388,7 +388,10 @@ def main():
         start = json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])
         claude = start["claude"]
         assert start["tree"] == t["tree"]
-        assert claude[:6] == ["--resume", f"sess-{t['runs'][-1]}", "--model", "claude-sonnet-5-5", "--disallowedTools", "Bash(git push:*)"], claude
+        # The planning conversation, by id, forked into an interactive one the card now holds.
+        t = task(tid)
+        assert claude[:8] == ["--resume", f"sess-{t['runs'][-1]}", "--fork-session", "--session-id", t["session_id"], "--model", "claude-sonnet-5-5", "--disallowedTools"], claude
+        held = t["session_id"]
         assert claude[-1].startswith("Your plan was approved") and "pytest -q" in claude[-1], claude[-1]
         code, st = S("GET", "/api/cm/state")
         assert st["workspaces"][0]["running"] >= 1, "a live session counts against admission"
@@ -425,11 +428,13 @@ def main():
         cfg = claude_config()
         assert cfg["numStartups"] == 42 and cfg["projects"]["/elsewhere"] == {"allowedTools": ["Read"]}, cfg
         claude = json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])["claude"]
-        assert claude == ["--continue", "--model", "claude-sonnet-5-5", "--disallowedTools", "Bash(git push:*)"], claude
+        assert claude == ["--resume", held, "--model", "claude-sonnet-5-5", "--disallowedTools", "Bash(git push:*)"], claude
+        wait_for(lambda: "resumed conversation " + held in screen(tid)["text"], "reopen resumed the card's conversation")
         # The session's process dying is noticed too.
         subprocess.run(["pkill", "-KILL", "-f", f"trees/{t['tree']}"], capture_output=True)
         t = status_is(tid, "ended")
-        assert t["note"].startswith("the session exited") and t["exit_status"] != 0, t
+        # (Within seconds of starting, so the card shows its last line.)
+        assert t["note"].startswith(("the session exited", "Claude exited: ")) and t["exit_status"] != 0, t["note"]
         assert S("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
         status_is(tid, "building")
         wait_for(lambda: "FAKE CLAUDE" in screen(tid)["text"], "reopened again")
@@ -613,7 +618,7 @@ def main():
         assert S("POST", f"/api/cm/tasks/{b}/reopen")[0] == 200
         status_is(b, "building")
         wait_for(lambda: "FAKE CLAUDE" in S("GET", f"/api/cm/tasks/{b}/screen")[1]["text"], "reopened after restart")
-        assert json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])["claude"][0] == "--continue"
+        assert json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])["claude"][:2] == ["--resume", task(b)["session_id"]]
         assert S("POST", f"/api/cm/tasks/{b}/send", {"text": "/exit"})[0] == 200
         status_is(b, "ended")
         P("PUT", f"/api/tasks/{b}", {"column": "done"})

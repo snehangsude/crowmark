@@ -52,6 +52,43 @@ pub fn dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Make the data folder and the files in it private (0700 / 0600): ones an
+/// older version, a restore or a copy left readable by others. Only its own
+/// files: symlinks are left alone, and folders in it only lose others'
+/// access (their files keep their own modes).
+pub fn tighten_dir(path: &Path) -> Result<(), String> {
+    dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for e in entries.flatten() {
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            let mode = m.permissions().mode() & 0o777;
+            if m.is_file() && mode & 0o077 != 0 {
+                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(mode & 0o700));
+            } else if m.is_dir() && mode & 0o077 != 0 {
+                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(mode & 0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Open (or create) a file for appending, only you can read it.
+pub fn append(path: &Path) -> Result<std::fs::File, String> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc_nofollow());
+    }
+    let f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    restrict(path);
+    Ok(f)
+}
+
 /// True if others can read the file (Unix only).
 pub fn is_loose(path: &Path) -> bool {
     #[cfg(unix)]

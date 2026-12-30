@@ -66,7 +66,8 @@ impl Journal {
             let f = OpenOptions::new().write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             f.set_len(good_len).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Private to you (0600 on Unix): it holds every plan, answer and note.
+        let file = crate::private::append(path)?;
         Ok(Journal { path: path.to_path_buf(), inner: Mutex::new(Inner { file, entries }) })
     }
 
@@ -123,10 +124,10 @@ pub fn fmt_unix(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Write a small file atomically (tmp + rename).
+/// Write a small file atomically (tmp + rename), private to you (0600 on Unix).
 pub fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    crate::private::write(&tmp, contents.as_bytes())?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 

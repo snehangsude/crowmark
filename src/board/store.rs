@@ -84,7 +84,21 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| StoreError::Db(format!("{}: {e}", dir.display())))?;
         }
-        Self::init(Connection::open(path)?)
+        // Private to you (0600 on Unix). SQLite gives its -wal and -shm files
+        // the database file's mode; ones left from before are tightened too.
+        if !path.exists() {
+            crate::private::write(path, b"").map_err(StoreError::Db)?;
+        }
+        let store = Self::init(Connection::open(path)?)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = std::path::PathBuf::from(p);
+            if crate::private::is_loose(&p) {
+                crate::private::restrict(&p);
+            }
+        }
+        Ok(store)
     }
 
     pub fn open_memory() -> R<Store> {

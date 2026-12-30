@@ -532,6 +532,8 @@ fn can_write(dir: &Path) -> bool {
 async fn serve(mut cfg: Config, imports: Vec<PathBuf>) {
     let listen = cfg.listen.clone();
     std::fs::create_dir_all(&cfg.data_dir).unwrap_or_else(|e| die(&format!("{}: {e}", cfg.data_dir.display())));
+    // Token, journal, board and registry are yours alone (SECURITY.md).
+    crowmark::private::tighten_dir(&cfg.data_dir).unwrap_or_else(|e| die(&e));
     let tokens = Arc::new(auth::Tokens::load(&cfg.data_dir).unwrap_or_else(|e| die(&e)));
     let store = board::store::Store::open(&cfg.data_dir.join("board.db")).unwrap_or_else(|e| die(&e.to_string()));
 

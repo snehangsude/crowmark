@@ -308,7 +308,8 @@ impl App {
         if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
             return Err(ApiError::Bad("message contains control characters".into()));
         }
-        let pane = t.pane.clone().ok_or_else(|| ApiError::Internal("building without a pane".into()))?;
+        let pane = t.pane.clone().ok_or_else(|| ApiError::Conflict(
+            "this card builds on its own (assisted or auto): it has no terminal session. Answer it when it stops, or take over".into(), json!({})))?;
         if self.term.pane(&pane).await != Pane::Alive {
             return Err(ApiError::Conflict("the session has exited".into(), json!({})));
         }
@@ -416,7 +417,7 @@ impl App {
         match self.open_session(&t, Start::Reopen).await {
             Ok(true) => Ok(json!({"ok": true})),
             Ok(false) => Err(ApiError::Conflict(self.admission_reason(&t).unwrap_or("no room".into()), json!({}))),
-            Err(e) => Err(ApiError::Internal(e)),
+            Err(e) => Err(session_error(e)),
         }
     }
 
@@ -437,8 +438,12 @@ impl App {
     }
 
     pub(crate) async fn finish_inner(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str, move_card: bool) -> Result<(), ApiError> {
-        let t = self.state.lock().unwrap().tasks.get(id).cloned();
-        self.record(Some(id), "task.finished", actor, json!({"outcome": outcome, "note": note})).map_err(ApiError::Internal)?;
+        // Checked and journaled in one step: a card is finished (or cancelled) once.
+        let mut t = None;
+        self.record_if(Some(id), vec![("task.finished", actor, json!({"outcome": outcome, "note": note}))], |st| {
+            t = st.active_for(id).cloned();
+            t.as_ref().map(|_| ()).ok_or_else(|| ApiError::Conflict("the card was finished or cancelled meanwhile".into(), json!({})))
+        })?;
         if let Some(p) = t.as_ref().and_then(|t| t.pane.clone()) {
             self.term.stop(&p).await;
         }
@@ -470,6 +475,13 @@ impl App {
         let ws = self.workspace(t.workspace.as_deref()?)?;
         self.room_on(&ws, &self.sandbox_of(t)?).err()
     }
+}
+
+/// Why a session couldn't be opened, as an API error: what you can fix
+/// (stopped sandboxes, a removed worktree, a removed workspace) is 409.
+pub(crate) fn session_error(e: String) -> ApiError {
+    let yours = e == crate::app::HELD || e.contains("worktree") || e.contains("workspace was removed");
+    if yours { ApiError::Conflict(e, json!({})) } else { ApiError::Internal(e) }
 }
 
 pub fn build_prompt(t: &Task, b: &Binding, plan_in_context: bool) -> String {

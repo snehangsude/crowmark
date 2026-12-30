@@ -531,9 +531,14 @@ impl App {
                 Ok(json!({"ok": true, "pending": true, "wait_seconds": wait.as_secs()}))
             }
             Status::NeedsYou | Status::Ready | Status::Approved => {
-                self.record(Some(id), "takeover.requested", "you", json!({})).map_err(ApiError::Internal)?;
+                let was = t.status;
+                self.record_if(Some(id), vec![("takeover.requested", "you", json!({}))], |st| match st.tasks.get(id) {
+                    Some(n) if n.take_over => Err(ApiError::Conflict("taking over is already asked for: the session opens when there's room".into(), json!({}))),
+                    Some(n) if n.status == was => Ok(()),
+                    _ => Err(ApiError::Conflict("the card moved on meanwhile: look again".into(), json!({}))),
+                })?;
                 let t = self.fresh(id).ok_or_else(|| ApiError::NotFound(id.into()))?;
-                self.take_over_now(&t).await.map_err(ApiError::Internal)?;
+                self.take_over_now(&t).await.map_err(crate::build::session_error)?;
                 Ok(json!({"ok": true, "pending": false}))
             }
             s => Err(ApiError::Conflict(format!("task is {}; can't take over now", format!("{s:?}").to_lowercase()), json!({}))),

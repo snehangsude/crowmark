@@ -818,14 +818,13 @@ impl App {
         if feedback.is_empty() {
             return Err(ApiError::Bad("say what to change so the planner can do better".into()));
         }
-        self.record(Some(id), "task.rejected", "you", json!({"feedback": feedback})).map_err(ApiError::Internal)?;
-        // Applied if the feedback is on the card (it may already be planning again).
-        let applied = self.state.lock().unwrap().tasks.get(id)
-            .map(|t| t.feedback.last().map(String::as_str) == Some(feedback) && matches!(t.status, Status::Queued | Status::Planning))
-            .unwrap_or(false);
-        if !applied {
-            return Err(ApiError::Conflict("the plan was approved or cancelled meanwhile".into(), json!({})));
-        }
+        // Checked and journaled in one step (it races approvals and cancels).
+        self.record_if(Some(id), vec![("task.rejected", "you", json!({"feedback": feedback}))], |st| {
+            match st.tasks.get(id).map(|t| t.status) {
+                Some(Status::AwaitingApproval) => Ok(()),
+                _ => Err(ApiError::Conflict("the plan was approved, cancelled or replanned meanwhile".into(), json!({}))),
+            }
+        })?;
         self.wake.notify_one();
         Ok(())
     }
@@ -843,14 +842,14 @@ impl App {
             // Blocked for want of a sandbox: the project may have been added since.
             let (ws, p) = self.route(&t.project_id)
                 .ok_or_else(|| ApiError::Conflict("its project still has no sandbox: add it under Add project first".into(), json!({})))?;
-            self.record(Some(id), "task.queued", "you", json!({
+            self.record_if(Some(id), vec![("task.queued", "you", json!({
                 "title": t.title, "body": t.body, "project_id": t.project_id,
                 "workspace": ws.id, "slot_project": p, "plan_model": t.plan_model,
-            })).map_err(ApiError::Internal)?;
+            }))], |st| same_status(st, id, status))?;
             self.wake.notify_one();
             return Ok(());
         }
-        self.record(Some(id), "task.retried", "you", json!({})).map_err(ApiError::Internal)?;
+        self.record_if(Some(id), vec![("task.retried", "you", json!({}))], |st| same_status(st, id, status))?;
         // A failed card was moved off To do (Mark failed, or by you); put it
         // back, so its new plan can be approved (approve wants it in To do).
         if let Err(e) = self.board.move_task(id, "todo") {
@@ -1183,6 +1182,14 @@ pub const CHECKS_RULE: &str = concat!(
     "- Exact count: `test \"$(grep -c 'X' f)\" -eq 1`.\n",
     "- No comments with the expected output (`# should print nothing`), and no commands that only print (`cat`, `ls`, `grep -n`, `echo`).\n",
 );
+
+/// For `record_if`: the card is still in the status the request was checked against.
+fn same_status(st: &State, id: &str, status: Status) -> Result<(), ApiError> {
+    match st.tasks.get(id) {
+        Some(t) if t.status == status => Ok(()),
+        _ => Err(ApiError::Conflict("the card moved on meanwhile: look again".into(), json!({}))),
+    }
+}
 
 /// Why a card that is still being planned or built can't be moved to Done.
 fn still_working(s: Status) -> String {

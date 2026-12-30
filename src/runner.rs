@@ -120,6 +120,12 @@ pub struct RunSpec<'a> {
     pub cancel: Arc<AtomicBool>,
     /// Shell lines before claude starts (env exports), see `headless::export_env`.
     pub prelude: Vec<String>,
+    /// Watches the stream for a block (see `blocks::Watch`); the first one
+    /// stops the run. It sees each event on the thread that reads the run,
+    /// before that thread next checks `cancel`, so a block found is always
+    /// acted on: the run is stopped, or it had already ended, and either way
+    /// `found` holds the block when `run` returns.
+    pub watch: Option<Arc<std::sync::Mutex<crate::blocks::Watch>>>,
 }
 
 /// A headless run in the workspace's sandbox; `on_event` sees every
@@ -127,7 +133,8 @@ pub struct RunSpec<'a> {
 pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<Outcome, String> {
     let sandbox = spec.sandbox.to_string();
     let dir = run_dir(spec.ws, spec.run_id);
-    let (run_id, prompt, timeout, args, cancel, prelude) = (spec.run_id.to_string(), spec.prompt.to_string(), spec.timeout_s, spec.claude_args, spec.cancel, spec.prelude);
+    let (run_id, prompt, timeout, args, cancel, prelude, watch) = (spec.run_id.to_string(), spec.prompt.to_string(), spec.timeout_s, spec.claude_args, spec.cancel, spec.prelude, spec.watch);
+    let stop = cancel.clone();
     let subdir = spec.tree.map(|t| format!("trees/{}", paths::sanitize_ref(t)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let dir2 = dir.clone();
@@ -135,7 +142,12 @@ pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<
         headless::run(headless::RunSpec {
             sandbox: &sandbox, prompt: &prompt, run_dir: &dir2, run_id: &run_id, subdir: subdir.as_deref(),
             timeout: Some(timeout).filter(|t| *t > 0), resume: None, extra_args: &args, prelude: &prelude,
-        }, Some(cancel), move |v| { let _ = tx.send(v.clone()); })
+        }, Some(cancel), move |v| {
+            if watch.as_ref().is_some_and(|w| w.lock().unwrap().see(v)) {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = tx.send(v.clone());
+        })
     });
     while let Some(v) = rx.recv().await {
         on_event(&v);

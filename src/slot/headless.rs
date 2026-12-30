@@ -264,7 +264,11 @@ pub fn run(spec: RunSpec, cancel: Option<Arc<AtomicBool>>, mut on_event: impl Fn
         if !killed && (deadline.map(|d| Instant::now() > d).unwrap_or(false) || want_cancel) {
             killed = true;
             cancelled = want_cancel;
-            kill_in_sandbox(spec.sandbox, spec.run_id);
+            // On its own thread: a hung sbx mustn't hold the run (and its card) up.
+            let (sb, rid) = (spec.sandbox.to_string(), spec.run_id.to_string());
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = done_tx.send(kill_in_sandbox(&sb, &rid)); });
+            let _ = done_rx.recv_timeout(Duration::from_secs(2 * KILL_GRACE_SECONDS + HOST_DEADLINE_SLACK));
             let until = Instant::now() + Duration::from_secs(KILL_GRACE_SECONDS);
             while Instant::now() < until && child.try_wait().ok().flatten().is_none() {
                 std::thread::sleep(Duration::from_millis(100));
@@ -291,12 +295,32 @@ pub fn run(spec: RunSpec, cancel: Option<Arc<AtomicBool>>, mut on_event: impl Fn
         }
         drop((out_thread, err_thread, writer));
     } else {
-        let _ = out_thread.join();
-        while let Ok(line) = rx.try_recv() {
-            handle(line, &mut res);
+        // The output ends when everything holding the pipes has gone. Something
+        // the run left behind can keep them open: stop waiting once it's been
+        // quiet for a while, or at once when the run is cancelled.
+        let mut quiet = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(line) => {
+                    handle(line, &mut res);
+                    quiet = Instant::now();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let cancelled = cancel.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or(false);
+                    if cancelled || quiet.elapsed() > Duration::from_secs(KILL_GRACE_SECONDS) {
+                        break;
+                    }
+                }
+            }
         }
-        let _ = err_thread.join();
-        let _ = writer.join();
+        let until = Instant::now() + Duration::from_secs(2);
+        while !(out_thread.is_finished() && err_thread.is_finished() && writer.is_finished()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if out_thread.is_finished() && err_thread.is_finished() && writer.is_finished() {
+            let _ = (out_thread.join(), err_thread.join(), writer.join());
+        }
     }
     let code = status.code().unwrap_or(-1);
     res.exit_code = Some(if killed { TIMEOUT_EXIT } else { code });
@@ -311,8 +335,9 @@ pub fn run(spec: RunSpec, cancel: Option<Arc<AtomicBool>>, mut on_event: impl Fn
 /// True if there was a live process to stop.
 pub fn kill_in_sandbox(sandbox: &str, run_id: &str) -> bool {
     // A stopped sandbox has no processes left, and running a command in it
-    // would start it again (e.g. right after you clicked Stop sandbox).
-    if !sbx::running(sandbox) {
+    // would start it again (e.g. right after you clicked Stop sandbox). If
+    // sbx couldn't say (it failed to list), the run may still be going: stop it.
+    if sbx::known_not_running(sandbox) {
         return false;
     }
     let pf = shell_quote(&pidfile_path(run_id));

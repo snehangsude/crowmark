@@ -125,7 +125,7 @@ impl App {
         let prompt = self.master_prompt(&snapshot, question);
         let out = runner::run(runner::RunSpec {
             ws: &ws, sandbox: &sandbox, run_id: &run_id, tree: None, prompt: &prompt, timeout_s: 180, claude_args: args,
-            cancel: Arc::new(AtomicBool::new(false)), prelude: vec![],
+            cancel: Arc::new(AtomicBool::new(false)), prelude: vec![], watch: None,
         }, |_| {}).await.map_err(ApiError::Internal)?;
         let reply = out.result_text.clone().unwrap_or_default();
         let parsed = parse_reply(&reply).filter(|_| out.exit_code == 0 && !out.is_error);

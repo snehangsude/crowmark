@@ -14,7 +14,10 @@ with open(state / "calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\n")
 
 def save():
-    db.write_text(json.dumps(boxes))
+    # Atomically: other sbx calls read it at the same time.
+    tmp = db.with_name(f"{db.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(boxes))
+    os.replace(tmp, db)
 
 def claude_procs(name, box):
     """Claude processes "inside the sandbox" as `pid<TAB>ppid<TAB>cwd`: the test
@@ -88,6 +91,9 @@ if (state / "daemon_outdated").exists():
     sys.exit(1)
 if cmd == "version":
     print("sbx fake 0.0"); sys.exit(0)
+if cmd == "ls" and (state / "ls_fails").exists():
+    # sbx couldn't list (a busy daemon): the test turns it on.
+    print("error: cannot connect to the sandbox daemon", file=sys.stderr); sys.exit(1)
 if cmd == "ls":
     rows = [{"sandbox": n, "agent": "claude", "status": b["status"], "workspace": b["workspace"]} for n, b in sorted(boxes.items())]
     print(json.dumps(rows)); sys.exit(0)

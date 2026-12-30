@@ -255,6 +255,20 @@ pub fn status_running(status: &str) -> bool {
     s.contains("running") || s.contains("up")
 }
 
+/// True only when sbx lists its sandboxes and `name` isn't running there
+/// (stopped, or gone). False when it is running, or when sbx couldn't list
+/// them (a busy daemon): then nobody knows, and a caller stopping a process
+/// in it should try.
+pub fn known_not_running(name: &str) -> bool {
+    let listed = output(&["ls", "--format", "json"]).filter(|o| o.status.success())
+        .and_then(|o| parse_json(&String::from_utf8_lossy(&o.stdout)))
+        .or_else(|| output(&["ls"]).filter(|o| o.status.success()).map(|o| parse_table(&String::from_utf8_lossy(&o.stdout))).filter(|v| !v.is_empty()));
+    match listed {
+        Some(v) => !v.iter().any(|s| s.get("sandbox").map(String::as_str) == Some(name) && status_running(s.get("status").map(String::as_str).unwrap_or(""))),
+        None => false,
+    }
+}
+
 pub fn running(name: &str) -> bool {
     list().iter().find(|s| s.get("sandbox").map(String::as_str) == Some(name)).map(|s| status_running(s.get("status").map(String::as_str).unwrap_or(""))).unwrap_or(false)
 }

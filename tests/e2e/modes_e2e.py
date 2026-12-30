@@ -607,6 +607,8 @@ def main():
         assert "default deny" in q["detail"], q
         rid = runs_log("requests", "build")[-1]["rid"]
         wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "the run stopped, not left to its timeout")
+        fin = [e["data"] for e in journal(tid) if e["kind"] == "run.finished"][-1]
+        assert fin["cancelled"] is True and fin["block"] == "network", fin
         assert "checks.finished" not in kinds(tid)
         no_sbx_policy_calls()
         assert call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "WebFetch"})[0] == 200, "allowing a tool doesn't continue a network stop"
@@ -620,6 +622,38 @@ def main():
         assert call("POST", f"/api/cm/tasks/{tid}/retry")[0] == 409, "nothing to retry now"
         no_sbx_policy_calls()
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def block_stops_the_run_when_sbx_cant_list():
+        """sbx can't list its sandboxes just as a block stops the run: the run
+        inside is still stopped (not left running there), and the card stops."""
+        (sbx_state / "ls_fails").write_text("")
+        try:
+            tid = planned_and_approved("[m][netblock] Add httpx", "assisted")
+            t0 = time.time()
+            wait_for(lambda: runs_log("httpx", "build") and (sbx_state / f"hanging-{runs_log('httpx', 'build')[-1]['rid']}").exists(), "the build hit the block")
+            t = status_is(tid, "needs_you")
+            rid = runs_log("httpx", "build")[-1]["rid"]
+            assert t["question"]["host"] == "pypi.org", t["question"]
+            wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "the run inside the sandbox was stopped", 5)
+            took = time.time() - t0
+            assert took < 8, f"stopped in {took:.1f} s, not after the kill grace"
+        finally:
+            (sbx_state / "ls_fails").unlink()
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def block_as_the_runs_last_word_still_stops_the_card():
+        """The run ends on its own right after the block (nothing left to stop):
+        the card still stops on the block, and nothing after the build runs."""
+        for i in range(3):
+            tid = planned_and_approved(f"[m][netblock-exit] Fetch deps {i}", "auto")
+            t = status_is(tid, "needs_you")
+            assert (t["question"]["source"], t["question"]["host"]) == ("network", "pypi.org"), t["question"]
+            fin = [e["data"] for e in journal(tid) if e["kind"] == "run.finished"]
+            assert len(fin) == 1 and fin[0]["block"] == "network", fin
+            assert "checks.finished" not in kinds(tid) and "review.finished" not in kinds(tid), kinds(tid)
+            call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
 
     @scenario
     def corporate_block_has_no_sbx_command():

@@ -534,7 +534,7 @@ impl App {
         }
         self.record(Some(&t.id), "run.started", "crowmark", json!({"run_id": run_id, "sandbox": sandbox}))?;
         let outcome = runner::run(
-            runner::RunSpec { ws: &ws, sandbox: &sandbox, run_id, tree: Some(&tree), prompt: &prompt, timeout_s: d.plan_minutes * 60, claude_args: args, cancel, prelude: vec![] },
+            runner::RunSpec { ws: &ws, sandbox: &sandbox, run_id, tree: Some(&tree), prompt: &prompt, timeout_s: d.plan_minutes * 60, claude_args: args, cancel, prelude: vec![], watch: None },
             self.run_ticker(&t.id, run_id),
         ).await;
         self.cancels.lock().unwrap().remove(run_id);

@@ -23,7 +23,8 @@ Headless (-p): stream-json out, prompt on stdin.
     example.com, blocked by corporate policy · [login] a script prints a
     device login URL and code until told the login was done · [toolrefused]
     WebFetch of docs.rs is refused until --allowedTools has
-    WebFetch(domain:docs.rs) · [pushrefused] `git push` is refused (always).
+    WebFetch(domain:docs.rs) · [pushrefused] `git push` is refused (always) ·
+    [netblock-exit] the [netblock] block, then the run ends at once on its own.
     In an interactive session, [netblock] prints the sbx block for pypi.org
     and a link (https://pypi.org/simple/requests/) after it starts.
   Every such run is logged to $FAKE_SBX_STATE/runs.log.
@@ -406,6 +407,12 @@ if resume and (sessions / resume).exists():
         blocked("Bash", {"command": "pip install requests", "description": "Install requests"},
                 "WARNING: Retrying after connection broken by 'ProxyError('Cannot connect to proxy.', OSError('Tunnel connection failed: 403 Forbidden'))'\n"
                 "ERROR: 403 Client Error: Forbidden for url: https://pypi.org/simple/requests/\n" + SBX_BLOCK)
+    if "[netblock-exit]" in title and "Network access to pypi.org was allowed" not in prompt:
+        # The block is the run's last word: it ends on its own before Crowmark can stop it.
+        out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "tool_use", "id": f"toolu_{n}", "name": "Bash", "input": {"command": "pip install requests"}}]}})
+        out({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": SBX_BLOCK, "is_error": True}]}})
+        Path("check.sh").write_text("echo checking\nexit 0\n")
+        result(0, "Couldn't install requests; carried on without it.", sid)
     if "[netblock-corp]" in title and "Network access to example.com was allowed" not in prompt:
         blocked("Bash", {"command": "curl -sS https://example.com/api"}, "HTTP/1.1 403 Forbidden\n\n" + SBX_CORP, is_error=False)
     if "[login]" in title and "completed the login" not in prompt:

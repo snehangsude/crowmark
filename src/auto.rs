@@ -218,16 +218,10 @@ impl App {
         let started = std::time::Instant::now();
         // Build runs: the first block (network, login, refused tool) stops the run.
         let watch = Arc::new(std::sync::Mutex::new(crate::blocks::Watch::default()));
-        let (mut tick, w, stop, watching) = (self.run_ticker(&t.id, run_id), watch.clone(), cancel.clone(), phase == "build");
-        let on_event = move |v: &Value| {
-            tick(v);
-            if watching && w.lock().unwrap().see(v) {
-                stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        };
         let out = runner::run(runner::RunSpec {
             ws, sandbox, run_id, tree: Some(tree), prompt, timeout_s, claude_args: args, cancel, prelude,
-        }, on_event).await;
+            watch: (phase == "build").then(|| watch.clone()),
+        }, self.run_ticker(&t.id, run_id)).await;
         self.cancels.lock().unwrap().remove(run_id);
         let mut out = out?;
         if let Some(b) = watch.lock().unwrap().found.take() {
@@ -238,6 +232,7 @@ impl App {
             "run_id": run_id, "phase": phase, "session_id": out.session_id, "exit_code": out.exit_code,
             "timed_out": out.timed_out, "cancelled": out.cancelled, "turns": out.num_turns.unwrap_or(0),
             "seconds": secs, "dollars": out.cost_usd.unwrap_or(0.0), "is_error": out.is_error,
+            "block": out.block.as_ref().map(|b| b.question(&t.id).0),
         }))?;
         Ok(out)
     }

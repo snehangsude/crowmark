@@ -9,6 +9,7 @@ pub mod app;
 pub mod attach;
 pub mod auth;
 pub mod auto;
+pub mod blocks;
 pub mod board;
 pub mod build;
 pub mod config;

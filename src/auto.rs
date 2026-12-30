@@ -216,11 +216,23 @@ impl App {
             prelude.push(headless::export_env("CLAUDE_CODE_SUBAGENT_MODEL", &b.models.sub));
         }
         let started = std::time::Instant::now();
+        // Build runs: the first block (network, login, refused tool) stops the run.
+        let watch = Arc::new(std::sync::Mutex::new(crate::blocks::Watch::default()));
+        let (mut tick, w, stop, watching) = (self.run_ticker(&t.id, run_id), watch.clone(), cancel.clone(), phase == "build");
+        let on_event = move |v: &Value| {
+            tick(v);
+            if watching && w.lock().unwrap().see(v) {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
         let out = runner::run(runner::RunSpec {
             ws, sandbox, run_id, tree: Some(tree), prompt, timeout_s, claude_args: args, cancel, prelude,
-        }, self.run_ticker(&t.id, run_id)).await;
+        }, on_event).await;
         self.cancels.lock().unwrap().remove(run_id);
-        let out = out?;
+        let mut out = out?;
+        if let Some(b) = watch.lock().unwrap().found.take() {
+            out.block = Some(b);
+        }
         let secs = started.elapsed().as_secs();
         self.record(Some(&t.id), "run.finished", "crowmark", json!({
             "run_id": run_id, "phase": phase, "session_id": out.session_id, "exit_code": out.exit_code,
@@ -254,6 +266,8 @@ impl App {
         }
         args.extend(["--model".into(), b.models.build.clone(), "--permission-mode".into(), "acceptEdits".into(),
                      "--allowedTools".into(), BUILD_TOOLS.into()]);
+        // Tools you allowed for this card (never the hard denies, see `blocks::check_rule`).
+        args.extend(t.allowed_tools.iter().filter(|r| crate::blocks::check_rule(r).is_ok()).cloned());
         if let Some(n) = left.turns {
             args.extend(["--max-turns".into(), n.to_string()]);
         }
@@ -269,6 +283,11 @@ impl App {
         }
         if now.take_over {
             return self.take_over_now(&now).await.map(|_| false);
+        }
+        // Blocked on something only you can do: say what, and how to go on.
+        if let Some(block) = &out.block {
+            let (source, text, extra) = block.question(&t.id);
+            return self.ask(&t.id, source, source, &text, extra).map(|_| false);
         }
         if out.timed_out || out.exit_code != 0 || out.is_error {
             let left = budget_left(&b, &now.spent, &now.extra_budget);

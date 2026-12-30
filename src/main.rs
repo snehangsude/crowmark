@@ -106,6 +106,13 @@ enum Cmd {
         #[arg(long, hide = true)]
         pause_at_end: bool,
     },
+    /// Let a card's background builds use a tool Claude Code refused, e.g.
+    /// 'Bash(npm install:*)' or 'WebFetch(domain:docs.rs)'. Journaled; git
+    /// push and terraform stay denied. A card waiting on that refusal carries on.
+    Allow {
+        card: String,
+        rule: String,
+    },
     /// Change a workspace's settings (one added with `crowmark add` or the UI;
     /// crowmark.toml ones are changed there).
     Set {
@@ -251,6 +258,15 @@ fn main() {
             };
             let o = crowmark::attach::client::Options { base: base.trim_end_matches('/').to_string(), token, card, pause_at_end };
             std::process::exit(crowmark::attach::client::run(&o));
+        }
+        Cmd::Allow { card, rule } => {
+            let r = Client::new(&cfg).call("POST", &format!("/api/cm/tasks/{}/allow", enc(&card)), Some(json!({"rule": rule})));
+            let rule = r["rule"].as_str().unwrap_or(&rule);
+            if r["continued"] == true {
+                println!("allowed {rule} for {card}: its build carries on");
+            } else {
+                println!("allowed {rule} for {card}'s next build runs");
+            }
         }
         Cmd::Set { workspace, max_sandboxes } => {
             let Some(n) = max_sandboxes else { die("nothing to set: give --max-sandboxes N") };

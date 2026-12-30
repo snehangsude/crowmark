@@ -101,6 +101,10 @@ pub struct Outcome {
     pub num_turns: Option<u64>,
     pub is_error: bool,
     pub stderr_tail: String,
+    /// What stopped it for you, if anything (see `blocks`): a refused tool
+    /// from the result, or a network block in its own errors. A headless
+    /// build's watcher can set it earlier, from the stream.
+    pub block: Option<crate::blocks::Block>,
 }
 
 pub struct RunSpec<'a> {
@@ -140,6 +144,11 @@ pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<
     let result = r.result.clone().unwrap_or(Value::Null);
     let err = file_tail(&dir.join("stderr.log"), 64 << 10);
     let tail: Vec<&str> = err.lines().rev().take(20).collect();
+    let failed = r.exit_code != Some(0) || result.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+    let block = crate::blocks::from_result(&result).or_else(|| {
+        let text = format!("{}\n{err}", result.get("result").and_then(Value::as_str).unwrap_or(""));
+        failed.then(|| crate::blocks::network_block(&text, None)).flatten().map(crate::blocks::Block::Network)
+    });
     Ok(Outcome {
         exit_code: r.exit_code.unwrap_or(-1),
         timed_out: r.timed_out,
@@ -150,6 +159,7 @@ pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<
         num_turns: result.get("num_turns").and_then(Value::as_u64),
         is_error: result.get("is_error").and_then(Value::as_bool).unwrap_or(false),
         stderr_tail: tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+        block,
     })
 }
 

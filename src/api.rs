@@ -47,6 +47,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cm/runs/{run_id}/transcript", get(transcript))
         .route("/api/cm/tasks/{id}/answer", post(answer))
         .route("/api/cm/tasks/{id}/takeover", post(take_over))
+        .route("/api/cm/tasks/{id}/allow", post(allow))
         .route("/api/cm/tasks/{id}/diff", get(diff))
         .route("/api/cm/tasks/{id}/push", post(push))
         .route("/api/cm/projects", get(projects).post(add_project))
@@ -325,6 +326,17 @@ struct AnswerBody {
 async fn answer(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<AnswerBody>) -> Result<Json<Value>, ApiError> {
     ctx.app.answer(&id, &b.text, b.add_budget)?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowBody {
+    rule: String,
+}
+
+/// Allow a tool for one card's headless runs (see `blocks`).
+async fn allow(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<AllowBody>) -> Result<Json<Value>, ApiError> {
+    ctx.app.allow_tool(&id, &b.rule, &who.actor).map(Json)
 }
 
 async fn take_over(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

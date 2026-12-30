@@ -118,6 +118,11 @@ pub struct Task {
     /// When the session it holds now started (planning, a build step, or a
     /// live session); None while it holds none.
     pub running_since: Option<String>,
+    /// Tools you allowed for this card's headless runs (`tool.allowed`,
+    /// added to `--allowedTools`; see `blocks`).
+    pub allowed_tools: Vec<String>,
+    /// Network blocks seen in the live manual session (`session.network_blocked`).
+    pub session_blocks: Vec<Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -255,6 +260,8 @@ impl State {
                     late_edit: None,
                     resume: None,
                     running_since: None,
+                    allowed_tools: Vec::new(),
+                    session_blocks: Vec::new(),
                 });
                 return;
             }
@@ -374,6 +381,7 @@ impl State {
                 t.session_run = s(d, "session_run");
                 if t.pane.is_some() {
                     t.build_sessions += 1;
+                    t.session_blocks.clear();
                     t.phase = None;
                     t.take_over = false;
                     t.question = None;
@@ -426,6 +434,14 @@ impl State {
                 t.extra_budget.dollars += d.get("dollars").and_then(Value::as_f64).unwrap_or(0.0);
             }
             "takeover.requested" => t.take_over = true,
+            "tool.allowed" => {
+                if let Some(r) = s(d, "rule") {
+                    if !t.allowed_tools.contains(&r) {
+                        t.allowed_tools.push(r);
+                    }
+                }
+            }
+            "session.network_blocked" => t.session_blocks.push(d.clone()),
             "secrets.found" => {
                 if let Some(a) = d.get("findings").and_then(Value::as_array) {
                     t.secrets = a.clone();
@@ -639,6 +655,27 @@ mod tests {
         es.push(e(7, Some("a"), "step.started", json!({"phase": "checks", "resumed": true})));
         let t = State::replay(&es).tasks["a"].clone();
         assert_eq!((t.status, t.resume.clone(), t.runs.len()), (Status::Building, None, 1), "no new run");
+    }
+
+    #[test]
+    fn allowed_tools_and_session_blocks() {
+        let mut es = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})),
+            e(2, Some("a"), "task.approved", json!({"digest": "d"})),
+            e(3, Some("a"), "tool.allowed", json!({"rule": "WebFetch(domain:docs.rs)"})),
+            e(4, Some("a"), "tool.allowed", json!({"rule": "WebFetch(domain:docs.rs)"})),
+            e(5, Some("a"), "build.started", json!({"pane": "t-1"})),
+            e(6, Some("a"), "session.network_blocked", json!({"host": "pypi.org"})),
+        ];
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!(t.allowed_tools, ["WebFetch(domain:docs.rs)"]);
+        assert_eq!(t.session_blocks.len(), 1);
+        es.push(e(7, Some("a"), "build.ended", json!({})));
+        es.push(e(8, Some("a"), "build.started", json!({"pane": "t-2"})));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert!(t.session_blocks.is_empty(), "a new session starts with none");
+        es.push(e(9, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})));
+        assert!(State::replay(&es).tasks["a"].allowed_tools.is_empty(), "planned again: allowed again from scratch");
     }
 
     #[test]

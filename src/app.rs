@@ -746,6 +746,9 @@ impl App {
 
     pub fn retry(&self, id: &str) -> Result<(), ApiError> {
         let status = self.state.lock().unwrap().tasks.get(id).map(|t| t.status).ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+        if status == Status::NeedsYou {
+            return self.retry_blocked(id, "you"); // after a network block or a login
+        }
         if !matches!(status, Status::Blocked | Status::Failed) {
             return Err(ApiError::Conflict(format!("task is {status:?}; only blocked or failed tasks can be retried"), json!({})));
         }
@@ -1010,6 +1013,7 @@ impl App {
             self.stop_idle();
             self.schedule();
             self.check_sessions().await;
+            self.scan_sessions().await;
             self.schedule_builds().await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(self.cfg.poll_ms)) => {}

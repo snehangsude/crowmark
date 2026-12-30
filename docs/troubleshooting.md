@@ -118,6 +118,43 @@ If it stays empty for a running one, `sbx exec <sandbox> bash -c 'head -1
 A card shown as **Blocked** couldn't get a worktree (or its project has no
 workspace). The card says why; fix that and press **Retry**.
 
+## A card stopped: Network blocked
+
+The sbx firewall refused a host the build needed (e.g. `pip install`
+reaching `pypi.org`). The card shows the command to run **on your machine**
+(not in the sandbox), with a Copy button:
+
+```bash
+sbx policy allow network pypi.org
+sbx policy approval ls        # when it says "Approval required"
+```
+
+Then press **Retry**: the build carries on and is told the host was allowed.
+Crowmark never runs `sbx policy` itself. If the block says `origin:
+corporate policy` or `system policy`, your organisation or the system set
+it: there's no command to run; ask your IT team, or **Continue myself**.
+In a manual session the same block shows as a note above the terminal;
+allow the host, then try again in the session. `sbx policy log` on your
+machine lists recent blocks.
+
+## A card stopped: Login needed
+
+A command in a background build was waiting for a sign-in in a browser
+(`gh auth login`, a device code, an OAuth link). The run was stopped
+rather than left waiting. Open the link on the card (it opens in a new
+tab), or **Continue myself** and run the login in the session's terminal
+(`crowmark attach <card>`); then **Retry**. Better: give the sandbox the
+credentials it needs up front (`[[project.secrets]]`, or `sbx secret`).
+
+## A card stopped: Tool not allowed
+
+Claude Code refused a tool the build isn't allowed (it runs with a fixed
+`--allowedTools` list). **Allow for this card**, or on the command line
+`crowmark allow <card> 'WebFetch(domain:docs.rs)'`, adds that rule for this
+card's later runs only and carries on. `git push` and terraform/tofu/
+terragrunt can't be allowed (the API answers 409): the card says why and
+offers **Continue myself**.
+
 ## A plan fails
 
 The card turns **Failed** (or Blocked) with the reason at its top.

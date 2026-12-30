@@ -34,6 +34,17 @@ Claude Code) can:
 
 - `git push` and terraform/tofu/terragrunt are denied by prefix rules
   (`Bash(git push:*)`).
+- A background build that Claude Code refuses a tool stops for you. **Allow
+  for this card** (or `crowmark allow <card> '<rule>'`) adds that rule to
+  the card's `--allowedTools` for its later headless runs only, and is
+  journaled (`tool.allowed`, with who allowed it). The hard denies stay:
+  a rule that would cover `git push` or terraform/tofu/terragrunt
+  (including `Bash`, `Bash(git:*)` and the like) is refused, and the
+  `--disallowedTools` denies are passed on every run regardless.
+- When the sbx firewall blocks a host, Crowmark shows the `sbx policy allow
+  network <host>` command for you to run on your machine; it never runs
+  `sbx policy` itself. Blocks reported as corporate or system policy get no
+  command (ask your IT team).
 - The planner and reviewer get read-only tools.
 - Budgets (turns, dollars) are read from what Claude Code reports. The time
   limit is enforced by Crowmark.
@@ -80,6 +91,12 @@ pushed branch as code to review.
   branch. The push scan covers every commit your repo doesn't have yet;
   the two can differ.
 - `crowmark token rotate` takes effect after a restart.
+- Block stops are read from agent output, which the agent controls: it
+  can print a fake "Blocked by network policy" for a host it wants you to
+  allow, or a sign-in link of its choosing. Hosts are limited to letters,
+  digits, dots and dashes (nothing a shell would run), links to http(s),
+  opened in a new tab without access to Crowmark's page; still, read the
+  host or link before you act on it.
 - `crowmark attach` and the Session box's terminal send your keystrokes
   to the session as they are (control keys included): the checks on the
   text view's message box (length, no control characters) don't apply to
@@ -101,6 +118,11 @@ Not yet run for real:
   mounts the crow folder (Crowmark expects the same relative layout inside);
 - Claude Code's `--tools ""`, `--disallowedTools` and
   `CLAUDE_CODE_SUBAGENT_MODEL` as used here;
+- the exact texts of block stops: sbx's block and approval messages as a
+  command inside the sandbox sees them, Claude Code's permission-refusal
+  wording and `permission_denials`, and real login prompts. The detectors
+  (`src/blocks.rs`) are written from documented formats and tested with
+  samples;
 - the trust record in other Claude Code versions: checked against 2.1.358
   on Linux (outside a sandbox), where answering Yes from a worktree records
   its main clone, and an entry for either the worktree or the clone stops

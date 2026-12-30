@@ -183,6 +183,7 @@ crow. A failed import leaves nothing behind, so you can just run it again.
 | See a card's changes | Changes tab | `crowmark diff <card> [--stat]` |
 | Send a card's branch to your repo | Send to my repo | `crowmark push <card> [--allow-secrets]` |
 | Drive a build yourself | Continue myself, Reopen session | — |
+| Get past a network block, login or refused tool | the card's Copy box, then Retry / Allow for this card | `sbx policy allow network <host>` (on your machine), `crowmark allow <card> '<rule>'` |
 | Drive a card's live session from your terminal | Open in terminal | `crowmark attach <card>` (Ctrl+] detaches) |
 | Claude Code in a sandbox, in your terminal | — | `crowmark start <ws> [--card id] [--crow n] [--agent n]` |
 | Stop a workspace's sandboxes (its cards wait) | Stop (Fleet) | `crowmark stop <ws>` |
@@ -237,7 +238,9 @@ The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
 - Terraform goes out only after a session you drove; a build that changed
   it stops and waits on you.
 - Agents can't run `git push` (denied in Claude Code) and get no Crowmark
-  token or URL. Git on your machine never reads a worktree they can write.
+  token or URL. A tool you allow for one card (`crowmark allow`) is
+  journaled; `git push` and terraform can't be allowed. Crowmark never
+  changes the sbx network policy: it shows the command for you to run. Git on your machine never reads a worktree they can write.
 - **Credential scan** (pattern-based: cloud and API keys, private keys,
   `.env`, tfstate…): plans are masked; a build that adds one stops in Needs
   you; a push whose history holds one is refused unless you confirm.

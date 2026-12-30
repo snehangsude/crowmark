@@ -64,6 +64,18 @@ Body `{"max_sandboxes": n}`, `n` 1–8. Returns `{"ok": true, "max_sandboxes": n
 crowmark.toml. Journaled as `workspace.max_sandboxes`. CLI:
 `crowmark set <ws> --max-sandboxes N`.
 
+## `POST /api/cm/tasks/{id}/allow`
+
+Body `{"rule": "WebFetch(domain:docs.rs)"}`: a tool, or `Tool(pattern)`.
+Adds it to the card's `--allowedTools` for its headless runs (journaled as
+`tool.allowed`). If the card is waiting on a refused tool, its build carries
+on (`continued: true`). 422 for a malformed rule, 409 for one covering
+`git push` or terraform/tofu/terragrunt (`info.hard_deny: true`) or when the
+refused tool itself is one of those. CLI: `crowmark allow <card> '<rule>'`.
+
+`POST /api/cm/tasks/{id}/retry` also continues a card stopped by a network
+block or a login (journaled as `block.retried`).
+
 ## Journal entries
 
 | Kind | Data |
@@ -72,3 +84,7 @@ crowmark.toml. Journaled as `workspace.max_sandboxes`. CLI:
 | `sandbox.create_failed` | `workspace`, `sandbox`, `n`, `error` |
 | `sandbox.idle_stopped` | `workspace`, `sandbox`, `idle_since`, `idle_seconds` |
 | `workspace.max_sandboxes` | `workspace`, `max_sandboxes`, `was` |
+| `question.asked` (block stops) | `source`: `network` (`host`, `origin`, `detail`, `approval`, `managed`, `commands`), `login` (`url`, `code`, `login_command`, `attach`) or `tool` (`tool`, `what`, `rule`, `allowable`, `why`, `command`) |
+| `tool.allowed` | `rule`, `continued` |
+| `block.retried` | `source`, `host` |
+| `session.network_blocked` | `host`, `origin`, `detail`, `approval`, `managed`, `commands`, `pane` |

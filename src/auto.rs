@@ -105,6 +105,30 @@ pub fn headless_brief(t: &Task, b: &Binding) -> String {
     p
 }
 
+/// What a builder is told about checks that failed (each one's command, exit and output).
+fn failed_checks_prompt(failing: &[String]) -> String {
+    format!("These checks failed (a check passes only when it exits 0). Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))
+}
+
+/// The failing checks a card stopped on: from its question, else its last checks.
+fn failing_checks(t: &Task) -> Vec<String> {
+    let from_question: Vec<String> = t.question.as_ref().and_then(|q| q.get("failing")).and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if !from_question.is_empty() {
+        return from_question;
+    }
+    t.checks.as_ref().and_then(|c| c.get("results")).and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|r| serde_json::from_value::<runner::CheckResult>(r.clone()).ok())
+        .filter(|r| !r.passed).map(|r| r.describe()).collect()
+}
+
+/// How long "Continue myself" waits for a running step's run to finish
+/// before stopping it: 2 minutes, or `CROWMARK_TAKEOVER_WAIT_SECS` (tests).
+pub fn take_over_wait() -> std::time::Duration {
+    let secs = std::env::var("CROWMARK_TAKEOVER_WAIT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
 fn auto_answer_prompt(plan: Option<&Plan>, q: &str) -> String {
     let mut p = String::from("You answer implementation questions for a coding agent, using only the approved plan and the code in this repository (read it with Read, Grep, Glob).\n\n");
     if let Some(plan) = plan {
@@ -388,13 +412,16 @@ impl App {
                 let now = self.fresh(&t.id).ok_or("task vanished")?;
                 let left = budget_left(&b, &now.spent, &now.extra_budget);
                 if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
-                    self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true,
-                        "prompt": format!("These checks failed (a check passes only when it exits 0). Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))}))?;
+                    self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true, "prompt": failed_checks_prompt(&failing)}))?;
                     return Ok(());
                 }
                 return self.ask(&t.id, "checks", "technical", &format!("{} of {} checks failed.", failing.len(), results.len()), json!({"failing": failing}));
             }
             check_summary = Some(summary);
+        }
+        // You asked to take over while the checks ran: open the session instead of reviewing.
+        if let Some(now) = self.fresh(&t.id).filter(|n| n.take_over && n.status == Status::Building) {
+            return self.take_over_now(&now).await;
         }
         // Review, in its own worktree, with its own model.
         let (rtree, head) = runner::review_tree(ws, &project, &tree, sandbox).await?;
@@ -455,15 +482,27 @@ impl App {
         if let Some(what) = budget_left(&b, &t.spent, &extra).exhausted() {
             return Err(ApiError::Conflict(format!("the budget's {what} are used up: add budget with your answer"), json!({"spent": t.spent})));
         }
-        if let Some(a) = add {
-            self.record(Some(id), "budget.extended", "you", json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})).map_err(ApiError::Internal)?;
-        }
-        self.record(Some(id), "question.answered", "you", json!({"text": text, "question": t.question})).map_err(ApiError::Internal)?;
         let prompt = match source.as_str() {
             "agent" => format!("The user answered your questions:\n\n{text}\n\nCarry on."),
+            // The checks ran outside the builder's conversation: it hasn't seen what failed.
+            "checks" => format!("{}\n\nNote from the user:\n\n{text}\n\nCarry on.", failed_checks_prompt(&failing_checks(&t))),
             _ => format!("Note from the user:\n\n{text}\n\nCarry on."),
         };
-        self.record(Some(id), "build.continue", "you", json!({"prompt": prompt})).map_err(ApiError::Internal)?;
+        let mut entries = Vec::new();
+        if let Some(a) = add {
+            entries.push(("budget.extended", "you", json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})));
+        }
+        entries.push(("question.answered", "you", json!({"text": text, "question": t.question})));
+        entries.push(("build.continue", "you", json!({"prompt": prompt})));
+        // Checked and journaled in one step: of answers racing each other (or
+        // a cancel, a take-over), one is taken; the others are told so.
+        let asked = t.question.clone();
+        self.record_if(Some(id), entries, |st| match st.tasks.get(id) {
+            Some(n) if n.status == Status::NeedsYou && n.question == asked => Ok(()),
+            Some(n) => Err(ApiError::Conflict(format!("task is {}: the question was answered or the card moved on meanwhile",
+                format!("{:?}", n.status).to_lowercase()), json!({}))),
+            None => Err(ApiError::NotFound(format!("no task {id}"))),
+        })?;
         self.wake.notify_one();
         Ok(())
     }
@@ -478,8 +517,18 @@ impl App {
         }
         match t.status {
             Status::Building if t.pane.is_none() => {
-                self.record(Some(id), "takeover.requested", "you", json!({"when": "after the current run and its sub-agents finish"})).map_err(ApiError::Internal)?;
-                Ok(json!({"ok": true, "pending": true}))
+                let wait = take_over_wait();
+                self.record_if(Some(id), vec![("takeover.requested", "you", json!({
+                    "when": "after the current run and its sub-agents finish", "wait_seconds": wait.as_secs(),
+                }))], |st| match st.tasks.get(id) {
+                    Some(n) if n.status == Status::Building && n.pane.is_none() && !n.take_over => Ok(()),
+                    Some(n) if n.take_over => Err(ApiError::Conflict("taking over is already asked for: the session opens when the run stops".into(), json!({}))),
+                    _ => Err(ApiError::Conflict("the build moved on meanwhile: look again".into(), json!({}))),
+                })?;
+                let me = self.clone();
+                let id = id.to_string();
+                tokio::spawn(async move { me.stop_for_take_over(&id, wait).await });
+                Ok(json!({"ok": true, "pending": true, "wait_seconds": wait.as_secs()}))
             }
             Status::NeedsYou | Status::Ready | Status::Approved => {
                 self.record(Some(id), "takeover.requested", "you", json!({})).map_err(ApiError::Internal)?;
@@ -488,6 +537,43 @@ impl App {
                 Ok(json!({"ok": true, "pending": false}))
             }
             s => Err(ApiError::Conflict(format!("task is {}; can't take over now", format!("{s:?}").to_lowercase()), json!({}))),
+        }
+    }
+
+    /// You asked to take over a running headless step: give its run (and
+    /// sub-agents) `wait` to finish; one still going then is stopped (killed
+    /// in the sandbox) and journaled, so the session opens without waiting
+    /// out a hung run. The step job opens the session once the run ends.
+    async fn stop_for_take_over(self: &Arc<Self>, id: &str, wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        let pending = |me: &Self| me.fresh(id).filter(|t| t.status == Status::Building && t.pane.is_none() && t.take_over);
+        while std::time::Instant::now() < deadline {
+            if pending(self).is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let Some(t) = pending(self) else { return };
+        let Some(run) = t.current_run.clone() else { return };
+        let flag = self.cancels.lock().unwrap().get(&run).cloned();
+        let killed = match flag {
+            Some(flag) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            // Not watched by this process: stop it inside the sandbox directly.
+            None => match self.sandbox_of(&t) {
+                Some(sb) => {
+                    let r = run.clone();
+                    tokio::task::spawn_blocking(move || headless::kill_in_sandbox(&sb, &r)).await.unwrap_or(false)
+                }
+                None => false,
+            },
+        };
+        if killed {
+            let _ = self.record(Some(id), "run.killed", "crowmark", json!({
+                "run_id": run, "reason": format!("taken over: the run didn't finish within {} s", wait.as_secs()),
+            }));
         }
     }
 

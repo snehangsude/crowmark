@@ -75,6 +75,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Bind the plan's hash to the card text it was written for, so an
+    /// approval of it is void once the card is edited (even if the new plan
+    /// reads the same).
+    pub fn for_card(mut self, title: &str, body: &str) -> Plan {
+        let mut b = Vec::new();
+        for part in [self.hash.as_str(), title, body] {
+            b.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            b.extend_from_slice(part.as_bytes());
+        }
+        self.hash = sha256_hex(&b);
+        self
+    }
+
     pub fn criteria_hash(&self) -> String {
         sha256_hex(self.checks.join("\n").as_bytes())
     }

@@ -198,7 +198,7 @@ pub fn project_repo(ws: &Workspace, project: &str) -> PathBuf {
 }
 
 /// Result of one plan check, run inside the sandbox in the task's worktree.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CheckResult {
     pub cmd: String,
     pub exit_code: i32,

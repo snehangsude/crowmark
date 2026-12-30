@@ -33,6 +33,9 @@ use crate::usage::{self, Sample};
 /// Why an approval was refused or withdrawn: you dragged the card out of To do.
 const MOVED_ON_BOARD: &str = "the card was moved on the board";
 
+/// Why an approval was refused: the card's text changed since it was planned.
+const EDITED: &str = "the card was edited since this plan was written: it's being planned again";
+
 /// Tests only: wait while `$CROWMARK_TEST_HOLD/<point>` exists (at most 30 s),
 /// so a test can put a board move in a race window.
 async fn test_hold(point: &str) {
@@ -126,6 +129,11 @@ impl App {
             sbx_error: Mutex::new(None),
             term: Terminals::default(),
         });
+        let weak = Arc::downgrade(&app);
+        let _ = app.board.0.guard.set(Box::new(move |id: &str, to: &str, actor: &str| match weak.upgrade() {
+            Some(app) => app.board_move_allowed(id, to, actor),
+            None => Ok(()),
+        }));
         app.recover()?;
         Ok(app)
     }
@@ -138,6 +146,26 @@ impl App {
         drop(st);
         let _ = self.live.send(json!({"kind": "journal", "entry": e}));
         Ok(e)
+    }
+
+    /// Compare-and-record: `check` looks at the state and the entries are
+    /// journaled (and applied) only if it says yes, all under the lock that
+    /// `record` takes, so two requests racing on one card can't both pass
+    /// the check (one answer, one approval, nothing after a cancel).
+    pub fn record_if(&self, task: Option<&str>, entries: Vec<(&str, &str, Value)>, check: impl FnOnce(&State) -> Result<(), ApiError>) -> Result<Vec<Entry>, ApiError> {
+        let mut st = self.state.lock().unwrap();
+        check(&st)?;
+        let mut out = Vec::new();
+        for (kind, actor, data) in entries {
+            let e = self.journal.append(task, kind, actor, data).map_err(ApiError::Internal)?;
+            st.apply(&e);
+            out.push(e);
+        }
+        drop(st);
+        for e in &out {
+            let _ = self.live.send(json!({"kind": "journal", "entry": e}));
+        }
+        Ok(out)
     }
 
     // ── workspaces and their agent sandboxes ─────────────────────────────
@@ -356,17 +384,26 @@ impl App {
                 }))?;
             }
             self.wake.notify_one();
-        } else if ev.kind == "moved" && ev.to.as_deref() == Some("done") && !ours {
-            // You dragged a build to done on the board: same as Mark done here.
+        } else if ev.kind == "moved" && ev.to.as_deref() == Some("done") && !ours && self.done_move_handled(&ev.task_id) {
             let status = self.state.lock().unwrap().active_for(&ev.task_id).map(|t| t.status);
-            if matches!(status, Some(Status::Ended | Status::Ready | Status::NeedsYou)) {
-                if let Err(e) = self.finish_with(&ev.task_id, "done", Some("moved to done on the board"), &actor, false).await {
-                    // Refused (terraform waiting for you): say why and put the card back.
-                    let why = match e { ApiError::Conflict(m, _) | ApiError::Bad(m) | ApiError::Internal(m) | ApiError::NotFound(m) => m };
-                    self.record(Some(&ev.task_id), "board.move_refused", "crowmark", json!({"to": "done", "reason": why}))?;
-                    let (me, id2) = (self.clone(), ev.task_id.clone());
-                    let _ = tokio::task::spawn_blocking(move || me.board.move_task(&id2, "in_progress")).await;
+            let refused = match status {
+                // You dragged a build to done on the board: same as Mark done here.
+                Some(Status::Ended | Status::Ready | Status::NeedsYou) => {
+                    match self.finish_with(&ev.task_id, "done", Some("moved to done on the board"), &actor, false).await {
+                        Ok(()) => None,
+                        // Refused (terraform waiting for you).
+                        Err(e) => Some((e.message().to_string(), "in_progress")),
+                    }
                 }
+                // Still being planned or built (a drag the board API didn't
+                // catch): the work goes on, the card goes back.
+                Some(s) => Some((still_working(s), if s == Status::Planning { "todo" } else { "in_progress" })),
+                None => None,
+            };
+            if let Some((why, back)) = refused {
+                self.record(Some(&ev.task_id), "board.move_refused", "crowmark", json!({"to": "done", "reason": why}))?;
+                let (me, id2) = (self.clone(), ev.task_id.clone());
+                let _ = tokio::task::spawn_blocking(move || me.board.move_task(&id2, back)).await;
             }
         } else if (out_of_todo && !ours) || ev.kind == "deleted" {
             // (A drag that raced an approval is approve()'s to settle: its
@@ -380,6 +417,32 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// A move to Done that `handle_event` settles itself (marks it done, or
+    /// refuses it); other cards moved there (queued, awaiting approval) are
+    /// moved out of To do like any other drag.
+    fn done_move_handled(&self, id: &str) -> bool {
+        let status = self.state.lock().unwrap().active_for(id).map(|t| t.status);
+        matches!(status, Some(Status::Ended | Status::Ready | Status::NeedsYou | Status::Planning | Status::Approved | Status::Building))
+    }
+
+    /// The board API asks before it moves a card (see `Board::guard`): a card
+    /// still being planned or built can't go to Done (the work goes on; the
+    /// card stays where it is). Refusals are journaled.
+    pub fn board_move_allowed(&self, id: &str, to: &str, actor: &str) -> Result<(), String> {
+        if to != "done" {
+            return Ok(());
+        }
+        let status = self.state.lock().unwrap().active_for(id).map(|t| t.status);
+        match status {
+            Some(s @ (Status::Planning | Status::Approved | Status::Building)) => {
+                let why = still_working(s);
+                let _ = self.record(Some(id), "board.move_refused", &format!("board:{actor}"), json!({"to": "done", "reason": why}));
+                Err(why)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The card's title or body changed on the board: journal it (`task.edited`;
@@ -518,6 +581,7 @@ impl App {
         }
 
         let prompt = plan_prompt(t);
+        let (title, body) = (t.title.clone(), t.body.clone());
         let d = &self.cfg.defaults;
         let t = &self.state.lock().unwrap().tasks.get(&t.id).cloned().unwrap_or_else(|| t.clone());
         let model = t.plan_model.clone().unwrap_or_else(|| d.models.plan.clone());
@@ -556,7 +620,7 @@ impl App {
             self.record(Some(&t.id), "secrets.found", "crowmark", json!({"where": "plan", "findings": found}))?;
             crate::secrets::redact(&raw)
         };
-        let plan = parse_plan(&text).map_err(|e| format!("the planner's reply isn't a valid plan: {e}"))?;
+        let plan = parse_plan(&text).map_err(|e| format!("the planner's reply isn't a valid plan: {e}"))?.for_card(&title, &body);
         self.record(Some(&t.id), "plan.ready", "crowmark", json!({
             "run_id": run_id, "plan": plan, "session_id": outcome.session_id,
             "base_sha": base_sha, "diff_base": diff_base, "cost_usd": outcome.cost_usd, "num_turns": outcome.num_turns, "model": model,
@@ -572,16 +636,20 @@ impl App {
     // ── user / master actions ───────────────────────────────────────────
 
     pub async fn cancel(self: &Arc<Self>, id: &str, actor: &str, reason: &str, move_card: bool) -> Result<(), String> {
-        let run = {
-            let st = self.state.lock().unwrap();
-            match st.active_for(id) {
-                Some(t) => t.current_run.clone(),
-                None => return Ok(()),
-            }
-        };
-        let before = self.state.lock().unwrap().tasks.get(id).cloned();
+        // Checked and journaled in one step: nothing (an approval, an answer)
+        // lands between the check and the cancel, and a second cancel is a no-op.
+        let mut before: Option<Task> = None;
+        let recorded = self.record_if(Some(id), vec![("task.cancelled", actor, json!({"reason": reason}))], |st| {
+            before = st.active_for(id).cloned();
+            before.as_ref().map(|_| ()).ok_or_else(|| ApiError::Conflict(String::new(), json!({})))
+        });
+        match recorded {
+            Ok(_) => {}
+            Err(ApiError::Conflict(..)) => return Ok(()),
+            Err(e) => return Err(e.message().to_string()),
+        }
+        let run = before.as_ref().and_then(|t| t.current_run.clone());
         let pane = before.as_ref().and_then(|t| t.pane.clone());
-        self.record(Some(id), "task.cancelled", actor, json!({"reason": reason}))?;
         if let Some(pane) = pane {
             self.term.stop(&pane).await;
         }
@@ -649,6 +717,9 @@ impl App {
         }
         let plan = t.plan.clone().ok_or_else(|| ApiError::Internal("awaiting approval without a plan".into()))?;
         let ws = self.workspace(t.workspace.as_deref().unwrap_or("")).ok_or_else(|| ApiError::Internal("workspace gone".into()))?;
+        if asked.task_id.as_deref().is_some_and(|b| b != id) {
+            return Err(ApiError::Bad(format!("the binding is for card {:?}, not {id}", asked.task_id.unwrap_or_default())));
+        }
         validate_budget(&asked.budget)?;
         validate_models(&asked.models)?;
 
@@ -695,19 +766,34 @@ impl App {
         if card.as_ref().map(|c| c.column.as_str()) != Some("todo") {
             return Err(ApiError::Conflict(MOVED_ON_BOARD.into(), json!({"column": card.map(|c| c.column)})));
         }
-        self.record(Some(id), "task.approved", "you", json!({"binding": binding, "digest": digest, "brief": brief})).map_err(ApiError::Internal)?;
-        // Someone else (a reject, a cancel, another approval) got there first: this approval didn't apply.
-        test_hold("approve-applied").await;
-        // (A headless build can already have started from it: still applied.)
-        let applied = self.state.lock().unwrap().tasks.get(id).map(|t| {
-            t.approval_digest.as_deref() == Some(digest.as_str()) && !t.status.is_terminal()
-                && !matches!(t.status, Status::Queued | Status::Blocked | Status::Planning | Status::AwaitingApproval)
-        }).unwrap_or(false);
-        if !applied {
-            let dragged = self.state.lock().unwrap().tasks.get(id).and_then(|t| t.note.clone()).as_deref() == Some("card moved out of todo on the board");
-            let why = if dragged { MOVED_ON_BOARD } else { "the plan changed while you approved it (rejected, cancelled or replanned): look again" };
-            return Err(ApiError::Conflict(why.into(), json!({})));
+        // Edited on the board since it was planned, and the dispatcher hasn't
+        // seen the edit yet: the plan is for the old text (it plans again).
+        if let Some(c) = &card {
+            if !t.same_text(&c.title, c.body.as_deref().unwrap_or("")) {
+                self.wake.notify_one();
+                return Err(ApiError::Conflict(EDITED.into(), json!({})));
+            }
         }
+        // Checked and journaled in one step: of approvals racing each other
+        // (or a reject, a cancel, an edit, a replan) exactly one is recorded.
+        let (plan_hash, planned_on) = (plan.hash.clone(), t.base_sha.clone());
+        let recorded = self.record_if(Some(id), vec![("task.approved", "you", json!({"binding": binding, "digest": digest, "brief": brief}))], |st| {
+            let now = st.tasks.get(id);
+            let waiting = now.is_some_and(|n| n.status == Status::AwaitingApproval
+                && n.plan.as_ref().map(|p| &p.hash) == Some(&plan_hash) && n.base_sha == planned_on);
+            if waiting {
+                return Ok(());
+            }
+            let why = match now {
+                Some(n) if n.note.as_deref() == Some("card moved out of todo on the board") => MOVED_ON_BOARD.to_string(),
+                Some(n) if n.approval_digest.is_some() && !n.status.is_terminal() && n.status != Status::AwaitingApproval =>
+                    format!("task is {}: it was approved already", format!("{:?}", n.status).to_lowercase()),
+                _ => "the plan changed while you approved it (rejected, cancelled, edited or replanned): look again".into(),
+            };
+            Err(ApiError::Conflict(why, json!({})))
+        });
+        test_hold("approve-applied").await;
+        recorded?;
         test_hold("approve-move").await;
         // Only out of To do: if you dragged it elsewhere since the check
         // above, the drag wins and the approval is withdrawn.
@@ -1026,6 +1112,9 @@ impl App {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ApproveRequest {
+    /// Optional; when sent it must be the card in the path.
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub plan_hash: String,
     pub base_sha: String,
     pub criteria_hash: String,
@@ -1094,6 +1183,16 @@ pub const CHECKS_RULE: &str = concat!(
     "- Exact count: `test \"$(grep -c 'X' f)\" -eq 1`.\n",
     "- No comments with the expected output (`# should print nothing`), and no commands that only print (`cat`, `ls`, `grep -n`, `echo`).\n",
 );
+
+/// Why a card that is still being planned or built can't be moved to Done.
+fn still_working(s: Status) -> String {
+    let what = match s {
+        Status::Planning => "being planned",
+        Status::Approved => "about to be built",
+        _ => "being built",
+    };
+    format!("the card is still {what}: cancel it, or wait until it's ready, before moving it to Done")
+}
 
 /// Why a card waits in a workspace whose sandboxes you stopped.
 pub const HELD: &str = "sandbox stopped: start it to continue";

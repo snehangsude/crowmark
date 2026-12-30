@@ -1401,7 +1401,7 @@
   document.addEventListener('drop', e => {
     const col = e.target.closest && e.target.closest('.lane'); if (!col) return; e.preventDefault(); col.classList.remove('drop');
     const cid = e.dataTransfer.getData('text/plain'); const c = S.cards.find(x => x.id === cid);
-    if (c && c.column !== col.dataset.col) call('PUT', '/api/tasks/' + encodeURIComponent(cid), { column: col.dataset.col }).then(() => refresh(true)).catch(err => toast(err.message));
+    if (c && c.column !== col.dataset.col) call('PUT', '/api/tasks/' + encodeURIComponent(cid), { column: col.dataset.col }).then(() => refresh(true)).catch(err => { toast(err.message); refresh(true); });
   });
   // Folding the side columns by hand holds until the window crosses a size step.
   const wcat = () => innerWidth <= 700 ? 0 : innerWidth < 960 ? 1 : innerWidth < 1180 ? 2 : innerWidth < 1360 ? 3 : 4;

@@ -25,11 +25,16 @@ pub struct Board {
     pub on_task_change: tokio::sync::Notify,
     /// Card changes for the UI's live stream.
     pub changes: tokio::sync::broadcast::Sender<Value>,
+    /// Asked before you move a card (card id, column, actor): Err(why) refuses
+    /// the move with 409. Set by the dispatcher (a card still building can't go to Done).
+    pub guard: std::sync::OnceLock<Guard>,
 }
+
+pub type Guard = Box<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
 
 impl Board {
     pub fn new(store: Store) -> Board {
-        Board { store, on_task_change: tokio::sync::Notify::new(), changes: tokio::sync::broadcast::channel(256).0 }
+        Board { store, on_task_change: tokio::sync::Notify::new(), changes: tokio::sync::broadcast::channel(256).0, guard: std::sync::OnceLock::new() }
     }
 
     /// A card changed (by you or the dispatcher).
@@ -119,6 +124,12 @@ async fn create_task(State(b): B, Json(body): Json<Value>) -> Res {
 
 async fn update_task(State(b): B, Path(id): Path<String>, Json(body): Json<Value>) -> Res {
     let data = task_fields(&b, &body, true)?;
+    if let (Some(col), Some(guard)) = (data.get("column").and_then(Value::as_str), b.guard.get()) {
+        let now = b.store.task(&id).map_err(db)?.ok_or_else(|| nf("card not found"))?;
+        if now["column"].as_str() != Some(col) {
+            guard(&id, col, "you").map_err(|why| E(StatusCode::CONFLICT, why))?;
+        }
+    }
     let t = b.store.update_task(&id, &data, "you").map_err(db)?.ok_or_else(|| nf("card not found"))?;
     b.touched();
     Ok(Json(t))

@@ -205,9 +205,19 @@ def planned_and_approved(title, mode, **over):
     return tid
 
 
+def feed_all():
+    """The whole journal (the feed gives at most 1000 entries a page)."""
+    out, since = [], 0
+    while True:
+        _, f = call("GET", f"/api/cm/feed?since={since}&limit=1000")
+        out += f["entries"]
+        if not f["entries"] or f["cursor"] == since:
+            return out
+        since = f["cursor"]
+
+
 def journal(tid):
-    _, f = call("GET", "/api/cm/feed?since=0&limit=5000")
-    return [e for e in f["entries"] if e.get("task_id") == tid]
+    return [e for e in feed_all() if e.get("task_id") == tid]
 
 
 def kinds(tid):
@@ -1350,7 +1360,7 @@ def main():
         # Pause is allowed; resuming is yours.
         code, body = call("POST", "/api/cm/master", {"question": "pause please"}, timeout=60)
         assert code == 200 and call("GET", "/api/cm/state")[1]["paused"] is True
-        feed = call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]
+        feed = feed_all()
         assert [e for e in feed if e["kind"] == "dispatch.paused"][-1]["actor"] == "master"
         assert call("POST", "/api/cm/dispatch/resume")[0] == 200
         code, body = call("POST", "/api/cm/master", {"question": "garble"}, timeout=60)
@@ -1472,7 +1482,7 @@ def main():
         st = lambda: call("GET", "/api/cm/state")[1]
         shop_ws = lambda: [w for w in st()["workspaces"] if w["id"] == "shop"][0]
         waiting = lambda tid: [x for x in st()["tasks"] if x["id"] == tid][0]
-        feed = lambda: call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]
+        feed = lambda: feed_all()
         shop = [p for p in call("GET", "/api/projects")[1] if p["name"] == "shop"][0]["id"]
         count = lambda sb, n: (sbx_state / f"claude_count-{sb}").write_text(str(n))
         def shop_card(title):
@@ -1673,7 +1683,7 @@ def main():
         assert code == 200 and set(body["stopped"]) == mine and "crow-e2e-1-1" in mine, body
         all_stopped = lambda: all(json.loads((sbx_state / "sandboxes.json").read_text())[n]["status"] == "stopped" for n in mine)
         assert all_stopped(), json.loads((sbx_state / "sandboxes.json").read_text())
-        assert "sandbox.stopped" in [e["kind"] for e in call("GET", "/api/cm/feed?since=0&limit=5000")[1]["entries"]]
+        assert "sandbox.stopped" in [e["kind"] for e in feed_all()]
         # Held: cards wait and nothing wakes the sandboxes.
         ws = lambda: [w for w in call("GET", "/api/cm/state")[1]["workspaces"] if w["id"] == "builds"][0]
         assert ws()["held"] is True

@@ -576,6 +576,134 @@ def main():
         assert code == 200
         status_is(tid, "ready")
 
+    def no_sbx_policy_calls():
+        rows = [json.loads(l) for l in (sbx_state / "calls.jsonl").read_text().splitlines()]
+        assert not [r for r in rows if "policy" in r], "Crowmark never changes the network policy itself"
+
+    def build_prompt(word, i=-1):
+        return (proj_root / "runs" / runs_log(word, "build")[i]["rid"] / "prompt.md").read_text()
+
+    @scenario
+    def network_block_stops_and_retries():
+        tid = planned_and_approved("[m][netblock] Add requests", "auto")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert (q["source"], q["text"], q["host"], q["origin"], q["managed"]) == ("network", "Network blocked: pypi.org", "pypi.org", "local policy", False), q
+        assert q["commands"] == ["sbx policy allow network pypi.org"] and q["approval"] is False, q
+        assert "default deny" in q["detail"], q
+        rid = runs_log("requests", "build")[-1]["rid"]
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "the run stopped, not left to its timeout")
+        assert "checks.finished" not in kinds(tid)
+        no_sbx_policy_calls()
+        assert call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "WebFetch"})[0] == 200, "allowing a tool doesn't continue a network stop"
+        assert task(tid)["status"] == "needs_you"
+        code, body = call("POST", f"/api/cm/tasks/{tid}/retry")
+        assert code == 200, body
+        status_is(tid, "ready")
+        assert "Network access to pypi.org was allowed; retry the step." in build_prompt("requests")
+        r = [e for e in journal(tid) if e["kind"] == "block.retried"]
+        assert len(r) == 1 and r[0]["data"] == {"source": "network", "host": "pypi.org"} and r[0]["actor"] == "you", r
+        assert call("POST", f"/api/cm/tasks/{tid}/retry")[0] == 409, "nothing to retry now"
+        no_sbx_policy_calls()
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def corporate_block_has_no_sbx_command():
+        tid = planned_and_approved("[m][netblock-corp] Call partner API", "assisted")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert (q["source"], q["host"], q["origin"], q["managed"], q["commands"]) == ("network", "example.com", "corporate policy", True, []), q
+        no_sbx_policy_calls()
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def login_stops_with_the_link():
+        tid = planned_and_approved("[m][login] Deploy preview", "auto")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert (q["source"], q["text"], q["url"], q["code"], q["attach"]) == ("login", "Login needed", "https://github.com/login/device", "7A2B-C3D4", f"crowmark attach {tid}"), q
+        rid = runs_log("preview", "build")[-1]["rid"]
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "the run stopped instead of waiting")
+        code, body = call("POST", f"/api/cm/tasks/{tid}/retry")
+        assert code == 200, body
+        status_is(tid, "ready")
+        assert "completed the login" in build_prompt("preview")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def refused_tool_allowed_for_the_card():
+        tid = planned_and_approved("[m][toolrefused] Read regex docs", "assisted")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        rule = "WebFetch(domain:docs.rs)"
+        assert (q["source"], q["text"], q["rule"], q["allowable"]) == ("tool", "Tool not allowed: WebFetch(https://docs.rs/regex/latest/regex/)", rule, True), q
+        assert q["command"] == f"crowmark allow {tid} '{rule}'", q
+        rid = runs_log("regex", "build")[-1]["rid"]
+        wait_for(lambda: (sbx_state / f"interrupted-{rid}").exists(), "the run stopped")
+        first = runs_log("regex", "build")[0]["argv"]
+        assert rule not in first
+        assert call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": rule}, token="not-the-token")[0] == 401
+        assert call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "Bash("})[0] == 422
+        assert call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "x", "extra": 1})[0] == 422
+        assert call("POST", "/api/cm/tasks/nope/allow", {"rule": rule})[0] == 404
+        for bad in ("Bash(git push:*)", "Bash", "Bash(terraform apply:*)", "Bash(git:*)"):
+            code, body = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": bad})
+            assert code == 409 and body["info"]["hard_deny"] is True, (bad, code, body)
+        assert task(tid)["status"] == "needs_you" and task(tid)["allowed_tools"] == []
+        # The CLI command the card shows.
+        r = subprocess.run([str(BIN), "allow", tid, rule, "--config", str(tmp / "crowmark.toml")], env=env(), capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and f"allowed {rule} for {tid}: its build carries on" in r.stdout, r.stdout + r.stderr
+        t = status_is(tid, "ready")
+        assert t["allowed_tools"] == [rule], t["allowed_tools"]
+        a = runs_log("regex", "build")[-1]["argv"]
+        i = a.index("--allowedTools")
+        assert a[i + 1:i + 3] == ["Bash,Read,Edit,MultiEdit,Write,Grep,Glob,Task,TodoWrite", rule], a
+        assert a[a.index("--disallowedTools") + 1:][:4] == ["Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)", "Bash(git push:*)"], "hard denies stay"
+        assert "The user allowed WebFetch(domain:docs.rs) for this card" in build_prompt("regex")
+        al = [e for e in journal(tid) if e["kind"] == "tool.allowed"]
+        assert len(al) == 1 and al[0]["data"] == {"rule": rule, "continued": True}, al
+        # Again (already allowed): fine, not journaled twice.
+        code, body = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": rule})
+        assert code == 200 and body["continued"] is False, body
+        assert len([e for e in journal(tid) if e["kind"] == "tool.allowed"]) == 1
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def hard_denied_tool_cant_be_allowed():
+        tid = planned_and_approved("[m][pushrefused] Ship it", "auto")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert (q["source"], q["allowable"], q["command"]) == ("tool", False, None), q
+        assert q["text"] == "Tool not allowed: Bash(git push origin HEAD)" and "never push" in q["why"], q
+        for rule in ("Bash(git push:*)", "WebFetch"):
+            code, body = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": rule})
+            assert code == 409 and body["info"]["hard_deny"] is True, (rule, body)
+        assert call("POST", f"/api/cm/tasks/{tid}/retry")[0] == 409
+        assert "tool.allowed" not in kinds(tid)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/takeover")
+        assert code == 200 and body["pending"] is False, body
+        t = status_is(tid, "building")
+        start = started_in(t["tree"])
+        assert "Bash(git push:*)" in start["claude"], "still denied in your session"
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+
+    @scenario
+    def manual_session_network_notice():
+        tid = planned_and_approved("[m][netblock] Manual pip", "manual")
+        t = status_is(tid, "building")
+        t = wait_for(lambda: (x := task(tid))["session_blocks"] and x, "the block noticed in the session", 20)
+        b = t["session_blocks"]
+        assert len(b) == 1 and b[0]["host"] == "pypi.org" and b[0]["commands"] == ["sbx policy allow network pypi.org"] and b[0]["pane"] == t["pane"], b
+        time.sleep(2.5)
+        assert len(task(tid)["session_blocks"]) == 1 and kinds(tid).count("session.network_blocked") == 1, "once per host"
+        assert task(tid)["status"] == "building", "you're driving: nothing stops"
+        no_sbx_policy_calls()
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
     @scenario
     def no_real_checks_no_auto():
         tid = card("[m][nochecks] Docs only")

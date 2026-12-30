@@ -17,6 +17,15 @@ Headless (-p): stream-json out, prompt on stdin.
     [nochecks] trivial checks · [leak] commits an AWS key and a .env ·
     [secretplan] quotes a key in the plan · [slowcheck] its check takes 4 s ·
     [slowreview] the first review hangs until stopped.
+  Blocks (each prints what the real thing prints, then hangs until stopped):
+    [netblock] pip hits sbx's "Blocked by network policy" for pypi.org (local
+    policy) until told the host was allowed · [netblock-corp] same for
+    example.com, blocked by corporate policy · [login] a script prints a
+    device login URL and code until told the login was done · [toolrefused]
+    WebFetch of docs.rs is refused until --allowedTools has
+    WebFetch(domain:docs.rs) · [pushrefused] `git push` is refused (always).
+    In an interactive session, [netblock] prints the sbx block for pypi.org
+    and a link (https://pypi.org/simple/requests/) after it starts.
   Every such run is logged to $FAKE_SBX_STATE/runs.log.
   The master agent's prompt: replies with a summary; asks to stop every card
   whose title has [stuck] or that looks stuck, and to pause when asked
@@ -130,6 +139,11 @@ def menu(lines, options):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+SBX_BLOCK = ("Blocked by network policy: domain pypi.org\n  rule:   \"default\" (domain, deny)\n  origin: local policy\n"
+             "  detail: no matching allow rule \u2014 blocked by default deny policy\n")
+SBX_CORP = ("Blocked by network policy: domain example.com\n  rule:   \"no-external\" (domain, deny)\n  origin: corporate policy\n"
+            "  detail: denied by your organisation's network rules\n")
+
 if "-p" not in argv:
     import subprocess
     cwd = os.getcwd()
@@ -156,6 +170,8 @@ if "-p" not in argv:
         (state / f"stubborn-{tree}.pid").write_text(str(os.getpid()))
     act = scene.get(sess_file.read_text() if sess_file and sess_file.is_file() else "", {})
     print(act["intro"].replace("{tree}", tree) if "intro" in act else f"FAKE CLAUDE in trees/{tree}", end="" if "intro" in act else "\n", flush=True)
+    if sess_file and sess_file.is_file() and "[netblock]" in sess_file.read_text():
+        print("$ pip install requests\r\nERROR: Could not install: https://pypi.org/simple/requests/\r\n" + SBX_BLOCK.replace("\n", "\r\n"), flush=True)
     if (state / "ask_choice").exists() and sys.stdin.isatty():
         colours = ["red", "green", "blue"]
         pick = menu(["Pick a colour"], colours)
@@ -301,6 +317,28 @@ if resume and (sessions / resume).exists():
     n = int(n_file.read_text()) + 1 if n_file.exists() else 1
     n_file.write_text(str(n))
     answered = "The user answered" in prompt or "Answers to your questions" in prompt or "Note from the user" in prompt
+    def blocked(name, inp, text, is_error=True):
+        """A tool call and what came back, as Claude Code streams them; then wait to be stopped."""
+        out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "tool_use", "id": f"toolu_{n}", "name": name, "input": inp}]}})
+        out({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": text, "is_error": is_error}]}})
+        hang(rid)
+        result(0, "Carried on without it.", sid)
+    if "[netblock]" in title and "Network access to pypi.org was allowed" not in prompt:
+        blocked("Bash", {"command": "pip install requests", "description": "Install requests"},
+                "WARNING: Retrying after connection broken by 'ProxyError('Cannot connect to proxy.', OSError('Tunnel connection failed: 403 Forbidden'))'\n"
+                "ERROR: 403 Client Error: Forbidden for url: https://pypi.org/simple/requests/\n" + SBX_BLOCK)
+    if "[netblock-corp]" in title and "Network access to example.com was allowed" not in prompt:
+        blocked("Bash", {"command": "curl -sS https://example.com/api"}, "HTTP/1.1 403 Forbidden\n\n" + SBX_CORP, is_error=False)
+    if "[login]" in title and "completed the login" not in prompt:
+        blocked("Bash", {"command": "./scripts/deploy.sh"},
+                "Deploying...\n! First copy your one-time code: 7A2B-C3D4\nOpen this URL in your browser to sign in: https://github.com/login/device\n"
+                "Waiting for authentication...\nCommand timed out after 2m 0s", is_error=True)
+    if "[toolrefused]" in title and "WebFetch(domain:docs.rs)" not in argv:
+        blocked("WebFetch", {"url": "https://docs.rs/regex/latest/regex/", "prompt": "How do named groups work?"},
+                "Claude requested permissions to use WebFetch, but you haven't granted it yet.")
+    if "[pushrefused]" in title:
+        blocked("Bash", {"command": "git push origin HEAD", "description": "Push the branch"},
+                "Permission to use Bash with command git push origin HEAD has been denied.")
     if "[hangbuild]" in title:
         hang(rid)
     if "[slowbuild]" in title:

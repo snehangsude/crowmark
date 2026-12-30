@@ -652,7 +652,7 @@ def main():
         t = status_is(tid, "building")
         t = forked_from(started_in(t["tree"]), tid, src)
         held = t["session_id"]
-        wait_for(lambda: f"resumed conversation {src} as {held}" in screen(), "take over resumed the build conversation")
+        wait_for(lambda: f"resumed conversation {src}" in screen() and f"forked as {held}" in screen(), "take over resumed the build conversation")
         assert convos(held), "the fork is on disk"
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
         status_is(tid, "ended")

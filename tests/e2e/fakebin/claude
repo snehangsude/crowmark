@@ -27,7 +27,8 @@ Conversations: like Claude Code, every run writes ${CLAUDE_CONFIG_DIR:-$HOME/.cl
   Interactive `--continue` only sees "cli" ones in this folder: none → "No conversation
   found to continue", exit 1. `--resume <id>` finds one in any folder (else "No conversation
   found with session ID: <id>", exit 1) and prints "resumed conversation <id>"; with
-  `--fork-session` it copies it to a new id (`--session-id`, or a random one) as "cli".
+  `--fork-session` it copies it to a new id (`--session-id`, or a random one) as "cli"
+  and prints "forked as <new id>".
   `--session-id <id>` alone starts that conversation. $FAKE_SBX_STATE/claude_exit_now,
   if it exists, holds a line an interactive claude prints before exiting 1 at once.
 Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
@@ -228,7 +229,9 @@ if "-p" not in argv:
     act = scene.get(sess_file.read_text() if sess_file and sess_file.is_file() else "", {})
     print(act["intro"].replace("{tree}", tree) if "intro" in act else f"FAKE CLAUDE in trees/{tree}", end="" if "intro" in act else "\n", flush=True)
     if resumed and "intro" not in act:
-        print(f"resumed conversation {resumed}" + (f" as {holds}" if holds != resumed else ""), flush=True)
+        print(f"resumed conversation {resumed}", flush=True)
+        if holds != resumed:
+            print(f"forked as {holds}", flush=True)
     if (state / "ask_choice").exists() and sys.stdin.isatty():
         colours = ["red", "green", "blue"]
         pick = menu(["Pick a colour"], colours)

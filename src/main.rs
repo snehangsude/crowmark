@@ -360,6 +360,8 @@ impl Client {
         let res = match body { Some(b) => req.send_json(b), None => req.call() };
         match res {
             Ok(r) => r.into_json().unwrap_or(Value::Null),
+            Err(ureq::Error::Status(401, _)) => die(&format!("Crowmark at {} refused the admin token {}: is it this server's? (`crowmark token show` on the server prints it)",
+                self.base, if auth::env_token("admin").is_some() { "from CROWMARK_ADMIN_TOKEN" } else { "in admin.token" })),
             Err(ureq::Error::Status(code, r)) => {
                 let v: Value = r.into_json().unwrap_or(Value::Null);
                 let detail = v["detail"].as_str().map(str::to_string).unwrap_or_else(|| format!("HTTP {code}"));

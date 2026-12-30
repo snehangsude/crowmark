@@ -21,9 +21,14 @@ pub struct Tokens {
     admin: String,
 }
 
+/// The shortest token the server accepts from the environment.
+pub const MIN_ENV_TOKEN: usize = 16;
+
 /// The token for a scope if the environment sets it (`CROWMARK_<SCOPE>_TOKEN`).
+/// Set means used: the CLI never falls back to the token file then (a wrong
+/// one fails, saying so), and the server refuses to start on a short one.
 pub fn env_token(scope: &str) -> Option<String> {
-    std::env::var(format!("CROWMARK_{}_TOKEN", scope.to_uppercase())).ok().map(|s| s.trim().to_string()).filter(|s| s.len() >= 16)
+    std::env::var(format!("CROWMARK_{}_TOKEN", scope.to_uppercase())).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub fn token_path(dir: &Path, scope: &str) -> PathBuf {
@@ -93,6 +98,9 @@ fn now_secs() -> u64 {
 
 impl Tokens {
     pub fn load(dir: &Path) -> Result<Tokens, String> {
+        if env_token("admin").is_some_and(|t| t.len() < MIN_ENV_TOKEN) {
+            return Err(format!("CROWMARK_ADMIN_TOKEN is set but shorter than {MIN_ENV_TOKEN} characters: use a longer one (or unset it to use admin.token)"));
+        }
         Ok(Tokens { dir: dir.to_path_buf(), admin: load_token(dir, "admin")? })
     }
 
@@ -170,15 +178,32 @@ fn valid_actor(s: &str) -> bool {
 /// adds more, e.g. behind your own reverse proxy, or a name you reach the
 /// Docker image by. Checked in the Docker image too: a published port is
 /// still reachable from a page in your browser.
+/// A request naming no Host (or an empty one) names neither, so it's refused too.
 pub fn host_allowed(host: Option<&str>) -> bool {
-    let Some(h) = host else { return true };
+    let Some(h) = host else { return false };
     // Anything but a plain host[:port] is refused, not guessed at.
     let Some(name) = host_name(h) else { return false };
     let name = name.to_ascii_lowercase();
     if name == "localhost" || name.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false) {
         return true;
     }
+    extra_host(&name)
+}
+
+/// A name `CROWMARK_ALLOWED_HOSTS` adds (lowercase).
+fn extra_host(name: &str) -> bool {
     std::env::var("CROWMARK_ALLOWED_HOSTS").unwrap_or_default().split(',').map(|s| s.trim().to_ascii_lowercase()).any(|a| !a.is_empty() && a == name)
+}
+
+/// The browser's Origin is this server's own: same scheme, host and port.
+/// Crowmark serves plain http, so `https://<host>` is another origin, unless
+/// the host is one `CROWMARK_ALLOWED_HOSTS` adds (a reverse proxy that
+/// serves Crowmark over https).
+fn same_origin(origin: &str, host: &str) -> bool {
+    if origin == format!("http://{host}") {
+        return true;
+    }
+    origin == format!("https://{host}") && host_name(host).is_some_and(|n| extra_host(&n.to_ascii_lowercase()))
 }
 
 /// The host part of a Host header value `host[:port]` (IPv6 in brackets), or
@@ -232,7 +257,7 @@ pub fn authenticate(tokens: &Tokens, r: &Req) -> AuthOutcome {
             }
             if !is_safe(r.method) || r.websocket {
                 let host = r.host.unwrap_or("");
-                let ok = r.origin.map(|o| o == format!("http://{host}") || o == format!("https://{host}")).unwrap_or(false);
+                let ok = r.origin.is_some_and(|o| same_origin(o, host));
                 if !ok {
                     return AuthOutcome::Forbidden("Origin missing or not this host");
                 }
@@ -248,7 +273,8 @@ mod tests {
 
     #[test]
     fn hosts() {
-        for ok in [None, Some("127.0.0.1:7878"), Some("localhost:7878"), Some("[::1]:7878"), Some("LOCALHOST")] { assert!(host_allowed(ok), "{ok:?}"); }
+        assert!(!host_allowed(None), "no Host names neither localhost nor a loopback address");
+        for ok in [Some("127.0.0.1:7878"), Some("localhost:7878"), Some("[::1]:7878"), Some("LOCALHOST")] { assert!(host_allowed(ok), "{ok:?}"); }
         for bad in [Some("evil.example:7878"), Some("127.0.0.1.evil.example"), Some("10.0.0.2:7878")] { assert!(!host_allowed(bad), "{bad:?}"); }
         // Not a plain host[:port]: refused, whatever part of it looks local.
         for bad in ["", "evil.example:1@127.0.0.1", "127.0.0.1:80@evil", "127.0.0.1 evil", "localhost:abc", "localhost:", "localhost:99999",
@@ -321,6 +347,10 @@ mod tests {
         assert!(matches!(authenticate(&t, &w), AuthOutcome::Forbidden(_)), "unsafe method needs Origin");
         w.origin = Some("http://evil.example");
         assert!(matches!(authenticate(&t, &w), AuthOutcome::Forbidden(_)));
+        w.origin = Some("https://127.0.0.1:7878");
+        assert!(matches!(authenticate(&t, &w), AuthOutcome::Forbidden(_)), "https is another origin: Crowmark serves http");
+        w.origin = Some("http://127.0.0.1:7879");
+        assert!(matches!(authenticate(&t, &w), AuthOutcome::Forbidden(_)), "another port");
         w.origin = Some("http://127.0.0.1:7878");
         assert!(matches!(authenticate(&t, &w), AuthOutcome::Ok(_)));
 

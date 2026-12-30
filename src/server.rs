@@ -81,7 +81,7 @@ fn header_str<'a>(h: &'a HeaderMap, name: header::HeaderName) -> Option<&'a str>
 }
 
 /// The Host header. One that isn't text, or more than one, comes back as a
-/// value `auth::host_allowed` refuses (not as no header, which it allows).
+/// value `auth::host_allowed` refuses, as it refuses none at all.
 fn host_header(h: &HeaderMap) -> Option<&str> {
     let mut all = h.get_all(header::HOST).iter();
     let first = all.next()?;

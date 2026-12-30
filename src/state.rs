@@ -88,8 +88,13 @@ pub struct Task {
     pub updated_at: String,
     /// Headless builds: what the current step is (build, checks, review, auto_answer).
     pub phase: Option<String>,
-    /// The build session to resume (starts as the planning session).
+    /// The card's conversation: what the next build run or session resumes
+    /// (starts as the planning session).
     pub session_id: Option<String>,
+    /// `session_id` was started by a headless run (`claude -p`): Claude Code
+    /// keeps those out of `/resume` and `--continue`, so a session opening it
+    /// forks it into an interactive one first (see `slot::sessions`).
+    pub session_headless: bool,
     /// What the next headless build run is told (the build brief, your answer, check failures…).
     pub next_prompt: Option<String>,
     /// Why it stopped for you: {source, kind, text}.
@@ -245,6 +250,7 @@ impl State {
                     updated_at: e.at.clone(),
                     phase: None,
                     session_id: None,
+                    session_headless: false,
                     next_prompt: None,
                     question: None,
                     spent: Spent::default(),
@@ -365,6 +371,7 @@ impl State {
                 t.approval = d.get("binding").and_then(|b| serde_json::from_value(b.clone()).ok());
                 t.approval_digest = s(d, "digest");
                 t.session_id = t.plan_session.clone();
+                t.session_headless = true;
                 t.next_prompt = s(d, "brief");
                 t.spent = Spent::default();
                 t.extra_budget = Spent::default();
@@ -387,7 +394,13 @@ impl State {
                     t.question = None;
                 }
                 t.exit_status = None;
-                t.note = None;
+                // The conversation the session holds (a fork, or a new one),
+                // and why it isn't the one it was meant to resume.
+                if let Some(sid) = s(d, "session_id") {
+                    t.session_id = Some(sid);
+                    t.session_headless = false;
+                }
+                t.note = s(d, "notice");
             }
             "step.started" => {
                 t.status = Status::Building;
@@ -405,6 +418,10 @@ impl State {
                 t.spent.dollars += d.get("dollars").and_then(Value::as_f64).unwrap_or(0.0);
                 if s(d, "phase").as_deref() == Some("build") {
                     if let Some(sid) = s(d, "session_id") {
+                        // Resuming keeps the id: the same id is the same conversation.
+                        if t.session_id.as_deref() != Some(sid.as_str()) {
+                            t.session_headless = true;
+                        }
                         t.session_id = Some(sid);
                     }
                     t.next_prompt = None;
@@ -638,6 +655,35 @@ mod tests {
         assert_eq!((t.status, t.title.as_str(), t.body.as_str()), (Status::Approved, "A4", "newest"));
         assert_eq!(t.late_edit, Some(json!({"title": "A5", "body": "late"})));
         assert!(t.same_text("A5", "late") && !t.same_text("A4", "newest"));
+    }
+
+    #[test]
+    fn the_cards_conversation() {
+        let mut es = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})),
+            e(2, Some("a"), "plan.ready", json!({"session_id": "plan"})),
+            e(3, Some("a"), "task.approved", json!({"digest": "d", "brief": "build it"})),
+            e(4, Some("a"), "step.started", json!({"phase": "build", "run_id": "b1"})),
+            e(5, Some("a"), "run.finished", json!({"phase": "build", "run_id": "b1", "session_id": "plan"})),
+        ];
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.session_id.as_deref(), t.session_headless), (Some("plan"), true), "the planning run's: headless");
+        // Taken over: the session forked it; that's the card's conversation now.
+        es.push(e(6, Some("a"), "build.started", json!({"pane": "p", "session_id": "fork"})));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.session_id.as_deref(), t.session_headless, t.note.clone()), (Some("fork"), false, None));
+        // A headless run resuming it keeps it (same id), still interactive.
+        es.push(e(7, Some("a"), "step.started", json!({"phase": "build", "run_id": "b2"})));
+        es.push(e(8, Some("a"), "run.finished", json!({"phase": "build", "run_id": "b2", "session_id": "fork"})));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.session_id.as_deref(), t.session_headless), (Some("fork"), false));
+        // One that couldn't resume it started another: headless again.
+        es.push(e(9, Some("a"), "run.finished", json!({"phase": "build", "run_id": "b3", "session_id": "other"})));
+        assert!(State::replay(&es).tasks["a"].session_headless);
+        // An older journal's session (no id) changes nothing; a notice shows on the card.
+        es.push(e(10, Some("a"), "build.started", json!({"pane": "p2", "notice": "not found"})));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.session_id.as_deref(), t.session_headless, t.note.as_deref()), (Some("other"), true, Some("not found")));
     }
 
     #[test]

@@ -197,7 +197,8 @@ address) with your admin token. `crowmark <command> --help` for the rest.
 **Modes.** *Manual*: you drive an interactive Claude Code session in the
 Running column, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
 and colours work; click it to type, click outside to leave). It ends when
-Crowmark stops; **Reopen session** continues it.
+Crowmark stops; **Reopen session** resumes the card's conversation (by id, so
+`/resume` inside Claude Code lists it too).
 *Assisted* (default): it builds alone and stops for every question.
 *Auto*: it also answers bounded technical questions (logged), and needs at
 least one real check in the plan. Product calls always come to you.

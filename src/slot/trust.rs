@@ -93,7 +93,7 @@ pub fn write_script(file: &str, sum: &str) -> String {
 
 /// Run `script` in a login shell, as the session's `bash -lc` does (so a
 /// CLAUDE_CONFIG_DIR set in a profile counts).
-fn login(script: &str) -> String {
+pub(crate) fn login(script: &str) -> String {
     format!("exec bash -lc {}", shell_quote(script))
 }
 

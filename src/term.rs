@@ -2,7 +2,7 @@
 //! ConPTY on Windows, openpty on macOS and Linux), so manual builds need no
 //! tmux and work the same everywhere. One session per manual build; the UI
 //! reads its screen and types into it. Sessions end when Crowmark stops
-//! (reopen the card to `--continue` where it left off).
+//! (reopen the card to resume its conversation).
 //!
 //! Killing the local process doesn't stop what it started inside a sandbox
 //! (`sbx exec`): a session can carry a cleanup that `stop` runs afterwards.
@@ -56,6 +56,9 @@ struct Session {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// None while running; Some(exit code) once it ended.
     ended: Mutex<Option<Option<i32>>>,
+    /// When it started, and how long it ran once it ended.
+    started: std::time::Instant,
+    ran: Mutex<Option<Duration>>,
     /// Run once by `stop`, after the local process is gone (blocking is fine).
     on_stop: Mutex<Option<Cleanup>>,
     // Keeps the terminal open (dropping the master closes it); resizes it.
@@ -119,6 +122,8 @@ impl Terminals {
             input: Mutex::new(writer),
             killer: Mutex::new(child.clone_killer()),
             ended: Mutex::new(None),
+            started: std::time::Instant::now(),
+            ran: Mutex::new(None),
             on_stop: Mutex::new(cleanup),
             master: Mutex::new(pair.master),
         });
@@ -144,6 +149,7 @@ impl Terminals {
         let s3 = s.clone();
         std::thread::spawn(move || {
             let code = child.wait().ok().map(|st| st.exit_code() as i32);
+            *s3.ran.lock().unwrap() = Some(s3.started.elapsed());
             // Let the last output land before anyone reads the final screen.
             std::thread::sleep(Duration::from_millis(100));
             let _p = s3.screen.lock().unwrap();
@@ -162,6 +168,13 @@ impl Terminals {
                 Some(status) => Pane::Dead { status },
             },
         }
+    }
+
+    /// How long the session ran (so far, if it's still running).
+    pub fn ran_for(&self, id: &str) -> Option<Duration> {
+        let s = self.get(id)?;
+        let ran = *s.ran.lock().unwrap();
+        Some(ran.unwrap_or_else(|| s.started.elapsed()))
     }
 
     /// The last `lines` lines (history included), as plain text.

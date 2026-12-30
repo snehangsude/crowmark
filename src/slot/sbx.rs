@@ -354,11 +354,15 @@ pub fn shell_quote(s: &str) -> String {
 
 /// The inner command for starting claude in a workspace subfolder (a worktree).
 /// `pidfile`: where the shell writes its pid (= claude's, after `exec`) so
-/// Crowmark can stop it inside the sandbox later.
-pub fn subdir_command(subdir: &str, passthrough: &[String], pidfile: Option<&str>) -> String {
+/// Crowmark can stop it inside the sandbox later. `banner`: a line printed
+/// in the terminal before claude starts.
+pub fn subdir_command(subdir: &str, passthrough: &[String], pidfile: Option<&str>, banner: Option<&str>) -> String {
     let mut inner = format!("cd {} && ", shell_quote(subdir));
     if let Some(pf) = pidfile {
         inner.push_str(&format!("echo $$ > {} && ", shell_quote(pf)));
+    }
+    if let Some(b) = banner {
+        inner.push_str(&format!("printf '%s\\n' {} && ", shell_quote(b)));
     }
     inner.push_str("exec claude");
     for a in passthrough {
@@ -369,12 +373,12 @@ pub fn subdir_command(subdir: &str, passthrough: &[String], pidfile: Option<&str
 }
 
 /// argv for an interactive claude in `subdir` (manual sessions use this too).
-pub fn subdir_argv(name: &str, subdir: &str, passthrough: &[String], pidfile: Option<&str>) -> Vec<String> {
-    vec![bin(), "exec".into(), "-it".into(), name.into(), "bash".into(), "-lc".into(), subdir_command(subdir, passthrough, pidfile)]
+pub fn subdir_argv(name: &str, subdir: &str, passthrough: &[String], pidfile: Option<&str>, banner: Option<&str>) -> Vec<String> {
+    vec![bin(), "exec".into(), "-it".into(), name.into(), "bash".into(), "-lc".into(), subdir_command(subdir, passthrough, pidfile, banner)]
 }
 
 pub fn run_in_subdir(name: &str, subdir: &str, passthrough: &[String]) -> i32 {
-    let a = subdir_argv(name, subdir, passthrough, None);
+    let a = subdir_argv(name, subdir, passthrough, None, None);
     Command::new(&a[0]).args(&a[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
 }
 
@@ -498,7 +502,8 @@ mod tests {
         let m = network_collision_message("p-1-1", Some(&["p-1-1-net".to_string()]));
         assert!(m.contains("docker network rm p-1-1-net") && m.contains("sbx rm p-1-1"));
         assert!(network_collision_message("p-1-1", None).contains("docker network ls | grep p-1-1"));
-        assert_eq!(subdir_command("trees/feat x", &["--resume".into(), "it's".into()], None), "cd 'trees/feat x' && exec claude --resume 'it'\"'\"'s'");
-        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/crowmark-run-s 1.pid")), "cd trees/a && echo $$ > '/tmp/crowmark-run-s 1.pid' && exec claude");
+        assert_eq!(subdir_command("trees/feat x", &["--resume".into(), "it's".into()], None, None), "cd 'trees/feat x' && exec claude --resume 'it'\"'\"'s'");
+        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/crowmark-run-s 1.pid"), None), "cd trees/a && echo $$ > '/tmp/crowmark-run-s 1.pid' && exec claude");
+        assert_eq!(subdir_command("trees/a", &[], None, Some("Crowmark: it's new")), "cd trees/a && printf '%s\\n' 'Crowmark: it'\"'\"'s new' && exec claude");
     }
 }

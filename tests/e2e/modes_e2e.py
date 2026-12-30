@@ -214,6 +214,19 @@ def kinds(tid):
     return [e["kind"] for e in journal(tid)]
 
 
+def build_session(tid):
+    """The conversation the card's last headless build run held."""
+    return [e["data"]["session_id"] for e in journal(tid) if e["kind"] == "run.finished" and e["data"].get("phase") == "build"][-1]
+
+
+def forked_from(start, tid, src):
+    """The session resumed conversation `src` by id, forked into the one the card now holds."""
+    t = task(tid)
+    assert start["claude"][:5] == ["--resume", src, "--fork-session", "--session-id", t["session_id"]], (start, t["session_id"])
+    assert t["session_id"] != src and "--continue" not in start["claude"]
+    return t
+
+
 def runs_log(title_word=None, kind=None):
     p = sbx_state / "runs.log"
     rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
@@ -537,7 +550,8 @@ def main():
         t = status_is(tid, "building")
         assert t["pane"], "a manual session is open"
         start = started_in(t["tree"])
-        assert start["tree"] == t["tree"] and start["claude"][:2] == ["--resume", t["session_id"]], start
+        assert start["tree"] == t["tree"]
+        forked_from(start, tid, build_session(tid))
         assert not any(a.startswith("Your plan was approved") for a in start["claude"]), "take over adds no brief"
         trusted_in_claude(t["tree"])
         assert "session.trusted" in kinds(tid)
@@ -736,10 +750,85 @@ def main():
         t = wait_for(lambda: (x := task(tid))["pane"] and x, "session opened after the run", 20)
         assert t["status"] == "building"
         start = started_in(t["tree"])
-        assert start["claude"][:2] == ["--resume", t["session_id"]], start
+        forked_from(start, tid, build_session(tid))
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
         status_is(tid, "ended")
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def reopen_resumes_the_cards_conversation():  # noqa: C901
+        """The real report: an assisted build ran headless and stopped for you;
+        you took over, left, and Reopen exited 1 within seconds ("No
+        conversation found to continue": `--continue` can't see `claude -p`
+        conversations). Every session resumes the card's conversation by id."""
+        home = sbx_state / "home-crow-e2e-1-1"
+        screen = lambda: call("GET", f"/api/cm/tasks/{tid}/screen")[1]["text"]
+        tid = planned_and_approved("[m][ask] Resumable", "assisted")
+        t = status_is(tid, "needs_you")
+        src = build_session(tid)
+        convos = lambda sid: list(home.glob(f".claude/projects/*/{sid}.jsonl"))
+        assert convos(src), "the headless build's conversation is on disk in the sandbox's HOME"
+        # What Reopen used to run finds nothing after headless runs, as in Claude Code.
+        crow = json.loads((sbx_state / "sandboxes.json").read_text())["crow-e2e-1-1"]["workspace"]
+        wt = Path(crow) / "trees" / t["tree"]
+        r = subprocess.run([str(HERE / "fakebin" / "claude"), "--continue"], cwd=wt, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=dict(os.environ, HOME=str(home), FAKE_SBX_STATE=tempfile.mkdtemp(dir=tmp)))
+        assert r.returncode == 1 and "No conversation found to continue" in r.stdout, (r.returncode, r.stdout, r.stderr)
+
+        # Take over: resumes the build conversation by id, forked so /resume lists it.
+        assert call("POST", f"/api/cm/tasks/{tid}/takeover")[0] == 200
+        t = status_is(tid, "building")
+        t = forked_from(started_in(t["tree"]), tid, src)
+        held = t["session_id"]
+        wait_for(lambda: f"resumed conversation {src}" in screen() and f"forked as {held}" in screen(), "take over resumed the build conversation")
+        assert convos(held), "the fork is on disk"
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+
+        # Reopen: the same conversation, by id, no fork, no brief.
+        n = len((sbx_state / "starts.log").read_text().splitlines())
+        assert call("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
+        t = status_is(tid, "building")
+        wait_for(lambda: len((sbx_state / "starts.log").read_text().splitlines()) > n, "reopened")
+        start = started_in(t["tree"])
+        assert start["claude"] == ["--resume", held, "--model", start["claude"][3], "--disallowedTools", "Bash(git push:*)"], start
+        assert t["session_id"] == held and t["note"] is None, t
+        wait_for(lambda: f"resumed conversation {held}" in screen(), "reopen resumed it")
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+
+        # The conversation is gone (a reset sandbox): a fresh, briefed session that says so.
+        for f in home.glob(f".claude/projects/*/{held}.jsonl"):
+            f.unlink()
+        n = len((sbx_state / "starts.log").read_text().splitlines())
+        assert call("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
+        t = status_is(tid, "building")
+        wait_for(lambda: len((sbx_state / "starts.log").read_text().splitlines()) > n, "reopened fresh")
+        claude = started_in(t["tree"])["claude"]
+        assert "--resume" not in claude and "--continue" not in claude, claude
+        assert claude[:2] == ["--session-id", t["session_id"]] and t["session_id"] != held, (claude, t["session_id"])
+        brief = claude[-1]
+        assert brief.startswith("Crowmark couldn't find") and "Card: [m][ask] Resumable" in brief and "- bash check.sh" in brief, brief
+        assert "Crowmark stopped for the user" not in brief, "it was answered by taking over"
+        assert "wasn't found" in t["note"] and held in t["note"], t["note"]
+        started = [e for e in journal(tid) if e["kind"] == "build.started"][-1]["data"]
+        assert started["session_missing"] == held and started["resumed"] is None, started
+        wait_for(lambda: "Crowmark: The card's earlier conversation" in screen(), "the notice in the terminal")
+        assert convos(t["session_id"]), "the new conversation is on disk: the next Reopen resumes it"
+        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        status_is(tid, "ended")
+
+        # Claude exits at once with an error: its last line is the reason on the card.
+        (sbx_state / "claude_exit_now").write_text("Error: Claude Code needs to log in again")
+        try:
+            assert call("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
+            t = wait_for(lambda: (x := task(tid))["status"] == "ended" and x["build_sessions"] == 4 and x, "quick exit noticed")
+        finally:
+            (sbx_state / "claude_exit_now").unlink()
+        assert t["note"] == "Claude exited: Error: Claude Code needs to log in again (status 1)", t["note"]
+        ended = [e for e in journal(tid) if e["kind"] == "build.ended"][-1]["data"]
+        assert ended["exit_status"] == 1 and ended["screen_tail"][-1] == "Error: Claude Code needs to log in again", ended
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
 
     @scenario
     def restart_mid_build_recovers():

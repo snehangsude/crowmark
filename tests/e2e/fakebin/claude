@@ -31,6 +31,15 @@ Headless (-p): stream-json out, prompt on stdin.
   whose title has [stuck] or that looks stuck, and to pause when asked
   "pause"; "approve" asks for a forbidden action; "garble" replies non-JSON.
   Other prompts: SLEEP → hang, FAIL → exit 3, else echo the first line + cwd.
+Conversations: like Claude Code, every run writes ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/
+  <cwd slug>/<id>.jsonl, entrypoint "sdk-cli" for -p runs, "cli" for interactive ones.
+  Interactive `--continue` only sees "cli" ones in this folder: none → "No conversation
+  found to continue", exit 1. `--resume <id>` finds one in any folder (else "No conversation
+  found with session ID: <id>", exit 1) and prints "resumed conversation <id>"; with
+  `--fork-session` it copies it to a new id (`--session-id`, or a random one) as "cli"
+  and prints "forked as <new id>".
+  `--session-id <id>` alone starts that conversation. $FAKE_SBX_STATE/claude_exit_now,
+  if it exists, holds a line an interactive claude prints before exiting 1 at once.
 Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
   `/exit` → 0, `/fail` → 3. Like Claude Code, it first asks "Trust this repository?"
   (❯ No, exit / Yes, I trust this repository; arrow keys + Enter, Esc cancels) unless
@@ -46,7 +55,7 @@ $FAKE_SCENE (optional, for the docs screenshots): a JSON file of card title →
   that card's plan, what its build writes and commits, and what its
   interactive session prints (intro at start, reply to each line).
 """
-import glob, json, os, re, signal, sys, time
+import glob, json, os, re, signal, sys, time, uuid
 from pathlib import Path
 
 state = Path(os.environ.get("FAKE_SBX_STATE", "/tmp"))
@@ -76,6 +85,41 @@ def run_id():
 
 def config_file():
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("HOME", "/tmp")) / ".claude.json"
+
+
+def projects_dir():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path(os.environ.get("HOME", "/tmp")) / ".claude") / "projects"
+
+
+def convo_file(sid, cwd=None):
+    """Where conversation `sid` started in `cwd` is kept (Claude Code's layout)."""
+    return projects_dir() / re.sub(r"[^A-Za-z0-9]", "-", cwd or os.getcwd()) / f"{sid}.jsonl"
+
+
+def find_convo(sid):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid or ""):
+        return None
+    hits = [Path(f) for f in glob.glob(str(projects_dir() / "*" / f"{sid}.jsonl")) if os.path.getsize(f) > 0]
+    return hits[0] if hits else None
+
+
+def record_convo(sid, entrypoint, text):
+    """Append a turn to conversation `sid` (where it is, else here)."""
+    f = find_convo(sid) or convo_file(sid)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with f.open("a") as fh:
+        fh.write(json.dumps({"type": "user", "sessionId": sid, "entrypoint": entrypoint, "cwd": os.getcwd(), "message": {"content": text}}) + "\n")
+
+
+def first_entrypoint(f):
+    for l in f.read_text().splitlines():
+        try:
+            e = json.loads(l).get("entrypoint")
+        except ValueError:
+            continue
+        if e:
+            return e
+    return None
 
 
 def main_clone(cwd):
@@ -161,7 +205,35 @@ if "-p" not in argv:
         f.write_text(json.dumps(cfg, indent=2))
     with (state / "starts.log").open("a") as fh:
         fh.write(json.dumps({"tree": tree, "claude": argv}) + "\n")
+    quit_now = state / "claude_exit_now"
+    if quit_now.exists():
+        print(quit_now.read_text().strip(), flush=True)
+        sys.exit(1)
     resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+    wanted = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None
+    if "--continue" in argv:
+        here = sorted((f for f in convo_file("x").parent.glob("*.jsonl") if first_entrypoint(f) == "cli"), key=lambda f: f.stat().st_mtime)
+        if not here:
+            print("No conversation found to continue", flush=True)
+            sys.exit(1)
+        resumed = here[-1].stem
+    holds = wanted or str(uuid.uuid4())
+    if resumed:
+        src = find_convo(resumed)
+        if src is None:
+            print(f"No conversation found with session ID: {resumed}", flush=True)
+            sys.exit(1)
+        if "--fork-session" in argv:
+            dst = convo_file(holds)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text("".join(json.dumps(dict(json.loads(l), sessionId=holds, entrypoint="cli")) + "\n" for l in src.read_text().splitlines() if l.strip()))
+            if (state / "sessions" / resumed).is_file():
+                (state / "sessions" / holds).write_text((state / "sessions" / resumed).read_text())
+        else:
+            holds = resumed
+        with (state / "convos.log").open("a") as fh:
+            fh.write(json.dumps({"tree": tree, "resumed": resumed, "holds": holds, "forked": "--fork-session" in argv}) + "\n")
+    record_convo(holds, "cli", argv[-1] if argv and not argv[-1].startswith("-") and argv[-1] != resumed else "(interactive)")
     sess_file = state / "sessions" / resumed if resumed else None
     stubborn = bool(sess_file and sess_file.is_file() and "[stubborn]" in sess_file.read_text())
     if stubborn:
@@ -170,6 +242,10 @@ if "-p" not in argv:
         (state / f"stubborn-{tree}.pid").write_text(str(os.getpid()))
     act = scene.get(sess_file.read_text() if sess_file and sess_file.is_file() else "", {})
     print(act["intro"].replace("{tree}", tree) if "intro" in act else f"FAKE CLAUDE in trees/{tree}", end="" if "intro" in act else "\n", flush=True)
+    if resumed and "intro" not in act:
+        print(f"resumed conversation {resumed}", flush=True)
+        if holds != resumed:
+            print(f"forked as {holds}", flush=True)
     if sess_file and sess_file.is_file() and "[netblock]" in sess_file.read_text():
         print("$ pip install requests\r\nERROR: Could not install: https://pypi.org/simple/requests/\r\n" + SBX_BLOCK.replace("\n", "\r\n"), flush=True)
     if (state / "ask_choice").exists() and sys.stdin.isatty():
@@ -209,6 +285,7 @@ def log_run(kind, title, rid):
 
 
 def result(code, text, sid, is_error=False, turns=4, cost=0.12, subtype=None):
+    record_convo(sid, "sdk-cli", prompt[:200])
     out({"type": "result", "subtype": subtype or ("error" if is_error else "success"), "is_error": is_error,
          "result": text, "num_turns": turns, "total_cost_usd": cost, "session_id": sid})
     sys.exit(code)
@@ -253,6 +330,7 @@ if "# Task\n" in prompt:
     sid = f"sess-{rid}"
     title = prompt.split("# Task\n", 1)[1].split("\n", 1)[0]
     (sessions / sid).write_text(title)
+    record_convo(sid, "sdk-cli", prompt[:200])
     out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
 
     def finish(code, text, is_error=False):
@@ -311,6 +389,7 @@ if resume and (sessions / resume).exists():
     sid = resume
     title = (sessions / sid).read_text()
     log_run("build", title, rid)
+    record_convo(sid, "sdk-cli", prompt[:200])
     out({"type": "system", "subtype": "init", "session_id": sid, "args": argv, "cwd": os.getcwd()})
     out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": f"Working on: {title}"}, {"type": "tool_use", "name": "Edit", "input": {"file": "src/feature.txt"}}]}})
     n_file = sessions / f"{sid}.n"
@@ -383,6 +462,7 @@ if resume and (sessions / resume).exists():
     subprocess.run(["git", "-c", "user.email=agent@example.invalid", "-c", "user.name=agent", "commit", "-qm", f"build run {n}"], capture_output=True)
     result(0, "Done: implemented it and committed.", sid, turns=6, cost=0.3)
 
+record_convo(sid, "sdk-cli", prompt[:200])
 out({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd(), "args": argv})
 first = prompt.strip().splitlines()[0] if prompt.strip() else ""
 out({"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": f"got: {first} in {os.path.basename(os.getcwd())}"}, {"type": "tool_use", "name": "Read"}]}})

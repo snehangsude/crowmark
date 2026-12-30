@@ -31,6 +31,64 @@ pub enum Start {
     TakeOver,
 }
 
+/// The conversation a session holds, decided like Reopen does: the card's
+/// conversation resumed by id; one a headless run (or a session still
+/// running) holds is forked into a new interactive one; if it's gone from
+/// the sandbox, a fresh session with a new id.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Conversation {
+    pub resume: Option<String>,
+    pub fork: bool,
+    /// The id given to a fork or a fresh session.
+    pub new_id: Option<String>,
+    /// The conversation that should have been resumed but isn't in the sandbox.
+    pub missing: Option<String>,
+}
+
+impl Conversation {
+    /// `source` checked in the sandbox: Some(true) there, Some(false) gone, None couldn't tell (resume anyway).
+    pub fn decide(source: Option<String>, found: Option<bool>, fork_it: bool) -> Conversation {
+        let missing = source.clone().filter(|_| found == Some(false));
+        let resume = source.filter(|_| missing.is_none());
+        let fork = resume.is_some() && fork_it;
+        let new_id = (resume.is_none() || fork).then(crate::slot::sessions::new_id);
+        Conversation { resume, fork, new_id, missing }
+    }
+
+    /// claude's arguments for it.
+    pub fn args(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(s) = &self.resume {
+            v.extend(["--resume".into(), s.clone()]);
+            if self.fork {
+                v.push("--fork-session".into());
+            }
+        }
+        if let Some(id) = &self.new_id {
+            v.extend(["--session-id".into(), id.clone()]);
+        }
+        v
+    }
+
+    /// The id the session holds.
+    pub fn session_id(&self) -> Option<String> {
+        self.new_id.clone().or(self.resume.clone())
+    }
+
+    pub fn notice(&self) -> Option<String> {
+        self.missing.as_ref().map(|id| format!(
+            "The card's earlier conversation ({id}) wasn't found in the sandbox: this is a fresh Claude Code session, briefed from the card."))
+    }
+}
+
+/// The card's latest conversation, and whether a headless run holds it.
+fn card_conversation(t: &Task) -> (Option<String>, bool) {
+    match &t.session_id {
+        Some(s) => (Some(s.clone()), t.session_headless),
+        None => (t.plan_session.clone(), true),
+    }
+}
+
 impl App {
     /// Start manual sessions for approved tasks, as admission allows.
     pub async fn schedule_builds(self: &Arc<Self>) {
@@ -74,47 +132,20 @@ impl App {
         // conversations `claude -p` started: see `slot::sessions`).
         let (source, headless) = match start {
             Start::New => (t.plan_session.clone(), true),
-            _ => match &t.session_id {
-                Some(s) => (Some(s.clone()), t.session_headless),
-                None => (t.plan_session.clone(), true),
-            },
+            _ => card_conversation(t),
         };
-        let mut missing = None;
-        if let Some(s) = &source {
-            let (sb, id) = (sandbox.clone(), s.clone());
-            match tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id)).await.unwrap_or_else(|e| Err(e.to_string())) {
-                Ok(true) => {}
-                Ok(false) => missing = Some(s.clone()),
-                // Can't tell: resume anyway (Claude Code says so if it isn't there).
-                Err(e) => { let _ = self.record(Some(&t.id), "session.check_failed", "crowmark", json!({"session": s, "error": e})); }
-            }
-        }
-        let resume = source.clone().filter(|_| missing.is_none());
-        // A headless conversation is forked into an interactive one, which
-        // `/resume` lists; a new one gets its id from here. Either way
-        // Crowmark knows the id the session holds.
-        let fork = resume.is_some() && headless;
-        let new_id = (resume.is_none() || fork).then(crate::slot::sessions::new_id);
-        let mut claude: Vec<String> = Vec::new();
-        if let Some(s) = &resume {
-            claude.extend(["--resume".into(), s.clone()]);
-            if fork {
-                claude.push("--fork-session".into());
-            }
-        }
-        if let Some(id) = &new_id {
-            claude.extend(["--session-id".into(), id.clone()]);
-        }
+        let conv = self.conversation(t, &sandbox, source, headless).await;
+        let mut claude = conv.args();
         claude.extend(["--model".into(), binding.models.build.clone()]);
         // Agents don't push; Crowmark does (Push branch), after a credential scan.
         claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
         if start == Start::New {
-            claude.push(build_prompt(t, &binding, resume.is_some()));
-        } else if resume.is_none() {
-            claude.push(recovery_prompt(t, missing.is_some()));
+            claude.push(build_prompt(t, &binding, conv.resume.is_some()));
+        } else if conv.resume.is_none() {
+            claude.push(recovery_prompt(t, conv.missing.is_some()));
         }
-        let notice = missing.as_ref().map(|id| format!(
-            "The card's earlier conversation ({id}) wasn't found in the sandbox: this is a fresh Claude Code session, briefed from the card."));
+        let notice = conv.notice();
+        let (resume, fork, new_id, missing) = (conv.resume.clone(), conv.fork, conv.new_id.clone(), conv.missing.clone());
         // Claude in the card's worktree, inside its sandbox (cwd: the crow folder the sandbox mounts).
         // It records its pid inside the sandbox: stopping the local `sbx exec`
         // doesn't stop Claude there, so stopping the session kills that pid too.
@@ -137,6 +168,62 @@ impl App {
             tokio::spawn(async move { me.auto_open_terminal(&id).await });
         }
         Ok(true)
+    }
+
+    /// Look for `source` in the sandbox and decide the conversation (see [`Conversation`]).
+    pub(crate) async fn conversation(&self, t: &Task, sandbox: &str, source: Option<String>, fork_it: bool) -> Conversation {
+        let mut found = None;
+        if let Some(s) = &source {
+            let (sb, id) = (sandbox.to_string(), s.clone());
+            match tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(f) => found = Some(f),
+                // Can't tell: resume anyway (Claude Code says so if it isn't there).
+                Err(e) => { let _ = self.record(Some(&t.id), "session.check_failed", "crowmark", json!({"session": s, "error": e})); }
+            }
+        }
+        Conversation::decide(source, found, fork_it)
+    }
+
+    /// `crowmark start --card`: Claude Code in the card's worktree, in your
+    /// own terminal. The conversation is chosen as Reopen chooses it; while
+    /// the card's build or session is running it's forked (that run keeps
+    /// the original), and the session isn't made the card's. Otherwise a
+    /// fork or fresh session becomes the card's conversation (journaled), so
+    /// the next session resumes it instead of forking again.
+    pub async fn terminal_session(&self, id: &str, sandbox: Option<&str>) -> Result<Value, ApiError> {
+        let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+        let tree = t.tree.clone().ok_or_else(|| ApiError::Conflict("that card has no worktree yet (it's planned first)".into(), json!({})))?;
+        self.workspace(t.workspace.as_deref().unwrap_or("")).ok_or_else(|| ApiError::Conflict("that card's workspace was removed".into(), json!({})))?;
+        let sandbox = match sandbox {
+            // Another agent sandbox of the crow (`--agent`): one Crowmark knows.
+            Some(sb) => {
+                let known = self.workspaces().iter().any(|w| self.agents_of(w).iter().any(|a| a.sandbox == sb));
+                if !known {
+                    return Err(ApiError::Bad(format!("{sb:?} isn't an agent sandbox of a project")));
+                }
+                sb.to_string()
+            }
+            None => self.sandbox_of(&t).ok_or_else(|| ApiError::Conflict("no sandbox for this card".into(), json!({})))?,
+        };
+        let in_use = t.status == Status::Building;
+        let (source, headless) = card_conversation(&t);
+        let conv = self.conversation(&t, &sandbox, source, headless || in_use).await;
+        let mut claude = conv.args();
+        if let Some(b) = &t.approval {
+            claude.extend(["--model".into(), b.models.build.clone()]);
+        }
+        // Agents don't push; Crowmark does.
+        claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
+        if conv.resume.is_none() {
+            claude.push(recovery_prompt(&t, conv.missing.is_some()));
+        }
+        let adopted = conv.new_id.is_some() && !in_use;
+        self.record(Some(id), "session.terminal", "you", json!({
+            "sandbox": sandbox, "tree": tree, "session_id": conv.session_id(), "resumed": conv.resume, "forked": conv.fork,
+            "session_missing": conv.missing, "notice": conv.notice(), "adopted": adopted,
+        })).map_err(ApiError::Internal)?;
+        Ok(json!({"sandbox": sandbox, "tree": tree, "subdir": format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)),
+                  "claude": claude, "session_id": conv.session_id(), "notice": conv.notice(), "adopted": adopted}))
     }
 
     /// Mark the card's worktree and its clone trusted in Claude Code inside
@@ -457,6 +544,26 @@ pub fn last_lines(text: &str, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_conversation() {
+        let s = |x: &str| Some(x.to_string());
+        // Interactive and on disk: resumed as it is.
+        let c = Conversation::decide(s("a"), Some(true), false);
+        assert_eq!((c.args(), c.session_id(), c.notice()), (vec!["--resume".to_string(), "a".into()], s("a"), None));
+        // Headless (or in use): forked once, under a new id.
+        let c = Conversation::decide(s("a"), Some(true), true);
+        let id = c.new_id.clone().unwrap();
+        assert_eq!(c.args(), ["--resume", "a", "--fork-session", "--session-id", id.as_str()]);
+        assert_eq!(c.session_id().as_deref(), Some(id.as_str()));
+        // Couldn't tell: resumed anyway.
+        assert_eq!(Conversation::decide(s("a"), None, false).resume, s("a"));
+        // Gone: a fresh session that says so; none at all: fresh, no notice.
+        let c = Conversation::decide(s("a"), Some(false), true);
+        assert!(c.resume.is_none() && !c.fork && c.missing == s("a") && c.args()[0] == "--session-id" && c.notice().unwrap().contains("(a) wasn't found"));
+        let c = Conversation::decide(None, None, true);
+        assert!(c.resume.is_none() && c.missing.is_none() && c.new_id.is_some() && c.notice().is_none());
+    }
 
     #[test]
     fn screen_tail() {

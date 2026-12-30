@@ -671,6 +671,7 @@
       case 'step.resumed': return ev('\u21bb', `<div class="t2">Resumed after a restart${d.phase ? ` \u00b7 ${E(d.phase)}` : ''}</div>`, at);
       case 'session.killed': return ev('\u25a0', '<div class="t2">Session stopped</div>', at);
       case 'session.terminal_opened': return ev('$', '<div class="t2">Opened in your terminal</div>', at);
+      case 'session.terminal': return ev('$', `<div class="t2">Session in your terminal (crowmark start)${d.session_missing ? ': fresh, the earlier conversation was gone' : d.forked ? ': forked' : ''}</div>`, at);
       case 'takeover.requested': return ev('\u21b3', '<div>You chose to continue yourself</div>', at);
       case 'task.ready': return ev('\u2713', '<div>Ready</div>', at, '', 'okc');
       case 'branch.pushed': return ev('\u2191', '<div>Sent to your repo</div>', at, '', 'okc');

@@ -78,7 +78,8 @@ enum Cmd {
         #[arg(long)]
         stat: bool,
     },
-    /// Open Claude Code in a sandbox in this terminal: a card's worktree, or the workspace.
+    /// Open Claude Code in a sandbox in this terminal: a card's worktree (on
+    /// its conversation, chosen as Reopen chooses it), or the workspace.
     Start {
         workspace: Option<String>,
         #[arg(long)]
@@ -444,19 +445,26 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Opti
     };
     let dir = slot::paths::crow_dir(&root, crow_n);
     std::env::set_current_dir(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
-    eprintln!("crowmark: opening {sandbox}{}", tree.as_ref().map(|t| format!(" in trees/{t}")).unwrap_or_default());
-    // Agents don't push; Crowmark does.
-    let no_push = vec!["--disallowedTools".to_string(), "Bash(git push:*)".to_string()];
-    if let Some(t) = &tree {
-        // Crowmark made this worktree (and its clone): don't open on Claude Code's trust dialog.
-        if let Err(e) = slot::trust::trust(&sandbox, &slot::trust::card_dirs(t, card_project.as_deref())) {
-            eprintln!("crowmark: couldn't mark the worktree trusted in Claude Code ({e}); it may ask you to trust it");
-        }
-    }
-    let code = match tree {
-        Some(t) => slot::sbx::run_in_subdir(&sandbox, &format!("trees/{}", slot::paths::sanitize_ref(&t)), &no_push),
-        None => slot::sbx::run_interactive(&sandbox, &no_push),
+    let Some(id) = card else {
+        eprintln!("crowmark: opening {sandbox}");
+        // Agents don't push; Crowmark does.
+        std::process::exit(slot::sbx::run_interactive(&sandbox, &["--disallowedTools".to_string(), "Bash(git push:*)".to_string()]));
     };
+    let t = tree.unwrap_or_default();
+    // The card's conversation, chosen as Reopen chooses it (resumed by id,
+    // a headless one forked, a fresh briefed session if it's gone).
+    let s = c.call("POST", &format!("/api/cm/tasks/{}/session", enc(&id)), Some(json!({"sandbox": agent.map(|_| sandbox.clone())})));
+    let claude: Vec<String> = s["claude"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect();
+    let subdir = s["subdir"].as_str().map(str::to_string).unwrap_or_else(|| format!("trees/{}", slot::paths::sanitize_ref(&t)));
+    let sandbox = s["sandbox"].as_str().map(str::to_string).unwrap_or(sandbox);
+    eprintln!("crowmark: opening {sandbox} in {subdir}{}", s["session_id"].as_str().map(|x| format!(", conversation {x}")).unwrap_or_default());
+    // Crowmark made this worktree (and its clone): don't open on Claude Code's trust dialog.
+    if let Err(e) = slot::trust::trust(&sandbox, &slot::trust::card_dirs(&t, card_project.as_deref())) {
+        eprintln!("crowmark: couldn't mark the worktree trusted in Claude Code ({e}); it may ask you to trust it");
+    }
+    let banner = s["notice"].as_str().map(|n| format!("Crowmark: {n}"));
+    let argv = slot::sbx::subdir_argv(&sandbox, &subdir, &claude, None, banner.as_deref());
+    let code = std::process::Command::new(&argv[0]).args(&argv[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127);
     std::process::exit(code);
 }
 

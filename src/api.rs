@@ -40,6 +40,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cm/tasks/{id}/terminal", post(open_terminal))
         .route("/api/cm/settings", get(settings).post(set_settings))
         .route("/api/cm/tasks/{id}/reopen", post(reopen))
+        .route("/api/cm/tasks/{id}/session", post(terminal_session))
         .route("/api/cm/tasks/{id}/finish", post(finish))
         .route("/api/cm/dispatch/pause", post(pause))
         .route("/api/cm/dispatch/resume", post(resume))
@@ -222,6 +223,19 @@ async fn set_settings(State(ctx): State<Ctx>, Extension(who): Extension<Principa
 
 async fn reopen(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     ctx.app.reopen(&id).await.map(Json)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SessionBody {
+    #[serde(default)]
+    sandbox: Option<String>,
+}
+
+/// What `crowmark start --card` runs: the card's conversation, chosen as Reopen chooses it.
+async fn terminal_session(State(ctx): State<Ctx>, Path(id): Path<String>, body: Option<Json<SessionBody>>) -> Result<Json<Value>, ApiError> {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    ctx.app.terminal_session(&id, b.sandbox.as_deref()).await.map(Json)
 }
 
 #[derive(Deserialize)]

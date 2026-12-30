@@ -76,6 +76,19 @@ refused tool itself is one of those. CLI: `crowmark allow <card> '<rule>'`.
 `POST /api/cm/tasks/{id}/retry` also continues a card stopped by a network
 block or a login (journaled as `block.retried`).
 
+## `POST /api/cm/tasks/{id}/session`
+
+What `crowmark start --card <id>` runs in your terminal. Body optional:
+`{"sandbox": "<agent sandbox>"}` (default: the card's). The conversation is
+chosen as Reopen chooses it: the card's conversation resumed by id, a
+headless one (or one a running build or session holds) forked, a fresh
+session briefed from the card if it's gone from the sandbox (`notice` says
+so). Returns `{sandbox, tree, subdir, claude, session_id, notice, adopted}`;
+`claude` is the argument list for `claude`. Journaled as `session.terminal`.
+When nothing of the card is running, a fork or fresh session becomes the
+card's conversation (`adopted: true`), so the next session resumes it.
+409 for a card without a worktree, 422 for an unknown sandbox.
+
 ## Journal entries
 
 | Kind | Data |
@@ -87,4 +100,5 @@ block or a login (journaled as `block.retried`).
 | `question.asked` (block stops) | `source`: `network` (`host`, `origin`, `detail`, `approval`, `managed`, `commands`), `login` (`url`, `code`, `login_command`, `attach`) or `tool` (`tool`, `what`, `rule`, `allowable`, `why`, `command`) |
 | `tool.allowed` | `rule`, `continued` |
 | `block.retried` | `source`, `host` |
+| `session.terminal` | `sandbox`, `tree`, `session_id`, `resumed`, `forked`, `session_missing`, `notice`, `adopted` |
 | `session.network_blocked` | `host`, `origin`, `detail`, `approval`, `managed`, `commands`, `pane` |

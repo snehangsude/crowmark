@@ -459,6 +459,15 @@ impl State {
                 }
             }
             "session.network_blocked" => t.session_blocks.push(d.clone()),
+            // `crowmark start --card`: a fork or fresh session became the card's conversation.
+            "session.terminal" => {
+                if d.get("adopted").and_then(Value::as_bool) == Some(true) {
+                    if let Some(sid) = s(d, "session_id") {
+                        t.session_id = Some(sid);
+                        t.session_headless = false;
+                    }
+                }
+            }
             "secrets.found" => {
                 if let Some(a) = d.get("findings").and_then(Value::as_array) {
                     t.secrets = a.clone();

@@ -1680,11 +1680,43 @@ def main():
         assert git("rev-parse", t["tree"], cwd=host)
         r = run("push", "nope")
         assert r.returncode != 0 and "no task" in r.stderr, r.stderr
+        # `start --card` holds the card's conversation as Reopen does: the
+        # headless build's is forked once, then resumed by id.
+        src = build_session(tid)
         r = run("start", "--card", tid, stdin=subprocess.DEVNULL)
         assert r.returncode == 0, r.stderr
         st = started_in(t["tree"])
-        assert st["claude"] == ["--disallowedTools", "Bash(git push:*)"], st
+        t2 = task(tid)
+        held = t2["session_id"]
+        assert held != src and t2["session_headless"] is False, t2
+        assert st["claude"] == ["--resume", src, "--fork-session", "--session-id", held, "--model", flag(st["claude"], "--model"), "--disallowedTools", "Bash(git push:*)"], st
+        assert f"resumed conversation {src}" in r.stdout and f"forked as {held}" in r.stdout, r.stdout
+        assert f"conversation {held}" in r.stderr, r.stderr
+        ev = [e for e in journal(tid) if e["kind"] == "session.terminal"]
+        assert len(ev) == 1 and ev[0]["data"]["forked"] is True and ev[0]["data"]["adopted"] is True and ev[0]["data"]["resumed"] == src, ev
         trusted_in_claude(t["tree"])
+        n = len((sbx_state / "starts.log").read_text().splitlines())
+        r = run("start", "--card", tid, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stderr
+        wait_for(lambda: len((sbx_state / "starts.log").read_text().splitlines()) > n, "started again")
+        st = started_in(t["tree"])
+        assert st["claude"][:2] == ["--resume", held] and "--fork-session" not in st["claude"] and "--session-id" not in st["claude"], st
+        assert task(tid)["session_id"] == held
+        # Gone from the sandbox: a fresh session, briefed from the card, that says so.
+        home = sbx_state / "home-crow-e2e-1-1"
+        for f in home.glob(f".claude/projects/*/{held}.jsonl"):
+            f.unlink()
+        n = len((sbx_state / "starts.log").read_text().splitlines())
+        r = run("start", "--card", tid, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stderr
+        wait_for(lambda: len((sbx_state / "starts.log").read_text().splitlines()) > n, "started fresh")
+        st = started_in(t["tree"])
+        fresh = task(tid)["session_id"]
+        assert "--resume" not in st["claude"] and st["claude"][:2] == ["--session-id", fresh] and fresh != held, (st, fresh)
+        assert st["claude"][-1].startswith("Crowmark couldn't find") and "Card: [m] From the CLI" in st["claude"][-1], st["claude"][-1]
+        assert "Crowmark: The card's earlier conversation" in r.stdout + r.stderr and held in r.stdout + r.stderr, r.stdout + r.stderr
+        assert [e for e in journal(tid) if e["kind"] == "session.terminal"][-1]["data"]["session_missing"] == held
+        assert run("start", "--card", "nope").returncode != 0
         # Another crow from the CLI, and a session in it.
         r = run("add", "--to", "shop", "--new-crow")
         assert r.returncode == 0 and "added workspace shop-c3" in r.stdout, r.stdout + r.stderr

@@ -377,11 +377,6 @@ pub fn subdir_argv(name: &str, subdir: &str, passthrough: &[String], pidfile: Op
     vec![bin(), "exec".into(), "-it".into(), name.into(), "bash".into(), "-lc".into(), subdir_command(subdir, passthrough, pidfile, banner)]
 }
 
-pub fn run_in_subdir(name: &str, subdir: &str, passthrough: &[String]) -> i32 {
-    let a = subdir_argv(name, subdir, passthrough, None, None);
-    Command::new(&a[0]).args(&a[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127)
-}
-
 /// `sbx exec NAME bash -c CMD`, captured (small outputs only: see `exec_capped`).
 pub fn exec(name: &str, command: &str) -> Result<std::process::Output, String> {
     exec_capped(name, command, 1024 * 1024, false).map(|(o, _)| o)

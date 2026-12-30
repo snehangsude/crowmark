@@ -185,7 +185,7 @@ crow. A failed import leaves nothing behind, so you can just run it again.
 | Drive a build yourself | Continue myself, Reopen session | — |
 | Get past a network block, login or refused tool | the card's Copy box, then Retry / Allow for this card | `sbx policy allow network <host>` (on your machine), `crowmark allow <card> '<rule>'` |
 | Drive a card's live session from your terminal | Open in terminal | `crowmark attach <card>` (Ctrl+] detaches) |
-| Claude Code in a sandbox, in your terminal | — | `crowmark start <ws> [--card id] [--crow n] [--agent n]` |
+| Claude Code in a sandbox, in your terminal (`--card`: its worktree and conversation, as Reopen) | — | `crowmark start <ws> [--card id] [--crow n] [--agent n]` |
 | Stop a workspace's sandboxes (its cards wait) | Stop (Fleet) | `crowmark stop <ws>` |
 | Let its cards run again | Start (Fleet) | `crowmark start-sandbox <ws>` |
 | Check the machine | — | `crowmark doctor` |

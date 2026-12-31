@@ -36,33 +36,116 @@ Headless (-p): stream-json out, prompt on stdin.
 Conversations: like Claude Code, every run writes ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/
   <cwd slug>/<id>.jsonl, entrypoint "sdk-cli" for -p runs, "cli" for interactive ones.
   Interactive `--continue` only sees "cli" ones in this folder: none → "No conversation
-  found to continue", exit 1. `--resume <id>` finds one in any folder (else "No conversation
-  found with session ID: <id>", exit 1) and prints "resumed conversation <id>"; with
+  found to continue", exit 1. `--resume <id>` finds one started in this folder or in a
+  worktree of this repository that still exists, not in other folders or sandboxes (else
+  "No conversation found with session ID: <id>", exit 1) and prints "resumed conversation <id>"; with
   `--fork-session` it copies it to a new id (`--session-id`, or a random one) as "cli"
   and prints "forked as <new id>".
   `--session-id <id>` alone starts that conversation. $FAKE_SBX_STATE/claude_exit_now,
   if it exists, holds a line an interactive claude prints before exiting 1 at once.
 Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
-  `/exit` → 0, `/fail` → 3. Like Claude Code, it first asks "Trust this repository?"
-  (❯ No, exit / Yes, I trust this repository; arrow keys + Enter, Esc cancels) unless
+  `/exit` → 0, `/fail` → 3. Like Claude Code, it first asks "Trust this folder?"
+  (❯ No, exit / Yes, I trust this folder; arrow keys + Enter, Esc cancels), or from a
+  worktree "Trust this repository?" naming the main clone and "Opened from <worktree>"
+  (Yes, I trust this repository), unless
   ${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json has projects[<folder>].hasTrustDialogAccepted
-  for its folder, its main clone (from a worktree) or a folder above; No/Esc → exit 1,
-  Yes records it there. Each time it's shown it's logged to $FAKE_SBX_STATE/trust_dialogs.log.
+  for its folder, its main clone (from a worktree) or a folder above; No → exit 1, Esc →
+  exit 0, Yes records the main clone there. Each time it's shown it's logged to $FAKE_SBX_STATE/trust_dialogs.log.
   If $FAKE_SBX_STATE/ask_choice exists, after starting it asks "Pick a colour" (same
   keys) and prints "you picked: <colour>". A card titled [stubborn] ignores Ctrl+C and hangups
   and keeps running after its terminal goes (only TERM/KILL stop it); its pid
   is in $FAKE_SBX_STATE/stubborn-<tree>.pid.
+Command line: like Claude Code, `--version` prints "<version> (Claude Code)", `--help` the
+  options it knows; an option it doesn't know → "error: unknown option '<it>'", exit 1;
+  `--session-id` wants a UUID, and with --resume/--continue also --fork-session;
+  `--permission-mode` wants one of Claude Code's modes. An option with `<values...>`
+  (--allowedTools, --disallowedTools, --tools) takes every argument up to the next
+  option, so a prompt right after one is NOT the prompt (after `--` it is); starts.log
+  has the prompt the session really got ("prompt", null if none).
+All of the above is checked against the real `claude` by tests/fakes/claude_contract.py:
+  change this file and that script together (see CONTRIBUTING.md).
+Not like Claude Code (known; claude_contract.py lists the ones it checks as "known"):
+  - `-p --resume <id>` of a conversation that isn't there (never existed, another
+    folder, another sandbox) just runs. Claude Code prints "No conversation found with
+    session ID: <id>" (and with stream-json an error result) and exits 1; so does the
+    fake with FAKE_CLAUDE_STRICT=1. Scenarios that fail with it set rely on the leniency.
+  - headless conversation ids are `sess-<run>`, not UUIDs
+  - without -p it is interactive even when stdout isn't a terminal (Claude Code prints
+    and exits then)
+  - Ctrl+C in the trust dialog exits 1.
 $FAKE_SCENE (optional, for the docs screenshots): a JSON file of card title →
   {"plan": text, "files": {path: text}, "commit": msg, "intro": text, "reply": text}:
   that card's plan, what its build writes and commits, and what its
   interactive session prints (intro at start, reply to each line).
 """
-import glob, json, os, re, signal, sys, time, uuid
+import glob, json, os, re, signal, subprocess, sys, time, uuid
 from pathlib import Path
 
 state = Path(os.environ.get("FAKE_SBX_STATE", "/tmp"))
 argv = sys.argv[1:]
 scene = json.loads(Path(os.environ["FAKE_SCENE"]).read_text()) if os.environ.get("FAKE_SCENE") else {}
+
+
+# $FAKE_CLAUDE_STRICT=1: no leniency Claude Code doesn't have (see the docstring).
+STRICT = os.environ.get("FAKE_CLAUDE_STRICT") == "1"
+VERSION = "2.1.358"  # the Claude Code this fake was last checked against
+# Every option the fake takes (all real ones), and what follows it.
+OPTIONS = {"-p": "", "--print": "", "--output-format": "<format>", "--verbose": "", "-c": "", "--continue": "",
+           "-r": "[value]", "--resume": "[value]", "--fork-session": "", "--session-id": "<uuid>", "--model": "<model>",
+           "--allowedTools": "<tools...>", "--disallowedTools": "<tools...>", "--permission-mode": "<mode>",
+           "--max-turns": "<turns>", "--max-budget-usd": "<amount>", "--tools": "<tools...>",
+           "-v": "", "--version": "", "-h": "", "--help": ""}
+PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+
+def die(msg):
+    print(msg, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def check_command_line():
+    """What Claude Code's own option parser says, before anything else happens.
+    → the prompt argument, if there is one. An option with `<values...>` takes
+    every argument up to the next option, a prompt after it included; `--`
+    ends the options."""
+    i, rest = 0, []
+    while i < len(argv):
+        a = argv[i]
+        i += 1
+        if a == "--":
+            rest += argv[i:]
+            break
+        if not a.startswith("-") or len(a) == 1:
+            rest.append(a)
+            continue
+        if a not in OPTIONS:
+            die(f"error: unknown option '{a}'")
+        if OPTIONS[a].endswith("...>"):
+            while i < len(argv) and not argv[i].startswith("-"):
+                i += 1
+        elif OPTIONS[a] and i < len(argv) and (OPTIONS[a].startswith("<") or not argv[i].startswith("-")):
+            i += 1
+    if "--version" in argv or "-v" in argv:
+        print(f"{VERSION} (Claude Code)")
+        sys.exit(0)
+    if "--help" in argv or "-h" in argv:
+        print("Usage: claude [options] [command] [prompt]\n\nOptions:")
+        for o, v in OPTIONS.items():
+            print(f"  {o} {v}".rstrip())
+        sys.exit(0)
+    mode = argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv[:-1] else None
+    if mode is not None and mode not in PERMISSION_MODES:
+        die(f"error: option '--permission-mode <mode>' argument '{mode}' is invalid. Allowed choices are {', '.join(PERMISSION_MODES)}.")
+    if "--session-id" in argv[:-1]:
+        if not re.fullmatch(UUID, argv[argv.index("--session-id") + 1]):
+            die("Error: Invalid session ID. Must be a valid UUID.")
+        if ("--resume" in argv or "-r" in argv or "--continue" in argv or "-c" in argv) and "--fork-session" not in argv:
+            die("Error: --session-id with --continue or --resume also needs --fork-session.")
+    return rest[0] if rest else None
+
+
+prompt_arg = check_command_line()
 
 
 def out(o):
@@ -101,8 +184,29 @@ def convo_file(sid, cwd=None):
 def find_convo(sid):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", sid or ""):
         return None
-    hits = [Path(f) for f in glob.glob(str(projects_dir() / "*" / f"{sid}.jsonl")) if os.path.getsize(f) > 0]
+    hits = [f for f in (convo_file(sid, d) for d in repo_folders()) if f.is_file() and f.stat().st_size > 0]
     return hits[0] if hits else None
+
+
+def repo_folders():
+    """Where `--resume <id>` looks: this folder and the worktrees of its
+    repository (the main clone is one). Not folders inside them, not
+    worktrees that are gone, not other repositories. Read from .git itself:
+    quick, so a run is past this before a test can stop it."""
+    cwd = Path(os.getcwd())
+    dirs = [str(cwd)]
+    top = next((d for d in [cwd, *cwd.parents] if (d / ".git").exists()), None)
+    if top is None:
+        return dirs
+    try:
+        common = top / ".git"
+        if common.is_file():  # a worktree: "gitdir: <main clone>/.git/worktrees/<name>"
+            mine = (top / common.read_text().split("gitdir:", 1)[1].strip()).resolve()
+            common = mine.parent.parent if mine.parent.name == "worktrees" else mine
+        trees = ([common.parent] if common.name == ".git" else []) + [Path(f.read_text().strip()).parent for f in sorted(common.glob("worktrees/*/gitdir"))]
+    except (OSError, IndexError):
+        trees = []
+    return dirs + [str(t) for t in trees if str(t) not in dirs and t.is_dir()]
 
 
 def record_convo(sid, entrypoint, text):
@@ -191,22 +295,23 @@ SBX_CORP = ("Blocked by network policy: domain example.com\n  rule:   \"no-exter
             "  detail: denied by your organisation's network rules\n")
 
 if "-p" not in argv:
-    import subprocess
     cwd = os.getcwd()
     tree = os.path.basename(cwd)
     clone = main_clone(cwd)
     if sys.stdin.isatty() and not trusted(cwd, clone):
         with (state / "trust_dialogs.log").open("a") as fh:
             fh.write(json.dumps({"tree": tree, "config": str(config_file())}) + "\n")
-        lines = ["Trust this repository?", "", f"│ {clone}"] + ([f"│ Opened from {cwd}"] if clone != cwd else []) + ["", "Files here can run code without asking.", ""]
-        if menu(lines, ["No, exit", "Yes, I trust this repository"]) != 1:
-            sys.exit(1)
+        what = "repository" if clone != cwd else "folder"
+        lines = [f"Trust this {what}?", "", clone] + ([f"Opened from {cwd}"] if clone != cwd else []) + ["", "Files here can run code without asking.", ""]
+        pick = menu(lines, ["No, exit", f"Yes, I trust this {what}"])
+        if pick != 1:
+            sys.exit(1 if pick == 0 else 0)  # Esc leaves with 0, like Claude Code
         f = config_file()
         cfg = json.loads(f.read_text()) if f.exists() else {}
         cfg.setdefault("projects", {}).setdefault(clone, {})["hasTrustDialogAccepted"] = True
         f.write_text(json.dumps(cfg, indent=2))
     with (state / "starts.log").open("a") as fh:
-        fh.write(json.dumps({"tree": tree, "claude": argv}) + "\n")
+        fh.write(json.dumps({"tree": tree, "claude": argv, "prompt": prompt_arg}) + "\n")
     quit_now = state / "claude_exit_now"
     if quit_now.exists():
         print(quit_now.read_text().strip(), flush=True)
@@ -235,7 +340,7 @@ if "-p" not in argv:
             holds = resumed
         with (state / "convos.log").open("a") as fh:
             fh.write(json.dumps({"tree": tree, "resumed": resumed, "holds": holds, "forked": "--fork-session" in argv}) + "\n")
-    record_convo(holds, "cli", argv[-1] if argv and not argv[-1].startswith("-") and argv[-1] != resumed else "(interactive)")
+    record_convo(holds, "cli", prompt_arg or "(interactive)")
     sess_file = state / "sessions" / resumed if resumed else None
     stubborn = bool(sess_file and sess_file.is_file() and "[stubborn]" in sess_file.read_text())
     if stubborn:
@@ -267,6 +372,13 @@ if "-p" not in argv:
     if stubborn:
         time.sleep(120)
     sys.exit(0)
+
+if STRICT and "--resume" in argv[:-1] and find_convo(argv[argv.index("--resume") + 1]) is None:
+    gone = argv[argv.index("--resume") + 1]
+    if "stream-json" in argv:
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0, "session_id": gone, "total_cost_usd": 0,
+             "errors": [f"No conversation found with session ID: {gone}"], "startup_failure_reason": "resume_target_not_found"})
+    die(f"No conversation found with session ID: {gone}")
 
 prompt = sys.stdin.read()
 sid = f"sess-{os.getpid()}"
@@ -448,7 +560,6 @@ if resume and (sessions / resume).exists():
         result(0, "I need a decision first.\n\nQUESTION [product]: Should the new button be blue or green?", sid)
     if "[tech]" in title and not answered:
         result(0, "Quick one.\nQUESTION [technical]: Which module holds the request handler?", sid)
-    import subprocess
     if "files" in scene.get(title, {}):
         for f, text in scene[title]["files"].items():
             os.makedirs(os.path.dirname(f) or ".", exist_ok=True)

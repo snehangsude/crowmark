@@ -380,8 +380,8 @@ def main():
         assert "attach" not in t, "no tmux to attach to: the session lives in Crowmark"
         assert session_procs(t["tree"]), "the session's process runs"
         wait_for(lambda: "FAKE CLAUDE" in screen(tid)["text"], "session up")
-        # Crowmark trusted its worktree first: no "Trust this repository?" dialog.
-        assert trust_dialogs() == [] and "Trust this repository" not in screen(tid)["text"], trust_dialogs()
+        # Crowmark trusted its worktree first: no "Trust this …?" dialog.
+        assert trust_dialogs() == [] and "Trust this " not in screen(tid)["text"], trust_dialogs()
         assert_trusted(t["tree"])
         trusted = [e for e in journal(tid) if e["kind"] == "session.trusted"]
         assert len(trusted) == 1 and len(trusted[0]["data"]["folders"]) == 2, trusted

@@ -45,12 +45,19 @@ static LOGIN_TEXT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|(?:log ?in|sign ?in|authenticate|authorize)[^\n]{0,60}in (?:your|a|the) (?:web )?browser",
 )));
 static CODE: LazyLock<Regex> = LazyLock::new(|| re(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b"));
-/// Commands that wait for a person to sign in (a browser or a device code).
+/// Commands that wait for a person to sign in (a browser or a device code),
+/// at the start of a command (see `login_command`).
 static LOGIN_CMD: LazyLock<Regex> = LazyLock::new(|| re(concat!(
-    r"(?:^|[;&|(]\s*|\s)(gh auth (?:login|refresh)|az login|gcloud auth (?:application-default )?login|aws sso login|npm (?:login|adduser)",
+    r"^(gh auth (?:login|refresh)|az login|gcloud auth (?:application-default )?login|aws sso login|npm (?:login|adduser)",
     r"|yarn npm login|firebase login|vercel login|netlify login|heroku login|fly(?:ctl)? auth login|wrangler login|docker login",
-    r"|huggingface-cli login|claude (?:login|setup-token))\b",
+    r"|huggingface-cli login|claude (?:login|setup-token))(?:\s|$)",
 )));
+/// Words that only run the command after them.
+const WRAPPERS: &[&str] = &["sudo", "env", "npx", "bunx", "pnpx", "command", "exec", "time", "nohup", "then", "do", "else", "!", "{"];
+/// Programs that print what's in files (or what they're given): a block
+/// message in their output is a quote, not a block.
+const READERS: &[&str] = &["cat", "bat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "cut", "sort", "uniq", "wc", "tr",
+    "echo", "printf", "ls", "find", "fd", "tree", "stat", "file", "diff", "cmp", "strings", "xxd", "hexdump", "od", "nl", "tac", "column", "jq", "yq", "tee", "cd", "pwd", "true", "test", "["];
 static NON_INTERACTIVE: LazyLock<Regex> = LazyLock::new(|| re(r"--with-token|--password-stdin|--password[= ]|--service-principal|--identity"));
 
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)requested permissions? to use|haven't granted it yet|permission to use \S+(?: [^\n]*)? has been denied|denied by (?:a |your )?permission (?:rule|settings)"));
@@ -194,14 +201,58 @@ pub fn login_output(text: &str) -> Option<Login> {
     (url.is_some() || code.is_some()).then_some(Login { url, code, command: None })
 }
 
-/// A command that waits for someone to sign in (e.g. `gh auth login`).
+/// The commands in one shell line: split at `;`, `&`, `|`, `(`, `)` and
+/// backquotes outside quotes, each with the words that only introduce it
+/// (`sudo`, `env`, `VAR=x`, `npx`…) taken off. Text inside quotes stays
+/// inside its command: it's an argument, not a command.
+fn command_segments(line: &str) -> Vec<String> {
+    let (mut segs, mut cur, mut quote, mut esc) = (Vec::new(), String::new(), None::<char>, false);
+    for c in line.chars() {
+        if esc {
+            cur.push(c);
+            esc = false;
+            continue;
+        }
+        match (quote, c) {
+            (None | Some('"'), '\\') => { esc = true; cur.push(c); }
+            (Some(q), _) if c == q => { quote = None; cur.push(c); }
+            (Some(_), _) => cur.push(c),
+            (None, '\'' | '"') => { quote = Some(c); cur.push(c); }
+            (None, ';' | '&' | '|' | '(' | ')' | '`' | '\n') => segs.push(std::mem::take(&mut cur)),
+            (None, _) => cur.push(c),
+        }
+    }
+    segs.push(cur);
+    segs.iter().map(|s| {
+        let mut words = s.split_whitespace().peekable();
+        while words.peek().is_some_and(|w| WRAPPERS.contains(w) || (w.contains('=') && !w.starts_with(['\'', '"', '-'])) || (w.starts_with('-') && !w.contains('/'))) {
+            words.next();
+        }
+        words.collect::<Vec<_>>().join(" ")
+    }).filter(|s| !s.is_empty()).collect()
+}
+
+/// A command that waits for someone to sign in (e.g. `gh auth login`):
+/// only when it's the command being run (the start of one of the line's
+/// commands), not words in a commit message, a grep pattern or an echo.
 pub fn login_command(cmd: &str) -> Option<String> {
     let first = cmd.lines().next().unwrap_or("");
-    let m = LOGIN_CMD.captures(first)?;
-    if NON_INTERACTIVE.is_match(first) {
-        return None;
-    }
-    Some(m[1].to_string())
+    command_segments(first).iter().find_map(|seg| {
+        let m = LOGIN_CMD.captures(seg)?;
+        (!NON_INTERACTIVE.is_match(seg)).then(|| m[1].to_string())
+    })
+}
+
+/// Does this command only print files or text (every command in it is a
+/// reader: `cat notes.txt`, `grep -r x docs | head`)? Then what it printed
+/// is what's in them, not something that happened to it.
+pub fn only_reads(cmd: &str) -> bool {
+    let segs: Vec<String> = cmd.lines().flat_map(command_segments).collect();
+    !segs.is_empty() && segs.iter().all(|s| {
+        let prog = s.split_whitespace().next().unwrap_or("");
+        let prog = prog.rsplit('/').next().unwrap_or(prog);
+        READERS.contains(&prog) || (prog == "git" && s.split_whitespace().nth(1).is_some_and(|sub| matches!(sub, "log" | "show" | "diff" | "grep" | "blame" | "status" | "cat-file")))
+    })
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -324,8 +375,30 @@ pub fn from_result(result: &Value) -> Option<Block> {
 /// Watches a headless run's stream-json for the first block.
 #[derive(Default)]
 pub struct Watch {
+    /// Tool calls waiting for their result: id → (tool, what it was asked,
+    /// see `kept_input`). Bounded: at most `MAX_USES`, each a few KB.
     uses: HashMap<String, (String, Value)>,
+    /// The ids in `uses`, oldest first.
+    order: std::collections::VecDeque<String>,
     pub found: Option<Block>,
+}
+
+/// Tool calls remembered while their results are awaited (a run can make
+/// any number; ones whose result never comes mustn't pile up).
+const MAX_USES: usize = 256;
+/// Longest value kept of a tool call's input.
+const MAX_KEPT: usize = 4000;
+
+/// What's needed of a tool call's input to judge its result: the command,
+/// URL or path, cut short (a Write's content isn't kept).
+fn kept_input(input: &Value) -> Value {
+    let mut m = serde_json::Map::new();
+    for k in ["command", "url", "file_path", "path", "pattern", "query"] {
+        if let Some(s) = input.get(k).and_then(Value::as_str) {
+            m.insert(k.into(), json!(s.chars().take(MAX_KEPT).collect::<String>()));
+        }
+    }
+    Value::Object(m)
 }
 
 impl Watch {
@@ -353,8 +426,15 @@ impl Watch {
                             return Some(Block::Login(Login { url: None, code: None, command: Some(c) }));
                         }
                     }
-                    if let Some(id) = p.get("id").and_then(Value::as_str) {
-                        self.uses.insert(id.to_string(), (name, input));
+                    if let Some(id) = p.get("id").and_then(Value::as_str).filter(|id| id.len() <= 200) {
+                        if self.uses.insert(id.to_string(), (name, kept_input(&input))).is_none() {
+                            self.order.push_back(id.to_string());
+                        }
+                        while self.order.len() > MAX_USES {
+                            if let Some(old) = self.order.pop_front() {
+                                self.uses.remove(&old);
+                            }
+                        }
                     }
                 }
                 None
@@ -365,8 +445,11 @@ impl Watch {
                         continue;
                     }
                     let text = tool_result_text(p);
-                    let (name, input) = p.get("tool_use_id").and_then(Value::as_str).and_then(|id| self.uses.get(id)).cloned()
-                        .unwrap_or_else(|| (String::new(), Value::Null));
+                    // (Taken out: a result comes once.)
+                    let (name, input) = p.get("tool_use_id").and_then(Value::as_str).and_then(|id| {
+                        self.order.retain(|o| o != id);
+                        self.uses.remove(id)
+                    }).unwrap_or_else(|| (String::new(), Value::Null));
                     let is_error = p.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                     if is_error && REFUSED.is_match(&text) && !name.is_empty() {
                         return Some(Block::Tool(refusal(&name, &input)));
@@ -376,6 +459,11 @@ impl Watch {
                         continue;
                     }
                     let cmd = input.get("command").or_else(|| input.get("url")).and_then(Value::as_str);
+                    // Nor what a command read out of a file (`cat notes.txt`,
+                    // `grep -r Blocked .`): the message must be the command's own.
+                    if name == "Bash" && cmd.is_some_and(only_reads) {
+                        continue;
+                    }
                     if let Some(b) = network_block(&text, cmd) {
                         return Some(Block::Network(b));
                     }
@@ -622,6 +710,19 @@ mod tests {
         assert_eq!(login_command("echo $P | docker login -u me --password-stdin ghcr.io"), None);
         assert_eq!(login_command("grep -r 'gh auth login' docs"), None, "only a command in quotes");
         assert_eq!(login_command("ls"), None);
+        // M7: only the command being run, not words in an argument.
+        for quoted in [r#"git commit -m "docs: gh auth login""#, r#"git commit -m 'docs: run gh auth login first'"#, r#"echo "then run: gh auth login""#,
+                       "echo run gh auth login", "rg 'az login' -n", r#"printf '%s\n' "docker login ghcr.io""#, "git log --grep 'npm login'",
+                       r#"gh issue create --title "gh auth login fails" --body "x; gh auth login""#, "cat docs/vercel login.md", "man gh auth login"] {
+            assert_eq!(login_command(quoted), None, "{quoted}");
+        }
+        for (run, want) in [("gh auth login", "gh auth login"), ("sudo docker login ghcr.io", "docker login"), ("CI=1 npm login", "npm login"),
+                            ("cd app; gh auth refresh -s repo", "gh auth refresh"), ("test -f x || az login", "az login"), ("(gcloud auth login)", "gcloud auth login"),
+                            (r#"echo "signing in" && gh auth login --web"#, "gh auth login"), ("env FOO=1 npx --yes vercel login", "vercel login"),
+                            ("if true; then gh auth login; fi", "gh auth login")] {
+            assert_eq!(login_command(run).as_deref(), Some(want), "{run}");
+        }
+        assert_eq!(login_command(r#"echo "$T" | gh auth login --with-token; echo "gh auth login""#), None);
     }
 
     #[test]
@@ -708,6 +809,37 @@ mod tests {
         let mut w = Watch::default();
         w.see(&use_("t8", "Bash", json!({"command": "cat /root/x"})));
         assert!(!w.see(&res("t8", "cat: /root/x: Permission denied", true)));
+        // M7: a file that holds a block message, read by a command, isn't a block
+        // (nor a sign-in), whether or not the command failed.
+        let notes = format!("notes from last week:\n{SBX_DENY}\nOpen this URL in your browser to sign in: https://auth.example.com/device code QWER-TYUI\n");
+        for cmd in ["cat notes.txt", "grep -rn 'Blocked by network policy' .", "cat notes.txt | head -50", "tail -n 20 /tmp/log; grep origin notes.txt", "git log -p -- notes.txt",
+                    "/usr/bin/cat notes.txt && echo done", "sed -n 1,40p notes.txt"] {
+            for err in [false, true] {
+                let mut w = Watch::default();
+                w.see(&use_("t9", "Bash", json!({"command": cmd})));
+                assert!(!w.see(&res("t9", &notes, err)), "{cmd} (error: {err})");
+            }
+        }
+        // The command it happened to still is (also behind a reader).
+        for cmd in ["pip install requests", "cat requirements.txt && pip install -r requirements.txt", "curl -s http://pypi.org/simple/ | head"] {
+            let mut w = Watch::default();
+            w.see(&use_("t10", "Bash", json!({"command": cmd})));
+            assert!(w.see(&res("t10", SBX_DENY, true)), "{cmd}");
+        }
+        assert!(only_reads("cat a | grep b") && only_reads("git show HEAD:notes.txt") && !only_reads("cat a | sh") && !only_reads("git fetch") && !only_reads(""));
+        // Tool calls are remembered only until their result, and never more
+        // than MAX_USES of them, each cut short.
+        let mut w = Watch::default();
+        for i in 0..(MAX_USES * 4) {
+            w.see(&use_(&format!("u{i}"), "Write", json!({"file_path": "big.txt", "content": "x".repeat(100_000)})));
+        }
+        assert!(w.uses.len() == MAX_USES && w.order.len() == MAX_USES);
+        assert!(w.uses.values().all(|(_, input)| input.to_string().len() < 200), "the content isn't kept");
+        assert!(!w.see(&res(&format!("u{}", MAX_USES * 4 - 1), "ok", false)));
+        assert_eq!((w.uses.len(), w.order.len()), (MAX_USES - 1, MAX_USES - 1));
+        let long = "curl https://x.dev/".to_string() + &"a".repeat(50_000);
+        w.see(&use_("big", "Bash", json!({"command": long})));
+        assert!(w.uses["big"].1["command"].as_str().unwrap().len() <= MAX_KEPT);
     }
 
     #[test]

@@ -170,9 +170,10 @@ pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<
     let err = file_tail(&dir.join("stderr.log"), 64 << 10);
     let tail: Vec<&str> = err.lines().rev().take(20).collect();
     let failed = r.exit_code != Some(0) || result.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+    // A network block that stopped Claude Code itself: its own stderr only.
+    // (Not the reply's text: that's the agent's prose, and may quote one.)
     let block = crate::blocks::from_result(&result).or_else(|| {
-        let text = format!("{}\n{err}", result.get("result").and_then(Value::as_str).unwrap_or(""));
-        failed.then(|| crate::blocks::network_block(&text, None)).flatten().map(crate::blocks::Block::Network)
+        failed.then(|| crate::blocks::network_block(&err, None)).flatten().map(crate::blocks::Block::Network)
     });
     Ok(Outcome {
         exit_code: r.exit_code.unwrap_or(-1),

@@ -28,6 +28,8 @@ const HISTORY: usize = 20_000;
 /// Output chunks a viewer may fall behind by before it's sent the whole screen again.
 /// (Small in tests, so falling behind is easy to cause.)
 const BACKLOG: usize = if cfg!(test) { 16 } else { 512 };
+/// Chunks of input that may wait for a program that isn't reading.
+const INPUT_QUEUE: usize = 64;
 
 /// What attached viewers receive.
 #[derive(Debug, Clone)]
@@ -52,7 +54,12 @@ struct Session {
     screen: Mutex<vt100::Parser>,
     out: broadcast::Sender<Out>,
     sizes: Mutex<Sizes>,
-    input: Mutex<Box<dyn Write + Send>>,
+    /// What's typed, on its way to the one thread that writes it to the
+    /// terminal (a write blocks while the program isn't reading; nothing
+    /// else waits behind it, least of all `stop`).
+    input: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// Set by `stop`: whoever is waiting to type gives up.
+    stopped: std::sync::atomic::AtomicBool,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// None while running; Some(exit code) once it ended.
     ended: Mutex<Option<Option<i32>>>,
@@ -112,14 +119,25 @@ impl Terminals {
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("could not start {prog}: {e}"))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        // Input → the terminal, on its own thread. It ends when the session
+        // is dropped (the queue closes) or the terminal stops taking input.
+        let (input, typed) = std::sync::mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
+        std::thread::spawn(move || {
+            while let Ok(bytes) = typed.recv() {
+                if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         let rows = std::num::NonZeroU16::new(ROWS).unwrap();
         let cols = std::num::NonZeroU16::new(COLS).unwrap();
         let s = Arc::new(Session {
             screen: Mutex::new(vt100::Parser::new(rows, cols, HISTORY)),
             out: broadcast::channel(BACKLOG).0,
             sizes: Mutex::new(Sizes::default()),
-            input: Mutex::new(writer),
+            input,
+            stopped: std::sync::atomic::AtomicBool::new(false),
             killer: Mutex::new(child.clone_killer()),
             ended: Mutex::new(None),
             started: std::time::Instant::now(),
@@ -199,9 +217,33 @@ impl Terminals {
         Ok(out.iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n"))
     }
 
+    /// Queue input, waiting for room (a viewer's typing, from a blocking
+    /// thread: a program that reads slowly slows the typist, as a terminal does).
+    /// Gives up when the session is stopped or has ended.
     fn write(s: &Session, bytes: &[u8]) -> Result<(), String> {
-        let mut w = s.input.lock().unwrap();
-        w.write_all(bytes).and_then(|_| w.flush()).map_err(|e| format!("could not type into the session: {e}"))
+        use std::sync::mpsc::TrySendError;
+        let gone = || "could not type into the session: it stopped taking input".to_string();
+        let mut bytes = bytes.to_vec();
+        loop {
+            match s.input.try_send(bytes) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(gone()),
+                Err(TrySendError::Full(b)) => bytes = b,
+            }
+            if s.stopped.load(std::sync::atomic::Ordering::SeqCst) || s.ended.lock().unwrap().is_some() {
+                return Err(gone());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Queue input without ever waiting. Err when the program isn't reading
+    /// (the queue is full) or the session is gone.
+    fn write_now(s: &Session, bytes: &[u8]) -> Result<(), String> {
+        s.input.try_send(bytes.to_vec()).map_err(|e| match e {
+            std::sync::mpsc::TrySendError::Full(_) => "could not type into the session: it isn't reading its input".to_string(),
+            std::sync::mpsc::TrySendError::Disconnected(_) => "could not type into the session: it stopped taking input".to_string(),
+        })
     }
 
     /// Type text and press Enter. Multi-line text goes in as one bracketed
@@ -210,27 +252,32 @@ impl Terminals {
         let s = self.get(id).ok_or("no such session")?;
         let paste = text.contains('\n') && s.screen.lock().unwrap().screen().bracketed_paste();
         if paste {
-            Self::write(&s, format!("\x1b[200~{text}\x1b[201~").as_bytes())?;
+            Self::write_now(&s, format!("\x1b[200~{text}\x1b[201~").as_bytes())?;
         } else {
-            Self::write(&s, text.replace('\n', "\r").as_bytes())?;
+            Self::write_now(&s, text.replace('\n', "\r").as_bytes())?;
         }
         // Enter on its own, a moment later, so it isn't read as part of a paste.
         tokio::time::sleep(Duration::from_millis(80)).await;
-        Self::write(&s, b"\r")
+        Self::write_now(&s, b"\r")
     }
 
     /// Ask the program to quit (Ctrl+C twice, which exits Claude Code), kill
-    /// it if it doesn't, run its cleanup, and forget the session.
+    /// it if it doesn't, run its cleanup, and forget the session. Never
+    /// waits on input: if the program isn't reading what's typed (the
+    /// Ctrl+C can't be queued), it's killed straight away.
     pub async fn stop(&self, id: &str) {
         let Some(s) = self.get(id) else { return };
         if s.ended.lock().unwrap().is_none() {
-            let _ = Self::write(&s, b"\x03");
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let _ = Self::write(&s, b"\x03");
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                if s.ended.lock().unwrap().is_some() {
-                    break;
+            let asked = Self::write_now(&s, b"\x03").is_ok();
+            s.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            if asked {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = Self::write_now(&s, b"\x03");
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if s.ended.lock().unwrap().is_some() {
+                        break;
+                    }
                 }
             }
             if s.ended.lock().unwrap().is_none() {
@@ -497,6 +544,34 @@ mod tests {
         t.stop(&id).await;
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(t.pane(&id).await, Pane::Gone);
+    }
+
+    /// M8: a program that never reads its input, and a viewer whose typing
+    /// is stuck behind it: stop doesn't wait behind that typing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_never_waits_on_stuck_input() {
+        let t = Terminals::default();
+        let d = tempfile::tempdir().unwrap();
+        let id = t.open(d.path(), &["bash".into(), "-c".into(), "trap '' INT; echo ready; sleep 600".into()]).await.unwrap();
+        wait_for(&t, &id, "ready").await;
+        let (_, v) = t.attach(&id, 24, 80).unwrap();
+        // Typing until it blocks (the terminal's buffer, then the queue, fill up).
+        let input = v.input_handle();
+        // (Whole lines: a terminal drops, rather than holds, an over-long unfinished line.)
+        let line = [&[b'x'; 127][..], b"\n"].concat().repeat(32);
+        let typist = std::thread::spawn(move || { for _ in 0..(INPUT_QUEUE * 4) { if input.input(&line).is_err() { return false; } } true });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!typist.is_finished(), "the typist is stuck behind a program that isn't reading");
+        assert!(t.send(&id, "hello").await.unwrap_err().contains("isn't reading"), "the text box says so instead of waiting");
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), t.stop(&id)).await.expect("stop returned");
+        assert!(started.elapsed() < Duration::from_secs(3), "killed straight away: {:?}", started.elapsed());
+        assert_eq!(t.pane(&id).await, Pane::Gone);
+        drop(v);
+        // The stuck typist is let go (its session is gone), not left hanging.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !typist.is_finished() && std::time::Instant::now() < end { tokio::time::sleep(Duration::from_millis(50)).await; }
+        assert!(typist.is_finished() && !typist.join().unwrap());
     }
 
     #[tokio::test]

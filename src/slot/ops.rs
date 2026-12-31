@@ -69,12 +69,13 @@ fn exists_no_follow(p: &Path) -> bool {
 /// config would choose the source: `url.<x>.insteadOf` can point your
 /// repo's path at any other repo here). Your repo writes a bundle file
 /// (with your config) into the crow's folder, and the sandbox fetches from
-/// that file. `copy` is this machine's copy of the clone: what the clone
-/// already has is left out of the bundle.
+/// that file. `copy` is this machine's copy of the clone, just synced: what
+/// the clone's branches already reach isn't sent again.
 pub fn deliver(root: &Path, crow: u32, proj: &ProjectSpec, branch: &str, copy: &Path, sh: Shell) -> Result<String, String> {
     let sha = git::branch_sha(&proj.path, branch)?;
-    // Already there (the usual case when your repo hasn't moved)?
-    if sh(&format!("cd {} && git cat-file -e {}", q(&proj.name), q(&format!("{sha}^{{commit}}")))).is_ok() {
+    // Already there (the usual case when your repo hasn't moved): one of
+    // the clone's branches, as the copy has them, reaches it.
+    if git::on_a_branch(copy, &sha) {
         return Ok(sha);
     }
     let heads: Vec<String> = git::refs(copy)?.into_iter().filter(|(r, _)| r.starts_with("refs/heads/")).map(|(_, o)| o).take(256).collect();
@@ -99,6 +100,12 @@ pub fn deliver(root: &Path, crow: u32, proj: &ProjectSpec, branch: &str, copy: &
 /// from your repo (so every plan starts from the latest base). Returns the
 /// worktree and the commit its branch is at.
 pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, name: &str, sh: Shell) -> Result<(PathBuf, String), String> {
+    add_tree_from(root, cfg, crow, project_name, base, name, sh).map(|(wt, sha, _)| (wt, sha))
+}
+
+/// `add_tree`, also saying whether the branch was made just now from your
+/// base's tip (then that tip is where its changes are measured from).
+pub fn add_tree_from(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, name: &str, sh: Shell) -> Result<(PathBuf, String, bool), String> {
     let proj = project(cfg, root, project_name)?;
     let repo = repo(root, crow, &proj.name);
     if !git::is_git_repo(&repo) {
@@ -109,33 +116,43 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
     }
     let wt = worktree_dir(root, crow, name);
     let existing = std::fs::symlink_metadata(&wt).ok();
+    // One sync of the copy for all of it (each is a fetch from the clone).
     let copy = mirror(root, crow, &proj.name)?;
-    if existing.as_ref().is_some_and(|m| m.is_dir()) && git::branch_exists(&copy, name) {
+    let had_branch = git::branch_exists(&copy, name);
+    if existing.as_ref().is_some_and(|m| m.is_dir()) && had_branch {
         // Made already (an earlier attempt at the same card): use it.
-        return Ok((wt.clone(), git::branch_sha(&copy, name)?));
+        return Ok((wt.clone(), git::branch_sha(&copy, name)?, false));
     }
     if existing.is_some() {
         return Err(format!("worktree {} already exists", wt.display()));
     }
     let to = format!("../{}", tree_rel(name));
     let reuse = format!("cd {} && git worktree prune && git worktree add --quiet {} {}", q(&proj.name), q(&to), q(name));
-    if git::branch_exists(&copy, name) {
+    let appeared = |e: String| -> Result<(PathBuf, String, bool), String> {
+        // The branch appeared meanwhile: carry on from it.
+        let copy = mirror(root, crow, &proj.name)?;
+        if !git::branch_exists(&copy, name) || exists_no_follow(&wt) {
+            return Err(e);
+        }
+        sh(&reuse)?;
+        Ok((wt.clone(), git::branch_sha(&copy, name)?, false))
+    };
+    let made = if had_branch {
         // The card was planned before (moved back to todo): carry on from its branch.
         sh(&reuse)?;
+        (wt.clone(), git::branch_sha(&copy, name)?, false)
     } else {
         let sha = deliver(root, crow, proj, base, &copy, sh).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
-        if let Err(e) = sh(&format!("cd {} && git worktree prune && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
-            // The branch appeared meanwhile: carry on from it.
-            if !git::branch_exists(&mirror(root, crow, &proj.name)?, name) || exists_no_follow(&wt) {
-                return Err(e);
-            }
-            sh(&reuse)?;
+        match sh(&format!("cd {} && git worktree prune && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
+            // A new branch at your base's tip: no need to read it back.
+            Ok(_) => (wt.clone(), sha, true),
+            Err(e) => appeared(e)?,
         }
-    }
+    };
     if !wt.is_dir() {
         return Err(format!("the worktree didn't appear at {}", wt.display()));
     }
-    Ok((wt, git::branch_sha(&mirror(root, crow, &proj.name)?, name)?))
+    Ok(made)
 }
 
 /// What a card's changes are measured from: where its branch forks from

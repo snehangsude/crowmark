@@ -391,6 +391,12 @@ pub fn known_commits(repo: &Path, shas: &[String]) -> Vec<String> {
     out.lines().filter_map(|l| l.strip_suffix(" commit").map(str::to_string)).collect()
 }
 
+/// Does a branch of `repo` reach commit `sha`? (False too when `repo` doesn't have it.)
+pub fn on_a_branch(repo: &Path, sha: &str) -> bool {
+    sha.len() >= 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+        && git_c(repo, &["for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha, "refs/heads/"]).map(|o| !o.trim().is_empty()).unwrap_or(false)
+}
+
 /// Write `branch` of `repo` (your repo) as a bundle file at `dest`, leaving
 /// out what the commits in `have` already reach. Returns the commit the
 /// bundle holds for the branch. Runs in your repo with your config; the

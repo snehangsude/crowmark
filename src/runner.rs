@@ -70,11 +70,16 @@ pub async fn ensure_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
         let cfg = SlotConfig::load(&ws2.root)?;
         let base = base_ref(&ws2, &cfg, &project);
         let sh = ops::sandbox_shell(sb);
-        let head = if tree_path(&ws2, &tree).is_dir() {
-            crate::slot::git::branch_sha(&ops::mirror(&ws2.root, ws2.crow, &project)?, &tree)?
+        let (head, fresh) = if tree_path(&ws2, &tree).is_dir() {
+            (crate::slot::git::branch_sha(&ops::mirror(&ws2.root, ws2.crow, &project)?, &tree)?, false)
         } else {
-            ops::add_tree(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, &sh)?.1
+            let (_, head, fresh) = ops::add_tree_from(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, &sh)?;
+            (head, fresh)
         };
+        if fresh {
+            // Made just now at your base's tip: its changes are measured from there.
+            return Ok((head.clone(), head));
+        }
         Ok((head, ops::diff_base(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, Some(&sh))?))
     }).await.map_err(|e| format!("could not add worktree: {e}"))
 }

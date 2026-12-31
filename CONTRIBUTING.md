@@ -41,6 +41,37 @@ The screenshots in `docs/images` come from the UI with the fakes (a small
 web app repo and realistic cards): `PW_DIR=../pw python3 tests/ui/docs_shots.py`.
 Look at each one before committing it.
 
+## Claude Code's behaviour
+
+The tests never run the real `claude`: they run the fake in
+`tests/e2e/fakebin/claude`. Where the fake is wrong about Claude Code, the
+tests pass and the product breaks (the trust dialog in a new folder,
+`--continue` not seeing `claude -p` conversations, `/resume` hiding them all
+shipped that way). So any change that depends on what Claude Code does (an
+option, a prompt or dialog, where conversations and settings are stored, an
+exit code, a message):
+
+1. **Starts by checking the real binary, offline.** A throwaway `HOME`, no
+   API key, nothing that needs the API. Don't go by the docs, or by memory.
+2. **Records the evidence in the commit message**: the command, what it
+   printed, its exit code, and the Claude Code version.
+3. **Extends `tests/fakes/claude_contract.py` and the fake together**: a
+   check in the script (with what the real one did in `EXPECTED`), and the
+   same behaviour in the fake.
+
+```bash
+python3 tests/fakes/claude_contract.py   # the real `claude` on PATH against the fake; about a minute
+```
+
+It runs the same offline checks against both and lists every behaviour where
+they differ; `skipped: no claude` means there is no real `claude` on PATH.
+It isn't part of CI (there's no `claude` there): run it by hand for such a
+change, and after a new Claude Code release. If the real one changed, see
+what Crowmark relies on before you update `EXPECTED` and the fake. The
+differences it reports as "known" are leniencies the suites still lean on
+(`FAKE_CLAUDE_STRICT=1 python3 tests/e2e/modes_e2e.py` shows where): don't
+add to them.
+
 ## Releases
 
 1. Bump `version` in `Cargo.toml` (e.g. `"0.1.2"`; `crowmark --version`
@@ -78,6 +109,8 @@ its release in place.
 - New behaviour comes with a test: a unit test, or a scenario in
   `tests/e2e/modes_e2e.py` (the fake `claude` is steered by tags in card
   titles, see its docstring).
+- Anything that depends on Claude Code's behaviour is checked against the
+  real binary first (see Claude Code's behaviour).
 - Keep the UI text short and plain.
 
 ## Commits

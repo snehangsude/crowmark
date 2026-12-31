@@ -37,6 +37,8 @@ web! {
     "xterm.css" => "text/css; charset=utf-8",
     "index.html" => "text/html; charset=utf-8",
     "login.html" => "text/html; charset=utf-8",
+    "login.js" => "text/javascript; charset=utf-8",
+    "login.css" => "text/css; charset=utf-8",
     "site.webmanifest" => "application/manifest+json",
     "favicon.ico" => "image/x-icon",
     "favicon.svg" => "image/svg+xml",
@@ -74,6 +76,37 @@ pub fn router(tokens: Arc<Tokens>, board: Arc<Board>, app: Arc<App>) -> Router {
         .merge(crate::board::routes().with_state(board))
         .merge(crate::api::router(app))
         .layer(middleware::from_fn_with_state(ctx, gate))
+        .layer(middleware::from_fn(security_headers))
+}
+
+/// The Content-Security-Policy every response carries. Scripts, fonts and
+/// images only from this server (no inline script, no eval); nothing may
+/// frame the page; forms post only here. Connections: this origin, and its
+/// WebSocket (`host` is the request's Host, named because not every browser
+/// reads 'self' as covering ws://). Styles allow inline: xterm.js writes a
+/// <style> element for its theme and the UI positions things with style
+/// attributes, and neither can be given a hash; agent text can't use it
+/// (the sanitiser drops style attributes and <style>).
+pub fn content_security_policy(host: Option<&str>) -> String {
+    let ws = host.filter(|h| !h.is_empty() && h.len() <= 255 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')))
+        .map(|h| format!(" ws://{h} wss://{h}")).unwrap_or_default();
+    format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; \
+             connect-src 'self'{ws}; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+}
+
+/// On every response (pages, static files, the API, refusals): the CSP, no
+/// framing, no MIME sniffing, no Referer to the links agents print.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let csp = content_security_policy(host_header(req.headers()));
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    r
 }
 
 fn header_str<'a>(h: &'a HeaderMap, name: header::HeaderName) -> Option<&'a str> {
@@ -201,4 +234,39 @@ async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> 
 async fn health(State(ctx): State<Ctx>) -> Json<Value> {
     let _ = &ctx.board;
     Json(json!({"status": "healthy", "ok": true, "service": "crowmark", "version": env!("CARGO_PKG_VERSION")}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csp_is_strict_and_names_only_a_plain_host() {
+        let c = content_security_policy(Some("127.0.0.1:7878"));
+        for want in ["default-src 'self'", "script-src 'self';", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'", "object-src 'none'",
+                     "connect-src 'self' ws://127.0.0.1:7878 wss://127.0.0.1:7878;", "img-src 'self' data:"] {
+            assert!(c.contains(want), "{want} in {c}");
+        }
+        assert!(!c.contains("unsafe-eval") && !c.split(';').any(|d| d.trim().starts_with("script-src") && d.contains("unsafe-inline")), "{c}");
+        assert!(content_security_policy(Some("[::1]:7878")).contains("ws://[::1]:7878"));
+        // A Host that could add a directive or a source isn't put in it.
+        for bad in ["evil.example; script-src *", "a b", " ", "", "x'y", "h,*"] {
+            let c = content_security_policy(Some(bad));
+            assert!(c.contains("connect-src 'self';") && !c.contains("script-src *"), "{bad:?}: {c}");
+        }
+        assert!(content_security_policy(None).contains("connect-src 'self';"));
+    }
+
+    #[test]
+    fn pages_have_no_inline_script_or_style_element() {
+        for name in ["index.html", "login.html"] {
+            let (bytes, _) = asset(name).unwrap();
+            let html = String::from_utf8_lossy(bytes).to_lowercase();
+            assert!(!html.contains("<style"), "{name} has a <style> element");
+            for tag in html.split("<script").skip(1) {
+                assert!(tag.trim_start().starts_with("src=\"/static/"), "{name} has an inline script: {}", &tag[..tag.len().min(60)]);
+            }
+            assert!(!html.contains(" onclick=") && !html.contains(" onload=") && !html.contains("javascript:"), "{name}");
+        }
+    }
 }

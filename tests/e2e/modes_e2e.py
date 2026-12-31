@@ -707,6 +707,10 @@ def main():
         for bad in ("Bash(git push:*)", "Bash", "Bash(terraform apply:*)", "Bash(git:*)"):
             code, body = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": bad})
             assert code == 409 and body["info"]["hard_deny"] is True, (bad, code, body)
+        # Stopped on one rule: only that one (or a narrower one) is taken (H2).
+        for other in ("WebFetch", "WebFetch(domain:evil.example)", "Bash(curl:*)", "Read"):
+            code, body = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": other})
+            assert code == 409 and body["info"].get("stopped_on") == rule and "stopped on" in body["detail"], (other, code, body)
         assert task(tid)["status"] == "needs_you" and task(tid)["allowed_tools"] == []
         # The CLI command the card shows.
         r = subprocess.run([str(BIN), "allow", tid, rule, "--config", str(tmp / "crowmark.toml")], env=env(), capture_output=True, text=True, timeout=30)
@@ -727,7 +731,54 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
-    def hard_denied_tool_cant_be_allowed():
+    def double_click_continues_once():
+        # M2: two Allow clicks (or two Retries) at once are one continue.
+        import threading
+        def twice(path, body):
+            out = []
+            ts = [threading.Thread(target=lambda: out.append(call("POST", path, body))) for _ in range(2)]
+            [t.start() for t in ts]; [t.join() for t in ts]
+            return out
+        tid = planned_and_approved("[m][toolrefused] Twice allowed", "assisted")
+        status_is(tid, "needs_you")
+        seq = journal(tid)[-1]["seq"]
+        out = twice(f"/api/cm/tasks/{tid}/allow", {"rule": "WebFetch(domain:docs.rs)"})
+        assert sorted(c for c, _ in out) in ([200, 200], [200, 409]), out
+        assert [b["continued"] for c, b in out if c == 200].count(True) == 1, out
+        status_is(tid, "ready")
+        after = [e["kind"] for e in journal(tid) if e["seq"] > seq]
+        assert after.count("build.continue") == 1 and after.count("tool.allowed") == 1, after
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        tid = planned_and_approved("[m][login] Twice retried", "assisted")
+        status_is(tid, "needs_you")
+        seq = journal(tid)[-1]["seq"]
+        out = twice(f"/api/cm/tasks/{tid}/retry", None)
+        assert sorted(c for c, _ in out) == [200, 409], out
+        status_is(tid, "ready")
+        after = [e["kind"] for e in journal(tid) if e["seq"] > seq]
+        assert after.count("build.continue") == 1 and after.count("block.retried") == 1, after
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def security_headers_on_every_response():
+        for path in ("/", "/static/app.js", "/static/login.js", "/api/health", "/api/cm/state", "/static/nope"):
+            req = urllib.request.Request(URL + path, headers={"Authorization": f"Bearer {TOKEN}"})
+            try:
+                r = urllib.request.urlopen(req, timeout=10)
+            except urllib.error.HTTPError as e:
+                r = e
+            h = r.headers
+            csp = h.get("Content-Security-Policy") or ""
+            host = URL.split("://", 1)[1]
+            for want in ("default-src 'self'", "script-src 'self';", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'", "object-src 'none'",
+                         f"connect-src 'self' ws://{host} wss://{host};"):
+                assert want in csp, (path, want, csp)
+            assert "unsafe-eval" not in csp and "script-src 'self' 'unsafe-inline'" not in csp, csp
+            assert (h.get("X-Frame-Options"), h.get("X-Content-Type-Options"), h.get("Referrer-Policy")) == ("DENY", "nosniff", "no-referrer"), (path, dict(h))
+        page = urllib.request.urlopen(URL + "/", timeout=10).read().decode()
+        assert "<script>" not in page and "<style" not in page and 'src="/static/login.js"' in page, "the sign-in page has no inline script or style"
+
+
         tid = planned_and_approved("[m][pushrefused] Ship it", "auto")
         t = status_is(tid, "needs_you")
         q = t["question"]

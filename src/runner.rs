@@ -49,7 +49,7 @@ pub fn base_ref(ws: &Workspace, cfg: &SlotConfig, project: &str) -> String {
     if let Some(b) = cfg.project(project).and_then(|p| p.branch.clone()) {
         return b;
     }
-    crate::slot::git::current_branch(&ops::repo(&ws.root, ws.crow, project)).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into())
+    crate::slot::git::clone_head_branch(&ops::repo(&ws.root, ws.crow, project)).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into())
 }
 
 /// Make sure the task's worktree exists (a new branch named after the card,
@@ -58,11 +58,10 @@ pub fn base_ref(ws: &Workspace, cfg: &SlotConfig, project: &str) -> String {
 pub async fn ensure_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &str) -> Result<(String, String), String> {
     let (ws2, project, tree, sb) = (ws.clone(), project.to_string(), tree.to_string(), sandbox.to_string());
     blocking(move || {
-        let repo = project_repo(&ws2, &project);
         let cfg = SlotConfig::load(&ws2.root)?;
         let base = base_ref(&ws2, &cfg, &project);
         let head = if tree_path(&ws2, &tree).is_dir() {
-            crate::slot::git::branch_sha(&repo, &tree)?
+            crate::slot::git::branch_sha(&ops::mirror(&ws2.root, ws2.crow, &project)?, &tree)?
         } else {
             let sh = ops::sandbox_shell(sb);
             ops::add_tree(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, &sh)?.1
@@ -84,10 +83,10 @@ pub async fn remove_trees(ws: &Workspace, project: &str, tree: &str, sandbox: Op
     }).await
 }
 
-/// The commit a card's branch is at (read from the clone's refs, not its worktree).
+/// The commit a card's branch is at (read from this machine's copy of the clone).
 pub async fn branch_head(ws: &Workspace, project: &str, tree: &str) -> Result<String, String> {
-    let (repo, t) = (project_repo(ws, project), tree.to_string());
-    blocking(move || crate::slot::git::branch_sha(&repo, &t)).await
+    let (ws, p, t) = (ws.clone(), project.to_string(), tree.to_string());
+    blocking(move || crate::slot::git::branch_sha(&ops::mirror(&ws.root, ws.crow, &p)?, &t)).await
 }
 
 #[derive(Debug, Default, Clone)]
@@ -265,9 +264,11 @@ pub struct Changes {
 }
 
 pub async fn changes(ws: &Workspace, project: &str, tree: &str, base: &str, sandbox: Option<String>) -> Result<Changes, String> {
-    let (repo, t, b) = (project_repo(ws, project), tree.to_string(), base.to_string());
+    let (ws2, p, t, b) = (ws.clone(), project.to_string(), tree.to_string(), base.to_string());
     blocking(move || {
         use crate::slot::git;
+        // This machine's copy of the clone: host git never opens the clone itself.
+        let repo = ops::mirror(&ws2.root, ws2.crow, &p)?;
         let head = git::branch_sha(&repo, &t)?;
         let committed: Vec<String> = git::diff_commits(&repo, &b, &head, true)?.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
         let inside = sandbox.map(ops::sandbox_shell).and_then(|sh| ops::tree_changes(&t, &b, &sh).ok());
@@ -302,7 +303,7 @@ pub async fn review_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
     let (ws2, project, name, sb) = (ws.clone(), project.to_string(), format!("{tree}-review"), sandbox.to_string());
     let tree = tree.to_string();
     blocking(move || {
-        let head = crate::slot::git::branch_sha(&project_repo(&ws2, &project), &tree)?;
+        let head = crate::slot::git::branch_sha(&ops::mirror(&ws2.root, ws2.crow, &project)?, &tree)?;
         let sh = ops::sandbox_shell(sb);
         ops::add_detached(&ws2.root, ws2.crow, &project, &name, &head, &sh)?;
         Ok((name, head))

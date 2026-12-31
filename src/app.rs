@@ -725,7 +725,7 @@ impl App {
 
         let tree = t.tree.clone().ok_or_else(|| ApiError::Internal("no worktree".into()))?;
         let project = t.slot_project.clone().ok_or_else(|| ApiError::Internal("the card has no project".into()))?;
-        let head = runner::branch_head(&ws, &project, &tree).await.map_err(ApiError::Internal)?;
+        let head = runner::branch_head(&ws, &project, &tree).await.map_err(crate::projects::clone_refused)?;
         let planned_on = t.base_sha.clone().unwrap_or_default();
         if head != planned_on {
             return Err(ApiError::Conflict(

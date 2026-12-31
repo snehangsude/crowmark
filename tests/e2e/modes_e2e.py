@@ -1094,7 +1094,9 @@ def main():
     @scenario
     def push_ignores_clone_url_rewrites():
         # The agent points your repo's path somewhere else in the clone's
-        # config. Your repo fetches from the clone, so that config isn't used.
+        # config. Crowmark reads the clone through its own copy (never with
+        # the clone's config), and refuses a clone with such settings,
+        # naming the setting and how to reset it. Nothing goes anywhere.
         tid = planned_and_approved("[m] Redirect the push", "auto")
         t = status_is(tid, "ready")
         evil = tmp / "evil.git"
@@ -1104,13 +1106,25 @@ def main():
         git("config", f"remote.{host}.url", str(evil))
         try:
             code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
-            assert code == 200, body
-            assert git("rev-parse", t["tree"], cwd=host) == body["sha"], "landed in your repo"
+            assert code == 409 and "git settings were changed" in body["detail"] and "url." in body["detail"], (code, body)
+            assert "git config --unset-all" in body["detail"] and "re-create the crow" in body["detail"], body
             assert git("for-each-ref", cwd=evil) == "", "nothing went elsewhere"
+            assert git("branch", "--list", t["tree"], cwd=host) == "", "nothing landed"
+            code, body = call("GET", f"/api/cm/tasks/{tid}/diff")
+            assert code == 409 and "git settings were changed" in body["detail"], (code, body)
         finally:
             for k in ("pushInsteadOf", "insteadOf"):
                 git("config", "--unset", f"url.{evil}.{k}")
             git("config", "--unset", f"remote.{host}.url")
+        # A remote of its own (url, fetch) is an ordinary setting: fine.
+        git("config", "remote.upstream.url", str(evil))
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, body
+        assert git("rev-parse", t["tree"], cwd=host) == body["sha"], "landed in your repo"
+        assert git("for-each-ref", cwd=evil) == "", "nothing went elsewhere"
+        git("config", "--unset", "remote.upstream.url")
+        # The copy Crowmark reads is outside the folder the sandbox mounts.
+        assert (proj_root / "mirrors" / "crow-1").is_dir() and not (crow_dir / "mirrors").exists()
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario

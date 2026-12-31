@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::config::{ProjectSpec, SlotConfig};
-use super::paths::{crow_dir, sandbox_name, sanitize_ref, tasks_dir, worktree_dir, CONFIG_FILENAME};
+use super::paths::{crow_dir, mirror_dir, sandbox_name, sanitize_ref, tasks_dir, worktree_dir, CONFIG_FILENAME};
 use super::{env, git, hooks, sbx};
 
 fn project<'a>(cfg: &'a SlotConfig, root: &Path, name: &str) -> Result<&'a ProjectSpec, String> {
@@ -15,6 +15,20 @@ fn project<'a>(cfg: &'a SlotConfig, root: &Path, name: &str) -> Result<&'a Proje
 /// The crow's clone of a project.
 pub fn repo(root: &Path, crow: u32, project: &str) -> PathBuf {
     crow_dir(root, crow).join(project)
+}
+
+/// This machine's copy of the crow's clone of a project (a bare repo
+/// outside the shared folder), brought up to date with the clone's
+/// branches. Everything read about the clone's commits on this machine is
+/// read from it (`git::sync_mirror`); a clone whose git settings were
+/// changed is refused here.
+pub fn mirror(root: &Path, crow: u32, project: &str) -> Result<PathBuf, String> {
+    let m = mirror_dir(root, crow, project);
+    if let Some(p) = m.parent() {
+        crate::private::dir(p)?;
+    }
+    git::sync_mirror(&m, &repo(root, crow, project))?;
+    Ok(m)
 }
 
 /// Runs a shell script in the crow's folder and returns its stdout. In real
@@ -64,23 +78,24 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
     }
     let wt = worktree_dir(root, crow, name);
     let existing = std::fs::symlink_metadata(&wt).ok();
-    if existing.as_ref().is_some_and(|m| m.is_dir()) && git::branch_exists(&repo, name) {
+    let copy = mirror(root, crow, &proj.name)?;
+    if existing.as_ref().is_some_and(|m| m.is_dir()) && git::branch_exists(&copy, name) {
         // Made already (an earlier attempt at the same card): use it.
-        return Ok((wt.clone(), git::branch_sha(&repo, name)?));
+        return Ok((wt.clone(), git::branch_sha(&copy, name)?));
     }
     if existing.is_some() {
         return Err(format!("worktree {} already exists", wt.display()));
     }
     let to = format!("../{}", tree_rel(name));
     let reuse = format!("cd {} && git worktree prune && git worktree add --quiet {} {}", q(&proj.name), q(&to), q(name));
-    if git::branch_exists(&repo, name) {
+    if git::branch_exists(&copy, name) {
         // The card was planned before (moved back to todo): carry on from its branch.
         sh(&reuse)?;
     } else {
         let sha = git::fetch_branch(&repo, &proj.path, base).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
         if let Err(e) = sh(&format!("cd {} && git worktree prune && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
             // The branch appeared meanwhile: carry on from it.
-            if !git::branch_exists(&repo, name) || exists_no_follow(&wt) {
+            if !git::branch_exists(&mirror(root, crow, &proj.name)?, name) || exists_no_follow(&wt) {
                 return Err(e);
             }
             sh(&reuse)?;
@@ -89,7 +104,7 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
     if !wt.is_dir() {
         return Err(format!("the worktree didn't appear at {}", wt.display()));
     }
-    Ok((wt, git::branch_sha(&repo, name)?))
+    Ok((wt, git::branch_sha(&mirror(root, crow, &proj.name)?, name)?))
 }
 
 /// What a card's changes are measured from: where its branch forks from
@@ -100,13 +115,19 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
 /// point: then the base's tip, so every file that differs shows.
 pub fn diff_base(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, branch: &str) -> Result<String, String> {
     let proj = project(cfg, root, project_name)?;
-    let repo = repo(root, crow, &proj.name);
-    let head = git::branch_sha(&repo, branch)?;
-    let tip = git::fetch_branch(&repo, &proj.path, base).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
-    Ok(match git::merge_base(&repo, &head, &tip) {
+    let copy = mirror(root, crow, &proj.name)?;
+    let head = git::branch_sha(&copy, branch)?;
+    // Your base, read from your repo into the copy (not through the clone).
+    let tip = git::fetch_base(&copy, &proj.path, base, &base_ref_name(base)).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
+    Ok(match git::merge_base(&copy, &head, &tip) {
         Ok(mb) if git::is_ancestor(&proj.path, &mb, &tip) => mb,
         _ => tip,
     })
+}
+
+/// Where the copy keeps your repo's `base` branch.
+fn base_ref_name(base: &str) -> String {
+    format!("refs/crowmark/base/{base}")
 }
 
 /// A detached worktree `name` at `sha` (the reviewer's), replacing any old one.
@@ -165,20 +186,22 @@ pub fn tree_changes(name: &str, base: &str, sh: Shell) -> Result<TreeChanges, St
 pub fn pull(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, sh: Shell) -> Result<String, String> {
     let proj = project(cfg, root, project_name)?;
     let repo = repo(root, crow, &proj.name);
-    let branch = git::current_branch(&repo)?;
+    let copy = mirror(root, crow, &proj.name)?;
+    let branch = git::clone_head_branch(&repo)?;
     if branch.is_empty() {
         return Err(format!("{} is on a detached HEAD; check out a branch first", repo.display()));
     }
-    let before = git::commit_sha(&repo, "HEAD")?;
-    let sha = git::fetch_branch(&repo, &proj.path, &branch).map_err(|e| format!("pull {branch} from {}: {e}", proj.path.display()))?;
-    if sha == before || git::is_ancestor(&repo, &sha, &before) {
+    let before = git::branch_sha(&copy, &branch)?;
+    let sha = git::fetch_base(&copy, &proj.path, &branch, &base_ref_name(&branch)).map_err(|e| format!("pull {branch} from {}: {e}", proj.path.display()))?;
+    if sha == before || git::is_ancestor(&copy, &sha, &before) {
         return Ok(format!("{branch} is up to date"));
     }
-    if !git::is_ancestor(&repo, &before, &sha) {
+    if !git::is_ancestor(&copy, &before, &sha) {
         return Err(format!("{branch} in the crow's clone has commits your repo doesn't: not a fast-forward"));
     }
+    git::fetch_branch(&repo, &proj.path, &branch).map_err(|e| format!("pull {branch} from {}: {e}", proj.path.display()))?;
     sh(&format!("cd {} && git merge --ff-only --quiet {}", q(&proj.name), q(&sha)))?;
-    let after = git::commit_sha(&repo, "HEAD")?;
+    let after = git::branch_sha(&mirror(root, crow, &proj.name)?, &branch)?;
     Ok(format!("{branch}: {} → {}", &before[..10], &after[..10]))
 }
 
@@ -203,16 +226,18 @@ pub struct Staged {
 pub fn stage_branch(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, branch: &str) -> Result<Staged, String> {
     let proj = project(cfg, root, project_name)?;
     let repo = repo(root, crow, &proj.name);
-    if !git::branch_exists(&repo, branch) {
+    // Read from this machine's copy of the clone, never the clone itself.
+    let copy = mirror(root, crow, &proj.name)?;
+    if !git::branch_exists(&copy, branch) {
         return Err(format!("branch {branch:?} doesn't exist in {}", repo.display()));
     }
-    let sha = git::branch_sha(&repo, branch)?;
+    let sha = git::branch_sha(&copy, branch)?;
     let host = proj.path.clone();
     let before = git::refs(&host)?;
     let known = git::tip_commits(&host)?;
     let holding = incoming_ref(branch);
-    // Your repo fetches from the clone (the clone's config can't redirect it).
-    git::fetch_sha(&host, &repo, &sha, &holding)?;
+    // Your repo fetches from the copy (nothing of the clone's config is read).
+    git::fetch_sha(&host, &copy, &sha, &holding)?;
     if git::commit_sha(&host, &holding)? != sha {
         drop_staged(&host, branch);
         return Err("the branch changed while it was being sent".into());
@@ -525,23 +550,41 @@ mod tests {
         assert!(git::commit_sha(&host, &incoming_ref("sy-1")).is_err());
         assert!(stage_branch(&root, &cfg, 1, "web", "nope").is_err());
         // The clone's config can't send the push elsewhere: URL rewrites
-        // and a remote named like your repo's path are the clone's, and your
-        // repo is the one that fetches.
+        // and a remote named like your repo's path are the clone's. Your
+        // repo fetches from this machine's copy, and a clone with such
+        // settings is refused outright, naming the first one.
         let evil = d.path().join("evil.git");
         testutil::git(d.path(), &["init", "-q", "--bare", evil.to_str().unwrap()]);
         let clone = repo(&root, 1, "web");
         let (h, e) = (host.to_str().unwrap(), evil.to_str().unwrap());
-        for (k, v) in [(format!("url.{e}.pushInsteadOf"), h), (format!("url.{e}.insteadOf"), h), (format!("remote.{h}.url"), e), (format!("remote.{h}.pushurl"), e)] {
-            testutil::git(&clone, &["config", &k, v]);
+        let rewrites = [(format!("url.{e}.pushInsteadOf"), h), (format!("url.{e}.insteadOf"), h), (format!("remote.{h}.url"), e), (format!("remote.{h}.pushurl"), e)];
+        for (k, v) in &rewrites {
+            testutil::git(&clone, &["config", k, v]);
         }
         // (A push from the clone would have gone to the other repo.)
         testutil::git(&clone, &["push", "-q", h, &format!("{sha}:refs/heads/stolen")]);
         assert!(!testutil::git(&evil, &["for-each-ref"]).is_empty() && !git::branch_exists(&host, "stolen"));
         testutil::git(&evil, &["update-ref", "-d", "refs/heads/stolen"]);
         testutil::commit(&wt, "more.txt", "m", "more");
+        let refused = stage_branch(&root, &cfg, 1, "web", "sy-1").err().expect("a clone with URL rewrites is refused");
+        assert!(refused.starts_with(git::CLONE_REFUSED) && refused.contains("url."), "{refused}");
+        assert!(testutil::git(&evil, &["for-each-ref"]).is_empty() && git::commit_sha(&host, &incoming_ref("sy-1")).is_err(), "nothing went anywhere");
+        assert!(add_tree(&root, &cfg, 1, "web", "main", "sy-7", &sh).unwrap_err().starts_with(git::CLONE_REFUSED));
+        assert!(diff_base(&root, &cfg, 1, "web", "main", "sy-1").unwrap_err().starts_with(git::CLONE_REFUSED));
+        assert!(pull(&root, &cfg, 1, "web", &sh).unwrap_err().starts_with(git::CLONE_REFUSED));
+        // Even with the tripwire out of the way (the settings written after
+        // it looked), the copy's fetch and your repo's fetch from the copy
+        // read none of them: the branch lands in your repo, nowhere else.
+        let copy = mirror_dir(&root, 1, "web");
+        git::fetch_sha(&copy, &clone, &git::branch_sha(&clone, "sy-1").unwrap(), "refs/heads/sy-1").unwrap();
+        git::fetch_sha(&host, &copy, &git::branch_sha(&copy, "sy-1").unwrap(), &incoming_ref("sy-1")).unwrap();
+        assert!(testutil::git(&evil, &["for-each-ref"]).is_empty(), "nothing went to the other repo");
+        drop_staged(&host, "sy-1");
+        for (k, _) in &rewrites {
+            testutil::git(&clone, &["config", "--unset-all", k]);
+        }
         let s3 = stage_branch(&root, &cfg, 1, "web", "sy-1").unwrap().sha;
         assert_eq!(git::commit_sha(&host, &incoming_ref("sy-1")).unwrap(), s3, "landed in your repo");
-        assert!(testutil::git(&evil, &["for-each-ref"]).is_empty(), "nothing went to the other repo");
         land_branch(&host, "sy-1", &s3).unwrap();
         // Your branch moved on separately: refused, not overwritten.
         testutil::git(&host, &["checkout", "-q", "sy-1"]);

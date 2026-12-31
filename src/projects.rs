@@ -43,6 +43,11 @@ fn bad(m: impl Into<String>) -> ApiError {
     ApiError::Bad(m.into())
 }
 
+/// A clone Crowmark won't run git on (`git::check_clone`) is yours to fix: 409.
+pub(crate) fn clone_refused(e: String) -> ApiError {
+    if e.contains(git::CLONE_REFUSED) { ApiError::Conflict(e, json!({"clone_refused": true})) } else { ApiError::Internal(e) }
+}
+
 fn conflict(m: impl Into<String>) -> ApiError {
     ApiError::Conflict(m.into(), json!({}))
 }
@@ -386,7 +391,7 @@ impl App {
         const CAP: usize = 400_000;
         let path = runner::tree_path(&ws, &tree);
         let sandbox = if path.is_dir() { self.sandbox_of(&t).or_else(|| runner::agent1(&ws).ok()) } else { None };
-        let c = runner::changes(&ws, &project, &tree, &base, sandbox).await.map_err(ApiError::Internal)?;
+        let c = runner::changes(&ws, &project, &tree, &base, sandbox).await.map_err(clone_refused)?;
         let (text, files, secrets) = (c.diff, c.files, c.secrets);
         let truncated = text.len() > CAP;
         let shown = if truncated { text[..text.floor_char_boundary(CAP)].to_string() } else { text };
@@ -551,7 +556,7 @@ impl App {
                     let clone = ops::repo(&ws2.root, ws2.crow, &p.name);
                     let board = ws2.projects.iter().find(|(_, n)| *n == &p.name).map(|(id, _)| id.clone());
                     json!({"name": p.name, "repo": p.path, "board_project": board, "cloned": git::is_git_repo(&clone),
-                           "branch": git::current_branch(&clone).ok(), "base": runner::base_ref(&ws2, &cfg, &p.name)})
+                           "branch": git::clone_head_branch(&clone).ok(), "base": runner::base_ref(&ws2, &cfg, &p.name)})
                 }).collect::<Vec<_>>()
             }).await.unwrap_or_default();
             let (running, held) = {

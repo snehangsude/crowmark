@@ -7,6 +7,7 @@
 //!   .env.agents              redacted secrets copied into clones
 //!   hooks/<phase>/           post-clone, post-setup
 //!   runs/<run_id>/           headless transcripts (outside the sandbox)
+//!   mirrors/crow-<n>/<project>.git   this machine's copy of crow n's clone (outside the sandbox)
 //!   crow-<n>/<project>/      crow n's clone (shared by its agents)
 //!   crow-<n>/trees/<ref>/    one worktree per card
 //!   crow-<n>/tasks/          shared scratchpad
@@ -37,6 +38,8 @@ pub fn tasks_dir(root: &Path, crow: u32) -> PathBuf { crow_dir(root, crow).join(
 pub fn trees_dir(root: &Path, crow: u32) -> PathBuf { crow_dir(root, crow).join("trees") }
 pub fn worktree_dir(root: &Path, crow: u32, r: &str) -> PathBuf { trees_dir(root, crow).join(sanitize_ref(r)) }
 pub fn runs_dir(root: &Path) -> PathBuf { root.join("runs") }
+/// The bare repo this machine keeps of a crow's clone (see `git::sync_mirror`).
+pub fn mirror_dir(root: &Path, crow: u32, project: &str) -> PathBuf { root.join("mirrors").join(format!("crow-{crow}")).join(format!("{}.git", sanitize_ref(project))) }
 
 /// The crows a project folder has (`crow-<n>/` folders), lowest first.
 pub fn crows(root: &Path) -> Vec<u32> {

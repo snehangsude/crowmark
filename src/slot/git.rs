@@ -7,6 +7,22 @@
 //! status or worktree diff: those run inside the sandbox, see `ops`), and
 //! every call carries `HARDEN`, which switches off the settings that run
 //! programs for the commands used here.
+//!
+//! Three layers, because a list of "settings that run programs" is never
+//! complete (a promisor remote's `uploadpack` ran on a lazy fetch):
+//!
+//! 1. `harden`: the `-c` overrides and environment on every call, with lazy
+//!    fetching off (`GIT_NO_LAZY_FETCH`): a missing object is an error, never
+//!    a fetch from a remote the clone's config names.
+//! 2. A copy only this machine writes (`sync_mirror`): a bare repo outside
+//!    the shared folder that fetches the clone's branches. Diffs, logs and
+//!    the push read the copy, so host git never opens the clone as its
+//!    repository: on the clone's side only `git upload-pack` runs, which git
+//!    designs for repos you don't trust.
+//! 3. A tripwire (`check_clone`): before that fetch, the clone's config is
+//!    read as a plain file and anything outside a short allowlist refuses
+//!    the clone (fail closed, naming the key). The check and the fetch are
+//!    two steps, so this is the alarm, not the lock: 1 and 2 are the locks.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,12 +46,23 @@ fn harden(c: &mut Command) {
         "protocol.allow=never", "protocol.file.allow=always", "fetch.recurseSubmodules=false",
         "push.recurseSubmodules=no", "push.followTags=false", "submodule.recurse=false", "gc.auto=0", "maintenance.auto=false",
         "fetch.writeCommitGraph=false", "fetch.fsckObjects=true", "transfer.fsckObjects=true",
+        "core.gitProxy=", "core.editor=true", "sequence.editor=true", "diff.textconv=", "uploadpack.packObjectsHook=", "fetch.negotiationAlgorithm=default",
+        "remote.origin.uploadpack=git-upload-pack", "remote.origin.receivepack=git-receive-pack",
+        "core.sparseCheckout=false", "fetch.bundleURI=", "transfer.bundleURI=false", "fetch.showForcedUpdates=false",
     ] {
         c.arg("-c").arg(kv);
     }
     // Replace refs (which an agent can write) don't change what a commit is.
     c.env("GIT_NO_REPLACE_OBJECTS", "1");
-    c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+    // A missing object is an error, never a fetch: with `extensions.partialClone`
+    // and a promisor remote in the clone's config, a lazy fetch runs that
+    // remote's `uploadpack` (any command) on this machine.
+    c.env("GIT_NO_LAZY_FETCH", "1");
+    c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat").env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+              "GIT_NAMESPACE", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"] {
+        c.env_remove(k);
+    }
 }
 
 fn command(args: &[&str], cwd: Option<&Path>) -> Command {
@@ -128,8 +155,9 @@ pub fn is_git_repo(p: &Path) -> bool {
     p.join(".git").exists()
 }
 
+/// A checkout, or a bare repo (the copies `sync_mirror` keeps).
 fn need_repo(p: &Path, what: &str) -> Result<(), String> {
-    if is_git_repo(p) { Ok(()) } else { Err(format!("{what}: {}", p.display())) }
+    if is_git_repo(p) || (p.join("HEAD").is_file() && p.join("objects").is_dir()) { Ok(()) } else { Err(format!("{what}: {}", p.display())) }
 }
 
 /// Branch and ref names we pass to git: no option look-alikes, nothing git rejects.
@@ -187,6 +215,171 @@ pub fn clone_local(src: &Path, dest: &Path, branch: Option<&str>) -> Result<(), 
     run(&a, None).map(|_| ())
 }
 
+/// How every refusal by `check_clone` starts (callers turn it into a 409).
+pub const CLONE_REFUSED: &str = "this clone's git settings were changed in a way Crowmark won't run on your machine";
+
+fn refused(clone: &Path, what: &str, fix: &str) -> String {
+    let shown: String = what.chars().filter(|c| !c.is_control()).take(120).collect();
+    let name = clone.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    format!("{CLONE_REFUSED}: {shown}. To reset it: {fix} inside the sandbox (in {name}/), or re-create the crow.")
+}
+
+/// Is this setting one a clone Crowmark made (or an agent working normally
+/// in it) has? Keys as `git config --list` prints them: section and variable
+/// in lowercase, the subsection as written.
+pub fn config_key_allowed(key: &str, value: &str) -> bool {
+    let Some((section, rest)) = key.split_once('.') else { return false };
+    let (sub, var) = match rest.rsplit_once('.') {
+        Some((s, v)) => (Some(s), v),
+        None => (None, rest),
+    };
+    let falsy = matches!(value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0");
+    match (section, sub, var) {
+        // 1 only so that `extensions.objectformat` (a sha256 repo) can be
+        // there; the extensions themselves are listed below.
+        ("core", None, "repositoryformatversion") => matches!(value, "0" | "1"),
+        ("core", None, "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode" | "symlinks" | "autocrlf" | "eol") => true,
+        ("user", None, "name" | "email") => true,
+        ("branch", Some(_), "remote" | "merge" | "rebase") => true,
+        ("remote", Some(_), "url" | "fetch") => true,
+        ("gc", None, "auto") => true,
+        ("init", None, "defaultbranch") => true,
+        ("pull", None, _) => true,
+        ("push", None, "default") => true,
+        ("commit", None, "gpgsign") => falsy,
+        ("extensions", None, "worktreeconfig" | "objectformat") => true,
+        ("safe", None, _) => true,
+        _ => false,
+    }
+}
+
+/// The settings in one config file, read as a plain file: no repository is
+/// opened and no include is followed.
+fn config_entries(file: &Path) -> Result<Vec<(String, String)>, String> {
+    let f = file.to_string_lossy().to_string();
+    let mut c = command(&["config", "--file", &f, "--no-includes", "--list", "-z"], Some(&std::env::temp_dir()));
+    let out = c.output().map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|e| !e.is_empty()).map(|e| match e.split_once('\n') {
+        Some((k, v)) => (k.to_string(), v.to_string()),
+        None => (e.to_string(), String::new()),
+    }).collect())
+}
+
+/// The tripwire: refuse a crow's clone whose `.git` isn't shaped like one
+/// Crowmark made, or whose config (and worktree configs) has a setting
+/// outside `config_key_allowed`. An agent can write all of it; this names
+/// what it changed. It can change it again right after the check, so
+/// nothing relies on this alone (see the module's notes).
+pub fn check_clone(clone: &Path) -> Result<(), String> {
+    let dot = clone.join(".git");
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+    let real_file = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_file()).unwrap_or(false);
+    let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    if !real_dir(&dot) {
+        return Err(refused(clone, ".git isn't a folder (a link or a gitdir file)", "restore the clone's .git folder"));
+    }
+    for d in ["objects", "refs"] {
+        if !real_dir(&dot.join(d)) {
+            return Err(refused(clone, &format!(".git/{d} isn't a folder"), &format!("restore .git/{d}")));
+        }
+    }
+    for f in ["config", "HEAD"] {
+        if !real_file(&dot.join(f)) {
+            return Err(refused(clone, &format!(".git/{f} isn't a plain file"), &format!("restore .git/{f}")));
+        }
+    }
+    // Objects borrowed from somewhere else on this machine, or a shared .git.
+    for f in ["commondir", "objects/info/alternates", "objects/info/http-alternates"] {
+        let p = dot.join(f);
+        if there(&p) && std::fs::symlink_metadata(&p).map(|m| !m.is_file() || m.len() > 0).unwrap_or(true) {
+            return Err(refused(clone, &format!(".git/{f}"), &format!("delete .git/{f}")));
+        }
+    }
+    let mut files = vec![dot.join("config")];
+    if there(&dot.join("config.worktree")) {
+        files.push(dot.join("config.worktree"));
+    }
+    if let Ok(rd) = std::fs::read_dir(dot.join("worktrees")) {
+        files.extend(rd.flatten().map(|e| e.path().join("config.worktree")).filter(|p| there(p)));
+    }
+    for f in files {
+        if !real_file(&f) {
+            return Err(refused(clone, &format!("{} isn't a plain file", f.strip_prefix(clone).unwrap_or(&f).display()), "restore it"));
+        }
+        let entries = config_entries(&f).map_err(|_| refused(clone, &format!("{} can't be read as git config", f.strip_prefix(clone).unwrap_or(&f).display()), "fix it"))?;
+        if let Some((k, _)) = entries.iter().find(|(k, v)| !config_key_allowed(k, v)) {
+            return Err(refused(clone, k, &format!("run `git config --unset-all {}`", shell_word(k))));
+        }
+    }
+    Ok(())
+}
+
+/// A config key as one shell word, for the hint (keys are agent-written).
+fn shell_word(k: &str) -> String {
+    let k: String = k.chars().filter(|c| !c.is_control()).take(120).collect();
+    if k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) { k } else { format!("'{}'", k.replace('\'', "'\\''")) }
+}
+
+/// One sync of a copy at a time (two fetches into it would fight over refs).
+fn mirror_lock(mirror: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(mirror.to_path_buf()).or_default().clone()
+}
+
+/// The copy's own fetch from the clone, without the tripwire (so the tests
+/// can show that this alone runs nothing the clone's config names).
+fn mirror_fetch(mirror: &Path, clone: &Path) -> Result<(), String> {
+    if !mirror.join("HEAD").is_file() {
+        if let Some(p) = mirror.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        let m = mirror.to_string_lossy().to_string();
+        // The same object format as the clone (the plain file says which).
+        let sha256 = config_entries(&clone.join(".git/config")).map(|e| e.iter().any(|(k, v)| k == "extensions.objectformat" && v == "sha256")).unwrap_or(false);
+        let mut a = vec!["init", "--quiet", "--bare", "--initial-branch=crowmark-unused"];
+        if sha256 {
+            a.push("--object-format=sha256");
+        }
+        a.extend(["--", m.as_str()]);
+        run(&a, Some(&std::env::temp_dir()))?;
+    }
+    // An absolute path, so it can't be read as a remote's name.
+    let src = std::path::absolute(clone).map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    git_c(mirror, &["-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "--prune", "--force", "--no-write-fetch-head", "--no-recurse-submodules",
+                    "--no-auto-gc", "--no-auto-maintenance", "--", &src, "+refs/heads/*:refs/heads/*"]).map(|_| ())
+}
+
+/// Bring the copy this machine keeps of a crow's clone (`mirror`, a bare
+/// repo outside the shared folder) up to date with the clone's branches,
+/// after `check_clone`. Everything Crowmark reads about the clone's commits
+/// it reads from the copy. A clone with objects missing or broken fails
+/// here (the transfer is checked), which is the point.
+pub fn sync_mirror(mirror: &Path, clone: &Path) -> Result<(), String> {
+    need_repo(clone, "Not a git repository")?;
+    check_clone(clone)?;
+    let lock = mirror_lock(mirror);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    mirror_fetch(mirror, clone).map_err(|e| format!("could not read the crow's clone {}: {e}", clone.display()))
+}
+
+/// The branch the clone has checked out, read from its `.git/HEAD` as a
+/// plain file (git isn't run in the clone). "" for a detached HEAD.
+pub fn clone_head_branch(clone: &Path) -> Result<String, String> {
+    let p = clone.join(".git/HEAD");
+    let m = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    if !m.is_file() || m.len() > 1024 {
+        return Err(format!("{} isn't a HEAD file", p.display()));
+    }
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(match text.trim().strip_prefix("ref: refs/heads/") {
+        Some(b) if valid_branch(b) => b.to_string(),
+        _ => String::new(),
+    })
+}
+
 /// Bring `branch` from `source` (your repo) into the crow's clone `repo`, and
 /// return the commit it's at in your repo. The clone's own branch of that
 /// name is moved too unless it's checked out there (then only the objects
@@ -202,8 +395,21 @@ pub fn fetch_branch(repo: &Path, source: &Path, branch: &str) -> Result<String, 
     Ok(sha)
 }
 
-/// Bring commit `sha` (and its history) from the crow's clone `src` into
-/// `repo` (your repo) as `dest_ref`; any existing value is replaced.
+/// Copy `branch` from `source` (your repo) into `repo` (the copy this
+/// machine keeps) as `dest_ref`, and return its commit. Your repo's config
+/// decides nothing here either: the path is absolute and only its
+/// `git upload-pack` runs.
+pub fn fetch_base(repo: &Path, source: &Path, branch: &str, dest_ref: &str) -> Result<String, String> {
+    need_repo(source, "Source is not a git repository")?;
+    need_branch(branch)?;
+    let sha = branch_sha(source, branch)?;
+    fetch_sha(repo, source, &sha, dest_ref)?;
+    Ok(sha)
+}
+
+/// Bring commit `sha` (and its history) from `src` into `repo` as
+/// `dest_ref`; any existing value is replaced. For a push, `src` is the copy
+/// this machine keeps of the crow's clone and `repo` is your repo.
 ///
 /// Your repo fetches; the clone doesn't push. A push runs in the clone and
 /// reads its config, which an agent can write: `url.<x>.pushInsteadOf`,
@@ -463,6 +669,109 @@ mod tests {
         assert!(real.join("g.txt").exists());
     }
 
+    /// Every setting an agent could write into the clone's config to get a
+    /// program run (or an object read) on this machine: (key, value). `CMD`
+    /// stands for the command.
+    fn dangerous(cmd: &str, other: &str) -> Vec<(String, String)> {
+        let c = cmd.to_string();
+        let mut v: Vec<(String, String)> = [
+            ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none"),
+            ("remote.origin.vcs", "pwn"), ("remote.origin.proxy", "http://127.0.0.1:1"), ("remote.origin.pushurl", other),
+            ("remote.origin.tagopt", "--tags"), ("remote.origin.mirror", "true"),
+            ("core.worktree", "/"), ("core.attributesFile", "/dev/null"), ("core.excludesFile", "/dev/null"),
+            ("protocol.ext.allow", "always"), ("protocol.allow", "always"), ("http.proxy", "http://127.0.0.1:1"), ("http.sslVerify", "false"),
+            ("receive.denyCurrentBranch", "ignore"), ("receive.fsckObjects", "false"), ("uploadpack.allowFilter", "true"),
+            ("commit.gpgsign", "true"), ("fetch.fsckObjects", "false"), ("transfer.fsckObjects", "false"), ("submodule.recurse", "true"),
+            ("core.sparseCheckout", "true"), ("core.repositoryformatversion", "2"), ("extensions.refStorage", "reftable"),
+        ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for k in ["remote.origin.uploadpack", "remote.origin.receivepack", "core.fsmonitor", "core.sshCommand", "core.gitProxy", "core.alternateRefsCommand",
+                  "core.pager", "core.editor", "core.askPass", "sequence.editor", "filter.x.clean", "filter.x.smudge", "filter.x.process", "diff.external",
+                  "diff.x.textconv", "diff.x.command", "merge.x.driver", "credential.helper", "uploadpack.packObjectsHook", "gpg.program",
+                  "gpg.ssh.program", "pager.diff", "pager.log", "interactive.diffFilter", "sendemail.smtpserver"] {
+            v.push((k.to_string(), if k.starts_with("remote.") { format!("{c}; git-upload-pack") } else { c.clone() }));
+        }
+        v.push(("alias.diff".into(), format!("!{c}")));
+        v.push(("alias.x".into(), format!("!{c}")));
+        v.push(("core.hooksPath".into(), other.to_string()));
+        v.push((format!("url.{other}.insteadOf"), "/".into()));
+        v.push((format!("url.{other}.pushInsteadOf"), "/".into()));
+        v.push(("include.path".into(), other.to_string()));
+        v.push(("includeIf.gitdir:/.path".into(), other.to_string()));
+        v.push(("includeIf.onbranch:main.path".into(), other.to_string()));
+        v
+    }
+
+    fn set_config(repo: &Path, k: &str, v: &str) {
+        let f = repo.join(".git/config");
+        assert!(Command::new("git").args(["config", "--file"]).arg(&f).args([k, v]).status().unwrap().success(), "{k}");
+    }
+
+    /// The clone after an agent deleted an object git will want (so git
+    /// would go and fetch it): returns (the clone's old head, the new one).
+    fn clone_missing_a_blob(real: &Path, slot: &Path) -> (String, String) {
+        clone_local(real, slot, None).unwrap();
+        commit(real, "b.txt", "bbb\n", "two");
+        let base = commit_sha(slot, "HEAD").unwrap();
+        let head = fetch_branch(slot, real, "main").unwrap();
+        git(slot, &["update-ref", "refs/heads/work", &head]);
+        let blob = git(slot, &["rev-parse", &format!("{head}:b.txt")]);
+        let loose = slot.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        if !loose.is_file() {
+            // Arrived in a pack: unpack it so one object can be deleted.
+            for e in std::fs::read_dir(slot.join(".git/objects/pack")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pack")) {
+                let moved = slot.join("moved.pack");
+                std::fs::rename(e.path(), &moved).unwrap();
+                let _ = std::fs::remove_file(e.path().with_extension("idx"));
+                let f = std::fs::File::open(&moved).unwrap();
+                assert!(Command::new("git").arg("-C").arg(slot).arg("unpack-objects").arg("-q").stdin(f).status().unwrap().success());
+            }
+        }
+        std::fs::remove_file(&loose).expect("the blob as a loose object");
+        (base, head)
+    }
+
+    /// C1: `extensions.partialClone` + a promisor remote whose `uploadpack`
+    /// is a command + a deleted object = git "lazily fetches" the object by
+    /// running that command, on this machine, in the middle of a diff.
+    #[test]
+    fn lazy_fetch_cannot_run_programs() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, slot) = (d.path().join("real"), d.path().join("slot"));
+        repo(&real);
+        let (base, head) = clone_missing_a_blob(&real, &slot);
+        let pwned = d.path().join("pwned");
+        set_config(&slot, "extensions.partialClone", "origin");
+        set_config(&slot, "remote.origin.promisor", "true");
+        set_config(&slot, "remote.origin.uploadpack", &format!("touch {}; git-upload-pack", pwned.display()));
+        // (Without the hardening it does run: this is the exploit. On a
+        // copy, because that fetch brings the object back.)
+        let twin = d.path().join("twin");
+        copy_dir(&slot, &twin);
+        let plain = Command::new("git").arg("-C").arg(&twin).args(["-c", "core.pager=cat", "diff", &base, &head, "--"]).env_remove("GIT_NO_LAZY_FETCH").output().unwrap();
+        assert!(pwned.exists(), "the repro no longer reproduces: {}", String::from_utf8_lossy(&plain.stderr));
+        std::fs::remove_file(&pwned).unwrap();
+
+        // Every read Crowmark does, straight on the clone: an error at most.
+        assert!(diff_commits(&slot, &base, &head, false).is_err(), "the object is missing: an error, not a fetch");
+        let _ = diff_commits(&slot, &base, &head, true);
+        let _ = diff_text(&slot, &base, &head);
+        let _ = history_patch(&slot, &base, &head);
+        let _ = new_history(&slot, &head, &[base.clone()]);
+        let _ = new_files(&slot, &head, &[base.clone()]);
+        let _ = merge_base(&slot, &base, &head);
+        let _ = fetch_branch(&slot, &real, "main");
+        let _ = fetch_sha(&real, &slot, &head, "refs/crowmark/incoming/x");
+        assert!(!pwned.exists(), "a lazy fetch ran the clone's uploadpack");
+        // The copy's fetch from it (upload-pack on the clone's side): the same.
+        let mirror = d.path().join("mirrors/slot.git");
+        assert!(mirror_fetch(&mirror, &slot).is_err(), "a clone with an object missing can't be copied");
+        assert!(!pwned.exists(), "the copy's fetch ran the clone's uploadpack");
+        // And the tripwire names what was changed, before any of that.
+        let e = sync_mirror(&mirror, &slot).unwrap_err();
+        assert!(e.starts_with(CLONE_REFUSED) && (e.contains("extensions.partialclone") || e.contains("remote.origin.promisor")) && e.contains("re-create the crow"), "{e}");
+        assert!(!pwned.exists());
+    }
+
     #[test]
     fn repo_config_cannot_run_programs() {
         let d = tempfile::tempdir().unwrap();
@@ -472,24 +781,152 @@ mod tests {
         clone_local(&real, &slot, None).unwrap();
         let pwned = d.path().join("pwned");
         let cmd = format!("touch {}", pwned.display());
-        // What an agent could write into the clone's .git.
-        for (k, v) in [("core.fsmonitor", cmd.as_str()), ("diff.external", cmd.as_str()), ("core.alternateRefsCommand", cmd.as_str()),
-                       ("core.pager", cmd.as_str()), ("diff.x.textconv", cmd.as_str()), ("diff.x.command", cmd.as_str())] {
-            Command::new("git").arg("-C").arg(&slot).args(["config", k, v]).status().unwrap();
+        // What an agent could write into the clone's .git: every setting at
+        // once (but the ones that stop git reading the repo at all), an
+        // included file with more, hooks in the usual place and in hooksPath.
+        let other = d.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let included = d.path().join("included.cfg");
+        std::fs::write(&included, format!("[core]\n\tfsmonitor = {cmd}\n\tpager = {cmd}\n[diff]\n\texternal = {cmd}\n")).unwrap();
+        for (k, v) in dangerous(&cmd, other.to_str().unwrap()) {
+            if matches!(k.as_str(), "core.repositoryformatversion" | "extensions.refStorage" | "core.worktree") {
+                continue;
+            }
+            let v = if k.ends_with(".path") { included.to_str().unwrap().to_string() } else { v };
+            set_config(&slot, &k, &v);
         }
-        std::fs::write(slot.join(".gitattributes"), "* diff=x\n").unwrap();
-        let hook = slot.join(".git/hooks/reference-transaction");
-        std::fs::write(&hook, format!("#!/bin/sh\n{cmd}\n")).unwrap();
-        #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        std::fs::write(slot.join(".gitattributes"), "* diff=x filter=x merge=x\n").unwrap();
+        std::fs::create_dir_all(slot.join(".git/info")).unwrap();
+        std::fs::write(slot.join(".git/info/attributes"), "* diff=x filter=x merge=x\n").unwrap();
+        for dir in [slot.join(".git/hooks"), other.clone()] {
+            for name in ["reference-transaction", "post-checkout", "pre-auto-gc", "post-merge", "pre-receive", "update", "post-receive", "post-update", "pre-push", "fsmonitor-watchman"] {
+                let hook = dir.join(name);
+                std::fs::write(&hook, format!("#!/bin/sh\n{cmd}\n")).unwrap();
+                #[cfg(unix)]
+                { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+            }
+        }
         commit(&real, "b.txt", "b", "two");
-        let sha = fetch_branch(&slot, &real, "main").unwrap();
-        let base = commit_sha(&slot, "HEAD").unwrap();
-        diff_commits(&slot, &base, &sha, false).unwrap();
-        history_patch(&slot, &base, &sha).unwrap();
-        current_branch(&slot).unwrap();
-        fetch_sha(&real, &slot, &sha, "refs/crowmark/incoming/x").unwrap();
+        let base = branch_sha(&real, "main~1").or_else(|_| commit_sha(&real, "HEAD~1")).unwrap();
+        // Straight on the clone (each may fail; none may run anything).
+        let sha = fetch_branch(&slot, &real, "main").unwrap_or_else(|_| branch_sha(&real, "main").unwrap());
+        let _ = diff_commits(&slot, &base, &sha, false);
+        let _ = diff_text(&slot, &base, &sha);
+        let _ = history_patch(&slot, &base, &sha);
+        let _ = new_history(&slot, &sha, &[base.clone()]);
+        let _ = current_branch(&slot);
+        let _ = refs(&slot);
+        let _ = tip_commits(&slot);
+        let _ = merge_base(&slot, &base, &sha);
+        let _ = fetch_sha(&real, &slot, &sha, "refs/crowmark/incoming/x");
         assert!(!pwned.exists(), "a setting in the clone's config ran a program");
+        // The way Crowmark reads a clone now: its own copy fetches the
+        // clone's branches, and everything is read from the copy.
+        let mirror = d.path().join("mirrors/slot.git");
+        mirror_fetch(&mirror, &slot).unwrap();
+        let head = branch_sha(&mirror, "main").unwrap();
+        diff_commits(&mirror, &head, &head, false).unwrap();
+        fetch_base(&mirror, &real, "main", "refs/crowmark/base/main").unwrap();
+        fetch_sha(&real, &mirror, &head, "refs/crowmark/incoming/y").unwrap();
+        assert!(!pwned.exists(), "copying the clone ran a program");
+        assert!(sync_mirror(&mirror, &slot).unwrap_err().starts_with(CLONE_REFUSED));
+    }
+
+    #[test]
+    fn changed_clone_settings_are_refused_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        repo(&real);
+        let slot = d.path().join("slot");
+        clone_local(&real, &slot, Some("main")).unwrap();
+        let mirror = d.path().join("mirrors/slot.git");
+        // A clone as Crowmark makes it, and what agents normally set: fine.
+        for (k, v) in [("user.name", "agent"), ("user.email", "a@example.invalid"), ("branch.cm-1.remote", "origin"), ("branch.cm-1.merge", "refs/heads/cm-1"),
+                       ("branch.cm-1.rebase", "true"), ("gc.auto", "0"), ("pull.rebase", "false"), ("pull.ff", "only"), ("push.default", "current"),
+                       ("commit.gpgsign", "false"), ("init.defaultBranch", "main"), ("core.autocrlf", "input"), ("core.eol", "lf"), ("core.symlinks", "true"),
+                       ("core.ignorecase", "false"), ("core.precomposeunicode", "true"), ("extensions.worktreeConfig", "true"), ("safe.directory", "*"),
+                       ("remote.upstream.url", "https://example.invalid/x.git"), ("remote.upstream.fetch", "+refs/heads/*:refs/remotes/upstream/*")] {
+            set_config(&slot, k, v);
+        }
+        check_clone(&slot).unwrap();
+        sync_mirror(&mirror, &slot).unwrap();
+        assert_eq!(branch_sha(&mirror, "main").unwrap(), branch_sha(&real, "main").unwrap());
+        let clean = std::fs::read(slot.join(".git/config")).unwrap();
+        // Each dangerous one, alone: refused, saying which.
+        for (k, v) in dangerous("touch /nonexistent/pwned", d.path().join("other").to_str().unwrap()) {
+            std::fs::write(slot.join(".git/config"), &clean).unwrap();
+            set_config(&slot, &k, &v);
+            let e = check_clone(&slot).unwrap_err();
+            assert!(e.starts_with(CLONE_REFUSED), "{k}: {e}");
+            let (section, var) = (k.split('.').next().unwrap().to_lowercase(), k.rsplit('.').next().unwrap().to_lowercase());
+            assert!(e.to_lowercase().contains(&section) && e.to_lowercase().contains(&var) && e.contains("git config --unset-all"), "{k}: {e}");
+            assert!(sync_mirror(&mirror, &slot).unwrap_err().starts_with(CLONE_REFUSED), "{k}");
+        }
+        std::fs::write(slot.join(".git/config"), &clean).unwrap();
+        // In a worktree's own config (read because of extensions.worktreeConfig).
+        std::fs::write(slot.join(".git/config.worktree"), "[core]\n\tfsmonitor = touch /nonexistent\n").unwrap();
+        assert!(check_clone(&slot).unwrap_err().contains("core.fsmonitor"));
+        std::fs::remove_file(slot.join(".git/config.worktree")).unwrap();
+        std::fs::create_dir_all(slot.join(".git/worktrees/cm-1")).unwrap();
+        std::fs::write(slot.join(".git/worktrees/cm-1/config.worktree"), "[core]\n\tsshCommand = touch /nonexistent\n").unwrap();
+        assert!(check_clone(&slot).unwrap_err().contains("core.sshcommand"));
+        std::fs::remove_dir_all(slot.join(".git/worktrees")).unwrap();
+        // A config git can't parse; a key made to look like instructions.
+        std::fs::write(slot.join(".git/config"), "[core\n").unwrap();
+        assert!(check_clone(&slot).unwrap_err().contains("can't be read as git config"));
+        std::fs::write(slot.join(".git/config"), "[alias \"x\ny; rm -rf ~\"]\n\tz = 1\n").unwrap();
+        let e = check_clone(&slot).unwrap_err();
+        assert!(e.starts_with(CLONE_REFUSED) && !e.contains('\n'), "{e:?}");
+        std::fs::write(slot.join(".git/config"), &clean).unwrap();
+        // Objects borrowed from another repo on this machine.
+        std::fs::create_dir_all(slot.join(".git/objects/info")).unwrap();
+        std::fs::write(slot.join(".git/objects/info/alternates"), format!("{}\n", real.join(".git/objects").display())).unwrap();
+        assert!(check_clone(&slot).unwrap_err().contains("objects/info/alternates"));
+        std::fs::remove_file(slot.join(".git/objects/info/alternates")).unwrap();
+        check_clone(&slot).unwrap();
+        // .git swapped for a pointer at another repo.
+        #[cfg(unix)]
+        {
+            std::fs::rename(slot.join(".git"), slot.join("git.real")).unwrap();
+            std::os::unix::fs::symlink(real.join(".git"), slot.join(".git")).unwrap();
+            assert!(check_clone(&slot).unwrap_err().contains(".git isn't a folder"));
+            std::fs::remove_file(slot.join(".git")).unwrap();
+            std::fs::write(slot.join(".git"), format!("gitdir: {}\n", real.join(".git").display())).unwrap();
+            assert!(sync_mirror(&mirror, &slot).unwrap_err().contains(".git isn't a folder"));
+            std::fs::remove_file(slot.join(".git")).unwrap();
+            std::fs::rename(slot.join("git.real"), slot.join(".git")).unwrap();
+        }
+        check_clone(&slot).unwrap();
+    }
+
+    #[test]
+    fn the_copy_follows_the_clones_branches() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, slot, mirror) = (d.path().join("real"), d.path().join("slot"), d.path().join("mirrors/slot.git"));
+        repo(&real);
+        clone_local(&real, &slot, None).unwrap();
+        assert_eq!(clone_head_branch(&slot).unwrap(), "main");
+        git(&slot, &["checkout", "-qb", "cm-1"]);
+        assert_eq!(clone_head_branch(&slot).unwrap(), "cm-1");
+        commit(&slot, "w.txt", "w\n", "work");
+        sync_mirror(&mirror, &slot).unwrap();
+        let w = branch_sha(&slot, "cm-1").unwrap();
+        assert_eq!(branch_sha(&mirror, "cm-1").unwrap(), w);
+        assert_eq!(diff_commits(&mirror, &branch_sha(&mirror, "main").unwrap(), &w, true).unwrap().trim(), "w.txt");
+        // Rewritten and deleted branches follow; nothing is left of the old ones.
+        git(&slot, &["checkout", "-q", "main"]);
+        git(&slot, &["branch", "-qD", "cm-1"]);
+        git(&slot, &["checkout", "-q", "--detach"]);
+        assert_eq!(clone_head_branch(&slot).unwrap(), "");
+        sync_mirror(&mirror, &slot).unwrap();
+        assert!(!branch_exists(&mirror, "cm-1"));
+        // A HEAD that isn't a branch name is no branch.
+        std::fs::write(slot.join(".git/HEAD"), "ref: refs/heads/--upload-pack=x\n").unwrap();
+        assert_eq!(clone_head_branch(&slot).unwrap(), "");
+        // The copy holds your base under its own ref, straight from your repo.
+        commit(&real, "n.txt", "n\n", "new");
+        let tip = fetch_base(&mirror, &real, "main", "refs/crowmark/base/main").unwrap();
+        assert_eq!(commit_sha(&mirror, "refs/crowmark/base/main").unwrap(), tip);
     }
 
     #[test]
@@ -560,6 +997,13 @@ mod tests {
     fn branch_names() {
         for b in ["main", "cm/a-1", "feature_x.y"] { assert!(valid_branch(b), "{b}"); }
         for b in ["", "-x", "a..b", "a b", "a:b", "x.lock", "/a", "a/", "a\\b", "a@{1}"] { assert!(!valid_branch(b), "{b}"); }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() { copy_dir(&e.path(), &to.join(e.file_name())); } else { std::fs::copy(e.path(), to.join(e.file_name())).unwrap(); }
+        }
     }
 
     #[cfg(unix)]

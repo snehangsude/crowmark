@@ -456,7 +456,7 @@ def main():
         assert "The user answered" in p2 and "Green, the brand one." in p2
         assert not runs_log("Recolour", "auto_answer"), "assisted never auto-answers"
         ans = [e for e in journal(tid) if e["kind"] == "question.answered"][0]
-        assert ans["actor"] == "you" and ans["data"]["question"]["kind"] == "product"
+        assert ans["actor"] == "admin" and ans["data"]["question"]["kind"] == "product"
 
     @scenario
     def auto_answers_bounded_technical():
@@ -628,7 +628,7 @@ def main():
         status_is(tid, "ready")
         assert "Network access to pypi.org was allowed; retry the step." in build_prompt("requests")
         r = [e for e in journal(tid) if e["kind"] == "block.retried"]
-        assert len(r) == 1 and r[0]["data"] == {"source": "network", "host": "pypi.org"} and r[0]["actor"] == "you", r
+        assert len(r) == 1 and r[0]["data"] == {"source": "network", "host": "pypi.org"} and r[0]["actor"] == "admin", r
         assert call("POST", f"/api/cm/tasks/{tid}/retry")[0] == 409, "nothing to retry now"
         no_sbx_policy_calls()
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})

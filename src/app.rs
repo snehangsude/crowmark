@@ -85,6 +85,8 @@ pub struct App {
     grow_failed: Mutex<HashMap<String, (Instant, String)>>,
     /// Serialises changes to the workspace list (add project, mode cap).
     pub(crate) ws_edit: tokio::sync::Mutex<()>,
+    /// Cards whose session is being opened right now (see `claim_opening`).
+    pub(crate) opening: Mutex<HashSet<String>>,
     /// workspace/tree → held while a card's worktree is made or removed, so
     /// a killed planning run and the next attempt never race for it.
     tree_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -121,7 +123,7 @@ impl App {
         let app = Arc::new(App {
             cfg, workspaces: RwLock::new(workspaces), agents: Mutex::new(HashMap::new()), live: broadcast::channel(1024).0,
             journal, state: Mutex::new(state), board: BoardLink(board), wake: Notify::new(), ws_edit: tokio::sync::Mutex::new(()),
-            tree_locks: Mutex::new(HashMap::new()),
+            tree_locks: Mutex::new(HashMap::new()), opening: Mutex::new(HashSet::new()),
             cursor: AtomicU64::new(cursor), cursor_path, cancels: Mutex::new(HashMap::new()), external: Mutex::new(HashMap::new()),
             samples: Mutex::new(HashMap::new()), sampling: Mutex::new(HashSet::new()), stopping: Mutex::new(HashSet::new()),
             idle: Mutex::new(HashMap::new()), growing: Mutex::new(HashMap::new()), grow_failed: Mutex::new(HashMap::new()),
@@ -710,7 +712,7 @@ impl App {
                     "check_warnings": plan.checks.iter().map(|c| check_warning(c)).collect::<Vec<_>>()}))
     }
 
-    pub async fn approve(self: &Arc<Self>, id: &str, asked: ApproveRequest) -> Result<Value, ApiError> {
+    pub async fn approve(self: &Arc<Self>, id: &str, asked: ApproveRequest, actor: &str) -> Result<Value, ApiError> {
         let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         if t.status != Status::AwaitingApproval {
             return Err(ApiError::Conflict(format!("task is {:?}, not awaiting approval", t.status), json!({})));
@@ -777,7 +779,7 @@ impl App {
         // Checked and journaled in one step: of approvals racing each other
         // (or a reject, a cancel, an edit, a replan) exactly one is recorded.
         let (plan_hash, planned_on) = (plan.hash.clone(), t.base_sha.clone());
-        let recorded = self.record_if(Some(id), vec![("task.approved", "you", json!({"binding": binding, "digest": digest, "brief": brief}))], |st| {
+        let recorded = self.record_if(Some(id), vec![("task.approved", actor, json!({"binding": binding, "digest": digest, "brief": brief}))], |st| {
             let now = st.tasks.get(id);
             let waiting = now.is_some_and(|n| n.status == Status::AwaitingApproval
                 && n.plan.as_ref().map(|p| &p.hash) == Some(&plan_hash) && n.base_sha == planned_on);
@@ -809,7 +811,7 @@ impl App {
         Ok(json!({"binding": binding, "digest": digest}))
     }
 
-    pub fn reject(&self, id: &str, feedback: &str) -> Result<(), ApiError> {
+    pub fn reject(&self, id: &str, feedback: &str, actor: &str) -> Result<(), ApiError> {
         let status = self.state.lock().unwrap().tasks.get(id).map(|t| t.status).ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         if status != Status::AwaitingApproval {
             return Err(ApiError::Conflict(format!("task is {status:?}, not awaiting approval"), json!({})));
@@ -819,7 +821,7 @@ impl App {
             return Err(ApiError::Bad("say what to change so the planner can do better".into()));
         }
         // Checked and journaled in one step (it races approvals and cancels).
-        self.record_if(Some(id), vec![("task.rejected", "you", json!({"feedback": feedback}))], |st| {
+        self.record_if(Some(id), vec![("task.rejected", actor, json!({"feedback": feedback}))], |st| {
             match st.tasks.get(id).map(|t| t.status) {
                 Some(Status::AwaitingApproval) => Ok(()),
                 _ => Err(ApiError::Conflict("the plan was approved, cancelled or replanned meanwhile".into(), json!({}))),
@@ -829,10 +831,10 @@ impl App {
         Ok(())
     }
 
-    pub fn retry(&self, id: &str) -> Result<(), ApiError> {
+    pub fn retry(&self, id: &str, actor: &str) -> Result<(), ApiError> {
         let status = self.state.lock().unwrap().tasks.get(id).map(|t| t.status).ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         if status == Status::NeedsYou {
-            return self.retry_blocked(id, "you"); // after a network block or a login
+            return self.retry_blocked(id, actor); // after a network block or a login
         }
         if !matches!(status, Status::Blocked | Status::Failed) {
             return Err(ApiError::Conflict(format!("task is {status:?}; only blocked or failed tasks can be retried"), json!({})));
@@ -842,14 +844,14 @@ impl App {
             // Blocked for want of a sandbox: the project may have been added since.
             let (ws, p) = self.route(&t.project_id)
                 .ok_or_else(|| ApiError::Conflict("its project still has no sandbox: add it under Add project first".into(), json!({})))?;
-            self.record_if(Some(id), vec![("task.queued", "you", json!({
+            self.record_if(Some(id), vec![("task.queued", actor, json!({
                 "title": t.title, "body": t.body, "project_id": t.project_id,
                 "workspace": ws.id, "slot_project": p, "plan_model": t.plan_model,
             }))], |st| same_status(st, id, status))?;
             self.wake.notify_one();
             return Ok(());
         }
-        self.record_if(Some(id), vec![("task.retried", "you", json!({}))], |st| same_status(st, id, status))?;
+        self.record_if(Some(id), vec![("task.retried", actor, json!({}))], |st| same_status(st, id, status))?;
         // A failed card was moved off To do (Mark failed, or by you); put it
         // back, so its new plan can be approved (approve wants it in To do).
         if let Err(e) = self.board.move_task(id, "todo") {
@@ -879,11 +881,14 @@ impl App {
             }
             let (me, ws) = (self.clone(), ws.clone());
             tokio::spawn(async move {
+                // The mark goes when this ends, however it ends.
+                let _mark = Unmark { app: me.clone(), set: |a| &a.sampling, name: a.sandbox.clone() };
                 // Stopped meanwhile (Stop sandbox holds the workspace first)?
                 if !me.state.lock().unwrap().is_held(Some(&ws.id)) {
                     let sb = a.sandbox.clone();
                     let sample = tokio::task::spawn_blocking(move || {
-                        let (o, _) = crate::slot::sbx::exec_capped(&sb, usage::SAMPLE_SCRIPT, usage::SAMPLE_CAP, false).ok()?;
+                        // Bounded: a sandbox that hangs yields no sample, not a stuck "sampling" mark.
+                        let (o, _) = crate::slot::sbx::exec_capped_for(&sb, usage::SAMPLE_SCRIPT, usage::SAMPLE_CAP, false, crate::slot::sbx::QUICK_LIMIT).ok()?;
                         o.status.success().then(|| usage::parse_sample(&String::from_utf8_lossy(&o.stdout)))
                     }).await.ok().flatten();
                     let ours = me.state.lock().unwrap().running_on(&a.sandbox);
@@ -892,7 +897,6 @@ impl App {
                     me.external.lock().unwrap().insert(a.sandbox.clone(), (Instant::now(), counted));
                     me.samples.lock().unwrap().insert(a.sandbox.clone(), (Instant::now(), crate::journal::now_rfc3339(), sample));
                 }
-                me.sampling.lock().unwrap().remove(&a.sandbox);
             });
         }
     }
@@ -991,11 +995,12 @@ impl App {
                 let (me, ws_id) = (self.clone(), ws.id.clone());
                 tokio::spawn(async move {
                     let sb = a.sandbox.clone();
+                    let _mark = Unmark { app: me.clone(), set: |a| &a.stopping, name: sb.clone() };
                     // Looked at again first: a session may have started since the last sample.
                     let still_idle = me.state.lock().unwrap().running_on(&sb) == 0 && {
                         let sb2 = sb.clone();
                         tokio::task::spawn_blocking(move || {
-                            let o = crate::slot::sbx::exec(&sb2, "pgrep -xc claude || true").ok()?;
+                            let (o, _) = crate::slot::sbx::exec_capped_for(&sb2, "pgrep -xc claude || true", 4096, false, crate::slot::sbx::QUICK_LIMIT).ok()?;
                             String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok()
                         }).await.ok().flatten() == Some(0)
                     } && me.state.lock().unwrap().running_on(&sb) == 0;
@@ -1014,7 +1019,7 @@ impl App {
                         }
                     }
                     me.idle.lock().unwrap().remove(&sb);
-                    me.stopping.lock().unwrap().remove(&sb);
+                    drop(_mark);
                     me.wake.notify_one();
                 });
             }
@@ -1106,6 +1111,45 @@ impl App {
                 _ = self.board.0.on_task_change.notified() => {}
             }
         }
+    }
+}
+
+/// Takes a sandbox's name out of one of the app's "being worked on" sets
+/// (`sampling`, `stopping`) when dropped: on every way out of the task that
+/// put it there, a panic included.
+struct Unmark {
+    app: Arc<App>,
+    set: fn(&App) -> &Mutex<HashSet<String>>,
+    name: String,
+}
+
+impl Drop for Unmark {
+    fn drop(&mut self) {
+        if let Ok(mut s) = (self.set)(&self.app).lock() {
+            s.remove(&self.name);
+        }
+    }
+}
+
+/// Holds a card's place in `App::opening` (one session being opened per card).
+pub(crate) struct Opening {
+    app: Arc<App>,
+    id: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.app.opening.lock() {
+            s.remove(&self.id);
+        }
+    }
+}
+
+impl App {
+    /// Claim the one place for opening a session for this card; None if
+    /// another open is already under way.
+    pub(crate) fn claim_opening(self: &Arc<Self>, id: &str) -> Option<Opening> {
+        self.opening.lock().unwrap().insert(id.to_string()).then(|| Opening { app: self.clone(), id: id.to_string() })
     }
 }
 

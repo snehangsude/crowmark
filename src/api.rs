@@ -119,8 +119,8 @@ async fn task(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Val
     Ok(Json(v))
 }
 
-async fn approve(State(ctx): State<Ctx>, Path(id): Path<String>, Json(body): Json<ApproveRequest>) -> Result<Json<Value>, ApiError> {
-    ctx.app.approve(&id, body).await.map(Json)
+async fn approve(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(body): Json<ApproveRequest>) -> Result<Json<Value>, ApiError> {
+    ctx.app.approve(&id, body, &who.actor).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -128,13 +128,13 @@ struct RejectBody {
     feedback: String,
 }
 
-async fn reject(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<RejectBody>) -> Result<Json<Value>, ApiError> {
-    ctx.app.reject(&id, &b.feedback)?;
+async fn reject(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<RejectBody>) -> Result<Json<Value>, ApiError> {
+    ctx.app.reject(&id, &b.feedback, &who.actor)?;
     Ok(Json(json!({"ok": true})))
 }
 
-async fn retry(State(ctx): State<Ctx>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    ctx.app.retry(&id)?;
+async fn retry(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    ctx.app.retry(&id, &who.actor)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -245,8 +245,8 @@ struct FinishBody {
     note: Option<String>,
 }
 
-async fn finish(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<FinishBody>) -> Result<Json<Value>, ApiError> {
-    ctx.app.finish(&id, &b.outcome, b.note.as_deref()).await?;
+async fn finish(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<FinishBody>) -> Result<Json<Value>, ApiError> {
+    ctx.app.finish(&id, &b.outcome, b.note.as_deref(), &who.actor).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -337,8 +337,8 @@ struct AnswerBody {
     add_budget: Option<crate::auto::AddBudget>,
 }
 
-async fn answer(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<AnswerBody>) -> Result<Json<Value>, ApiError> {
-    ctx.app.answer(&id, &b.text, b.add_budget)?;
+async fn answer(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Path(id): Path<String>, Json(b): Json<AnswerBody>) -> Result<Json<Value>, ApiError> {
+    ctx.app.answer(&id, &b.text, b.add_budget, &who.actor)?;
     Ok(Json(json!({"ok": true})))
 }
 

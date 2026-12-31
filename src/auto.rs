@@ -188,12 +188,20 @@ impl App {
             }
             let b = t.approval.clone().unwrap();
             let left = budget_left(&b, &t.spent, &t.extra_budget);
+            // Whatever is journaled for it from here is checked against the
+            // card as it is now, in one step: a cancel, an answer or a
+            // take-over that landed since the list above was read wins.
+            let digest = t.approval_digest.clone();
+            let still_ready = |st: &crate::state::State| match st.tasks.get(&t.id) {
+                Some(n) if n.status == Status::Approved && !n.take_over && n.approval_digest == digest && !st.paused && !st.is_held(n.workspace.as_deref()) => Ok(()),
+                _ => Err(ApiError::Conflict(String::new(), json!({}))),
+            };
             if let Some(what) = left.exhausted() {
-                let _ = self.record(Some(&t.id), "question.asked", "crowmark", json!({
+                let _ = self.record_if(Some(&t.id), vec![("question.asked", "crowmark", json!({
                     "source": "budget", "kind": "budget",
                     "text": format!("The approved budget's {what} are used up ({} turns, {} min, ${:.2} spent). Add budget to continue, take over, or finish.",
                         t.spent.turns, t.spent.seconds / 60, t.spent.dollars),
-                }));
+                }))], still_ready);
                 continue;
             }
             let run_id = runner::new_run_id("build");
@@ -201,7 +209,7 @@ impl App {
                 Some(phase) => json!({"phase": phase, "resumed": true, "mode": b.mode}),
                 None => json!({"phase": "build", "run_id": run_id, "mode": b.mode}),
             };
-            if self.record(Some(&t.id), "step.started", "crowmark", started).is_err() {
+            if self.record_if(Some(&t.id), vec![("step.started", "crowmark", started)], still_ready).is_err() {
                 continue;
             }
             let me = self.clone();
@@ -455,7 +463,7 @@ impl App {
     }
 
     /// Your answer to a Needs You stop: carries on with the next build run. Optionally adds budget.
-    pub fn answer(&self, id: &str, text: &str, add: Option<AddBudget>) -> Result<(), ApiError> {
+    pub fn answer(&self, id: &str, text: &str, add: Option<AddBudget>, actor: &str) -> Result<(), ApiError> {
         let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         if t.status != Status::NeedsYou {
             return Err(ApiError::Conflict(format!("task is {}, not waiting for you", format!("{:?}", t.status).to_lowercase()), json!({})));
@@ -490,10 +498,10 @@ impl App {
         };
         let mut entries = Vec::new();
         if let Some(a) = add {
-            entries.push(("budget.extended", "you", json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})));
+            entries.push(("budget.extended", actor, json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})));
         }
-        entries.push(("question.answered", "you", json!({"text": text, "question": t.question})));
-        entries.push(("build.continue", "you", json!({"prompt": prompt})));
+        entries.push(("question.answered", actor, json!({"text": text, "question": t.question})));
+        entries.push(("build.continue", actor, json!({"prompt": prompt})));
         // Checked and journaled in one step: of answers racing each other (or
         // a cancel, a take-over), one is taken; the others are told so.
         let asked = t.question.clone();

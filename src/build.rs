@@ -17,6 +17,8 @@ use crate::state::{Status, Task};
 use crate::term::Pane;
 
 pub const MAX_INPUT: usize = 20_000;
+/// Why a session wasn't opened: the card changed between the request and the open.
+pub(crate) const MOVED_ON: &str = "the card moved on meanwhile: look again";
 /// A session that fails sooner than this shows Claude's last words on the card.
 const QUICK_EXIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -118,6 +120,21 @@ impl App {
     pub(crate) async fn open_session(self: &Arc<Self>, t: &Task, start: Start) -> Result<bool, String> {
         let ws = self.workspace(t.workspace.as_deref().unwrap_or("")).ok_or("its workspace was removed")?;
         let sandbox = self.sandbox_of(t).ok_or("no sandbox for this task")?;
+        // One open per card at a time, and for the card as it is now, not
+        // as it was when the caller read it: two requests (the scheduler
+        // and a click, two clicks) never open two terminals for one card.
+        let Some(_opening) = self.claim_opening(&t.id) else {
+            return if start == Start::New { Ok(false) } else { Err(MOVED_ON.to_string()) };
+        };
+        let wants = |n: &Task| match start {
+            Start::New => n.status == Status::Approved && !n.take_over && n.approval_digest == t.approval_digest,
+            Start::Reopen => n.status == Status::Ended,
+            Start::TakeOver => matches!(n.status, Status::Approved | Status::NeedsYou | Status::Ready | Status::Building) && n.status == t.status,
+        };
+        let t = &match self.state.lock().unwrap().tasks.get(&t.id).cloned() {
+            Some(n) if wants(&n) => n,
+            _ => return if start == Start::New { Ok(false) } else { Err(MOVED_ON.to_string()) },
+        };
         // Stopped with Stop sandbox: nothing starts there until you start it.
         if self.state.lock().unwrap().is_held(Some(&ws.id)) {
             return if start == Start::New { Ok(false) } else { Err(crate::app::HELD.to_string()) };
@@ -157,12 +174,26 @@ impl App {
         self.pre_trust(t, &sandbox, &tree).await;
         let (sb, run) = (sandbox.clone(), session_run.clone());
         let cleanup: crate::term::Cleanup = Box::new(move || { crate::slot::headless::kill_in_sandbox(&sb, &run); });
+        // Checked again under the journal's lock right before the terminal
+        // opens (the lookups above take a while), and once more with the
+        // entry itself: a card cancelled or finished meanwhile gets no
+        // session, and a terminal opened for it is closed again.
+        if !self.state.lock().unwrap().tasks.get(&t.id).is_some_and(wants) {
+            return if start == Start::New { Ok(false) } else { Err(MOVED_ON.to_string()) };
+        }
         let pane = self.term.open_with_cleanup(&crow_dir, &argv, Some(cleanup)).await?;
-        self.record(Some(&t.id), "build.started", "crowmark", json!({
+        let recorded = self.record_if(Some(&t.id), vec![("build.started", "crowmark", json!({
             "mode": binding.mode, "pane": pane, "window": tree, "session_run": session_run, "reopen": reopen, "take_over": start == Start::TakeOver,
             "resumed_plan_session": start == Start::New && resume.is_some(), "model": binding.models.build, "sandbox": sandbox,
             "session_id": new_id.clone().or(resume.clone()), "resumed": resume, "forked": fork, "session_missing": missing, "notice": notice,
-        }))?;
+        }))], |st| if st.tasks.get(&t.id).is_some_and(wants) { Ok(()) } else { Err(ApiError::Conflict(MOVED_ON.into(), json!({}))) });
+        if let Err(e) = recorded {
+            self.term.stop(&pane).await;
+            return match e {
+                ApiError::Conflict(..) if start == Start::New => Ok(false),
+                e => Err(e.message().to_string()),
+            };
+        }
         if self.open_in_terminal() {
             let (me, id) = (self.clone(), t.id.clone());
             tokio::spawn(async move { me.auto_open_terminal(&id).await });
@@ -421,36 +452,73 @@ impl App {
         }
     }
 
-    pub async fn finish(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>) -> Result<(), ApiError> {
+    pub async fn finish(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str) -> Result<(), ApiError> {
         if !matches!(outcome, "done" | "failed") {
             return Err(ApiError::Bad("outcome must be done or failed".into()));
         }
-        self.finish_with(id, outcome, note, "you", true).await
+        self.finish_with(id, outcome, note, actor, true).await
     }
 
     /// Mark done/failed (from the UI, the API or a board drag), with the same checks.
     pub(crate) async fn finish_with(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str, move_card: bool) -> Result<(), ApiError> {
-        let t = self.task_in(id, &[Status::Ended, Status::NeedsYou, Status::Ready])?;
-        if outcome == "done" && t.status == Status::NeedsYou && t.question.as_ref().and_then(|q| q.get("source")).and_then(|v| v.as_str()) == Some("terraform") {
-            return Err(ApiError::Conflict("terraform changes need a manual session before they can be marked done: take over first".into(), json!({})));
+        // (For the right error to the right request; the same checks are
+        // made again in the step that journals it.)
+        const FROM: &[Status] = &[Status::Ended, Status::NeedsYou, Status::Ready];
+        let t = self.task_in(id, FROM)?;
+        if let Some(why) = finish_refused(&t, outcome) {
+            return Err(ApiError::Conflict(why.into(), json!({})));
         }
-        self.finish_inner(id, outcome, note, actor, move_card).await
+        self.finish_from(id, outcome, note, actor, move_card, Some(FROM)).await
     }
 
+    /// Finish a card whatever it's doing (Crowmark's own: a session that couldn't open).
     pub(crate) async fn finish_inner(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str, move_card: bool) -> Result<(), ApiError> {
-        // Checked and journaled in one step: a card is finished (or cancelled) once.
+        self.finish_from(id, outcome, note, actor, move_card, None).await
+    }
+
+    /// `from`: the statuses it may be finished from (None: any, while it's active).
+    async fn finish_from(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str, move_card: bool, from: Option<&[Status]>) -> Result<(), ApiError> {
+        // Checked and journaled in one step: a card is finished (or
+        // cancelled) once, and only from where it may be: an answer or a
+        // take-over that started a run between the request's own check and
+        // this one isn't finished under.
         let mut t = None;
         self.record_if(Some(id), vec![("task.finished", actor, json!({"outcome": outcome, "note": note}))], |st| {
-            t = st.active_for(id).cloned();
-            t.as_ref().map(|_| ()).ok_or_else(|| ApiError::Conflict("the card was finished or cancelled meanwhile".into(), json!({})))
+            let now = st.active_for(id).cloned().ok_or_else(|| ApiError::Conflict("the card was finished or cancelled meanwhile".into(), json!({})))?;
+            if let Some(from) = from {
+                if !from.contains(&now.status) {
+                    return Err(ApiError::Conflict(format!("task is {}: it moved on meanwhile, look again", format!("{:?}", now.status).to_lowercase()), json!({})));
+                }
+                if let Some(why) = finish_refused(&now, outcome) {
+                    return Err(ApiError::Conflict(why.into(), json!({})));
+                }
+            }
+            t = Some(now);
+            Ok(())
         })?;
         if let Some(p) = t.as_ref().and_then(|t| t.pane.clone()) {
             self.term.stop(&p).await;
+        }
+        // A run of its own still going (it shouldn't be, from these
+        // statuses): stopped, and waited for, before its worktree goes.
+        if let Some(run) = t.as_ref().and_then(|t| t.current_run.clone()) {
+            let flag = self.cancels.lock().unwrap().get(&run).cloned();
+            if let Some(flag) = flag {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.record(Some(id), "run.killed", actor, json!({"run_id": run, "reason": "card finished"}));
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while self.cancels.lock().unwrap().contains_key(&run) && std::time::Instant::now() < end {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
         }
         // Done: its worktrees go (the branch stays, pushed or not). Failed: kept to look at.
         if outcome == "done" {
             if let Some(t) = &t {
                 if let (Some(ws), Some(p), Some(tree)) = (t.workspace.as_deref().and_then(|w| self.workspace(w)), &t.slot_project, &t.tree) {
+                    // Not while something is making or removing this worktree.
+                    let lock = self.tree_lock(&ws.id, tree);
+                    let _held = lock.lock().await;
                     match crate::runner::remove_trees(&ws, p, tree, self.sandbox_of(t).or_else(|| crate::runner::agent1(&ws).ok())).await {
                         Ok(()) => { let _ = self.record(Some(id), "tree.removed", "crowmark", json!({"tree": tree})); }
                         Err(e) => { let _ = self.record(Some(id), "tree.remove_failed", "crowmark", json!({"tree": tree, "error": e})); }
@@ -477,10 +545,17 @@ impl App {
     }
 }
 
+/// Why a card can't be marked `outcome` as it is, if so.
+fn finish_refused(t: &Task, outcome: &str) -> Option<&'static str> {
+    let terraform = t.question.as_ref().and_then(|q| q.get("source")).and_then(|v| v.as_str()) == Some("terraform");
+    (outcome == "done" && t.status == Status::NeedsYou && terraform)
+        .then_some("terraform changes need a manual session before they can be marked done: take over first")
+}
+
 /// Why a session couldn't be opened, as an API error: what you can fix
 /// (stopped sandboxes, a removed worktree, a removed workspace) is 409.
 pub(crate) fn session_error(e: String) -> ApiError {
-    let yours = e == crate::app::HELD || e.contains("worktree") || e.contains("workspace was removed");
+    let yours = e == crate::app::HELD || e == MOVED_ON || e.contains("worktree") || e.contains("workspace was removed");
     if yours { ApiError::Conflict(e, json!({})) } else { ApiError::Internal(e) }
 }
 

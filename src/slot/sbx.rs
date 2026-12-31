@@ -391,6 +391,13 @@ pub fn subdir_argv(name: &str, subdir: &str, passthrough: &[String], pidfile: Op
     vec![bin(), "exec".into(), "-it".into(), name.into(), "bash".into(), "-lc".into(), subdir_command(subdir, passthrough, pidfile, banner)]
 }
 
+/// How long a housekeeping `sbx exec` (a sample, a pgrep, a kill, a trust or
+/// session check) may take before Crowmark stops waiting for it. A sandbox
+/// that hangs must not hang what waits on it (Stop sandbox, the scheduler).
+pub const EXEC_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// For the quick ones (a usage sample, counting processes).
+pub const QUICK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// `sbx exec NAME bash -c CMD`, captured (small outputs only: see `exec_capped`).
 pub fn exec(name: &str, command: &str) -> Result<std::process::Output, String> {
     exec_capped(name, command, 1024 * 1024, false).map(|(o, _)| o)
@@ -399,19 +406,52 @@ pub fn exec(name: &str, command: &str) -> Result<std::process::Output, String> {
 /// `sbx exec NAME bash -c CMD`, keeping at most `cap` bytes of stdout and of
 /// stderr each: the first `cap` (`tail` false) or the last (`tail` true).
 /// The bool says whether anything was dropped. A sandbox can print without
-/// end; Crowmark's memory doesn't follow it.
+/// end; Crowmark's memory doesn't follow it. Gives up after `EXEC_LIMIT`.
 pub fn exec_capped(name: &str, command: &str, cap: usize, tail: bool) -> Result<(std::process::Output, bool), String> {
-    exec_inner(name, command, cap, tail, None)
+    exec_inner(name, command, cap, tail, None, EXEC_LIMIT)
+}
+
+/// `exec_capped` that gives up after `limit` instead (the local `sbx` is
+/// killed; an error says so).
+pub fn exec_capped_for(name: &str, command: &str, cap: usize, tail: bool, limit: std::time::Duration) -> Result<(std::process::Output, bool), String> {
+    exec_inner(name, command, cap, tail, None, limit)
 }
 
 /// `sbx exec -i NAME bash -c CMD` with `input` on its stdin (then closed),
 /// output captured like `exec_capped` (first `cap` bytes).
 pub fn exec_input(name: &str, command: &str, input: &[u8], cap: usize) -> Result<(std::process::Output, bool), String> {
-    exec_inner(name, command, cap, false, Some(input))
+    exec_inner(name, command, cap, false, Some(input), EXEC_LIMIT)
 }
 
-fn exec_inner(name: &str, command: &str, cap: usize, tail: bool, input: Option<&[u8]>) -> Result<(std::process::Output, bool), String> {
+fn exec_inner(name: &str, command: &str, cap: usize, tail: bool, input: Option<&[u8]>, limit: std::time::Duration) -> Result<(std::process::Output, bool), String> {
+    let mut c = cmd();
+    c.arg("exec");
+    if input.is_some() {
+        c.arg("-i");
+    }
+    c.args([name, "bash", "-c", command]);
+    let (o, cut, fed) = run_bounded(c, &format!("sbx exec in {name}"), cap, tail, input, limit)?;
+    if !fed && o.status.success() {
+        return Err(format!("sbx exec in {name}: its input wasn't all read"));
+    }
+    // "The daemon needs a restart" in this output may be the command's own
+    // words (what runs in the sandbox prints what it likes): believed only
+    // if sbx itself, asked apart from any sandbox, says so too.
+    if needs_restart(&o).is_some() {
+        if let Some(m) = daemon_check() {
+            return Err(m);
+        }
+    }
+    Ok((o, cut))
+}
+
+/// Run `c` to its end or to `limit`, whichever is first, keeping at most
+/// `cap` bytes of each of its outputs. Returns (output, cut, all input read).
+/// At the limit the process is killed and an error returned at once, even
+/// if something it started still holds its pipes.
+fn run_bounded(mut c: Command, what: &str, cap: usize, tail: bool, input: Option<&[u8]>, limit: std::time::Duration) -> Result<(std::process::Output, bool, bool), String> {
     use std::io::{Read, Write};
+    use std::time::Instant;
     fn drain(mut r: impl Read, cap: usize, tail: bool) -> (Vec<u8>, bool) {
         let (mut keep, mut buf, mut cut) = (Vec::new(), [0u8; 65536], false);
         loop {
@@ -428,37 +468,76 @@ fn exec_inner(name: &str, command: &str, cap: usize, tail: bool, input: Option<&
         }
         (keep, cut)
     }
-    let mut c = cmd();
-    c.arg("exec");
     if input.is_some() {
-        c.arg("-i").stdin(Stdio::piped());
+        c.stdin(Stdio::piped());
     }
-    let mut child = c.args([name, "bash", "-c", command]).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| format!("sbx: {e}"))?;
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("sbx: {e}"))?;
     // Fed from its own thread: a full stdin pipe mustn't stall reading the output.
-    let feed = input.map(|i| {
+    let (fed_tx, fed_rx) = std::sync::mpsc::channel::<bool>();
+    let feeding = input.is_some();
+    if let Some(i) = input {
         let (mut w, data) = (child.stdin.take().unwrap(), i.to_vec());
-        std::thread::spawn(move || w.write_all(&data).is_ok())
-    });
-    let err = child.stderr.take().unwrap();
-    let errs = std::thread::spawn(move || drain(err, cap, tail));
-    let (stdout, cut1) = drain(child.stdout.take().unwrap(), cap, tail);
-    let (stderr, cut2) = errs.join().unwrap_or_default();
-    let status = child.wait().map_err(|e| format!("sbx: {e}"))?;
-    let fed = feed.map(|f| f.join().unwrap_or(false)).unwrap_or(true);
-    let o = std::process::Output { status, stdout, stderr };
-    if !fed && o.status.success() {
-        return Err(format!("sbx exec in {name}: its input wasn't all read"));
+        std::thread::spawn(move || { let _ = fed_tx.send(w.write_all(&data).is_ok()); });
     }
-    if let Some(m) = needs_restart(&o) {
-        return Err(m);
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, (Vec<u8>, bool))>();
+    let (out, err, tx2) = (child.stdout.take().unwrap(), child.stderr.take().unwrap(), tx.clone());
+    std::thread::spawn(move || { let _ = tx.send((true, drain(out, cap, tail))); });
+    std::thread::spawn(move || { let _ = tx2.send((false, drain(err, cap, tail))); });
+    let deadline = Instant::now() + limit;
+    let gave_up = |child: &mut std::process::Child| -> String {
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("{what}: no answer within {} s: stopped waiting", limit.as_secs().max(1))
+    };
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((true, r)) => stdout = Some(r),
+            Ok((false, r)) => stderr = Some(r),
+            Err(_) => return Err(gave_up(&mut child)),
+        }
     }
-    Ok((o, cut1 || cut2))
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => return Err(gave_up(&mut child)),
+            Err(e) => return Err(format!("sbx: {e}")),
+        }
+    };
+    let fed = !feeding || fed_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(false);
+    let ((stdout, cut1), (stderr, cut2)) = (stdout.unwrap(), stderr.unwrap());
+    Ok((std::process::Output { status, stdout, stderr }, cut1 || cut2, fed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M5: a command that never answers is given up on at the limit, even
+    /// when something it started keeps its pipes open.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_exec_is_given_up_on() {
+        use std::time::{Duration, Instant};
+        let sh = |script: &str| { let mut c = Command::new("sh"); c.arg("-c").arg(script).stdin(Stdio::null()); c };
+        let t = Instant::now();
+        let e = run_bounded(sh("echo started; sleep 30"), "sbx exec in box", 1024, false, None, Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("sbx exec in box: no answer within") && t.elapsed() < Duration::from_secs(5), "{e} after {:?}", t.elapsed());
+        // A child of it holding the pipes (the local process is killed; the pipe stays open).
+        let t = Instant::now();
+        assert!(run_bounded(sh("(sleep 30 &) ; sleep 30"), "x", 1024, false, None, Duration::from_millis(300)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // One that never reads its input.
+        let t = Instant::now();
+        assert!(run_bounded(sh("sleep 30"), "x", 1024, false, Some(&vec![b'x'; 1 << 20]), Duration::from_millis(300)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // In time: output, status, caps and input as before.
+        let (o, cut, fed) = run_bounded(sh("cat; echo err >&2; exit 3"), "x", 4, false, Some(b"hello world"), Duration::from_secs(20)).unwrap();
+        assert_eq!((o.stdout.as_slice(), o.stderr.as_slice(), o.status.code(), cut, fed), (&b"hell"[..], &b"err\n"[..], Some(3), true, true));
+        let (o, cut, _) = run_bounded(sh("printf abcdef"), "x", 4, true, None, Duration::from_secs(20)).unwrap();
+        assert_eq!((o.stdout.as_slice(), cut), (&b"cdef"[..], true));
+    }
 
     /// sbx's own output from a real report (create, after `sbx` was updated).
     const UPDATED: &str = "Failed to create sandbox \"crow-personal-builds-1-1\":\nClient Version:  v0.57.0 … Server Version:  v0.47.0 …\nwarning: Docker Sandboxes has been updated and needs to restart; all running sandboxes will be stopped\nerror: ensure daemon: cannot prompt for restart: stdin is not a terminal; run the command in an interactive terminal to confirm the restart\n  try: sbx daemon restart\n";

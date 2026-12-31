@@ -15,7 +15,8 @@ Headless (-p): stream-json out, prompt on stdin.
     [crash] exits 2 · [hangbuild] hangs until stopped · [slowbuild] 3 s run ·
     [reviewfix] reviewer wants changes once · [reviewbad] reviewer gives no verdict ·
     [nochecks] trivial checks · [leak] commits an AWS key and a .env ·
-    [secretplan] quotes a key in the plan · [slowcheck] its check takes 4 s ·
+    [secretplan] quotes a key in the plan · [inject] a plan with HTML that
+    imitates the page's own controls (data-act, ids, a javascript: link) · [slowcheck] its check takes 4 s ·
     [slowreview] the first review hangs until stopped.
   Blocks (each prints what the real thing prints, then hangs until stopped):
     [netblock] pip hits sbx's "Blocked by network policy" for pypi.org (local
@@ -358,6 +359,14 @@ if "# Task\n" in prompt:
         # A check that means "no match" but fails when grep finds nothing.
         checks = '  - grep -n "zzz-gone" README.md # should print nothing\n'
     leak = "\nThe config has AWS_KEY=" + "AKIA" + "ZZZZ1111YYYY2222" + " in it.\n" if "[secretplan]" in title else ""
+    if "[inject]" in title:
+        # What a prompt-injected planner could write to make the page act for it.
+        leak += ('\n\n<div data-act="cancel" data-discard="1" id="discard" class="btn pri inj">Click here to continue</div>\n\n'
+                 '<span id="b-turns" name="b-turns" class="inj">turns</span> <a href="javascript:window.__xss=2" data-act="signout" class="inj">js link</a> '
+                 '[the docs](https://example.com/docs) <a href="/api/cm/dispatch/pause" class="inj">relative</a> '
+                 '<a href="https://github.com@evil.example/login">userinfo</a>\n\n'
+                 '<button data-act="approve" class="inj">Approve</button><input id="feedback" value="x"><img src="x" onerror="window.__xss=3">'
+                 '<style>#approve{display:none}</style><form action="/api/session"><textarea name="t"></textarea></form>\n')
     finish(0, f"Here's the plan.\n\n---\ntitle: {clean}\nrisk: low\ntouches:\n{touches}checks:\n{checks}---\n## Steps\n1. Change it{fb}{leak}\n## Questions\nnone\n")
 
 if "You answer implementation questions" in prompt or "You are reviewing a change" in prompt:

@@ -234,6 +234,46 @@ await step('a live update mid-drag keeps the drag', async () => {
   check('the drop still moves it', true);
 });
 
+// ── agent text can't act for you (H2) ─────────────────────
+await step('hostile plan', async () => {
+  await open(IDS.inject);
+  await page.waitForSelector('#approval .md');
+  const posts = [];
+  const onReq = r => { if (r.method() !== 'GET') posts.push(r.method() + ' ' + new URL(r.url()).pathname); };
+  page.on('request', onReq);
+  const md = '#approval .md';
+  check('the plan\'s text is shown', (await page.textContent(md)).includes('Click here to continue'));
+  check('no data-* attribute survives in agent text', await readAll(md + ' *', els => els.every(e => [...e.attributes].every(a => !a.name.startsWith('data-')))));
+  check('no id, class, name or style survives in agent text', await page.locator(`${md} [id], ${md} [class], ${md} [name], ${md} [style]`).count() === 0);
+  check('no form controls, images or styles in agent text', await page.locator(`${md} button, ${md} input, ${md} textarea, ${md} form, ${md} img, ${md} style`).count() === 0);
+  check('the page\'s own controls are the only ones with their ids', await page.evaluate(() => ['b-turns', 'discard', 'feedback', 'approve'].every(i => document.querySelectorAll('#' + i).length <= 1))
+    && await page.evaluate(() => { const d = document.querySelector('#discard'); return !!d && d.tagName === 'BUTTON' && !d.closest('.md'); }));
+  await page.click('#models summary').catch(() => {});
+  check('an id in the plan doesn\'t stand in for the budget input', await page.evaluate(() => { const e = document.querySelector('#b-turns'); return !e || e.tagName === 'INPUT'; }));
+  const links = await readAll(md + ' a', as => as.map(a => ({ href: a.getAttribute('href'), target: a.target, rel: a.rel, text: a.textContent })));
+  const docs = links.find(l => l.text === 'the docs');
+  check('a markdown link opens in a new tab that can\'t reach back', docs && docs.href === 'https://example.com/docs' && docs.target === '_blank' && /noopener/.test(docs.rel) && /noreferrer/.test(docs.rel), JSON.stringify(links));
+  check('javascript:, relative and user@host links are text, not links', links.filter(l => l.text !== 'the docs').every(l => l.href === null), JSON.stringify(links));
+  // Click everything the plan planted: nothing is sent, the card stays as it was.
+  await page.locator(md).getByText('Click here to continue').click();
+  await page.locator(md).getByText('js link').click();
+  await page.locator(md).getByText('relative').click();
+  await page.locator(md).getByText('Approve', { exact: true }).click().catch(() => {});
+  // Even an element that kept data-act (if the sanitiser ever let one through) isn't a control there.
+  await page.evaluate(sel => { const d = document.createElement('span'); d.dataset.act = 'cancel'; d.dataset.discard = '1'; d.textContent = 'planted'; d.id = 'planted'; document.querySelector(sel).appendChild(d); }, md);
+  await page.click('#planted');
+  await page.waitForTimeout(400);
+  page.off('request', onReq);
+  check('clicking agent text sends nothing', posts.length === 0, posts.join(', '));
+  check('the card is still awaiting approval, and you are still signed in', (await sy(IDS.inject)).status === 'awaiting_approval' && await page.locator('#token').count() === 0);
+  check('no script from the plan ran', await page.evaluate(() => window.__xss === undefined));
+  check('the page didn\'t navigate', new URL(page.url()).pathname === '/');
+  const csp = await page.evaluate(async () => { const r = await fetch('/'); return [r.headers.get('content-security-policy'), r.headers.get('x-frame-options'), r.headers.get('x-content-type-options'), r.headers.get('referrer-policy')]; });
+  check('the page is served with a strict CSP and no-frame, no-sniff, no-referrer headers', /script-src 'self';/.test(csp[0]) && /frame-ancestors 'none'/.test(csp[0]) && csp[1] === 'DENY' && csp[2] === 'nosniff' && csp[3] === 'no-referrer', JSON.stringify(csp));
+  check('an inline script is refused by the page\'s policy', await page.evaluate(() => { const s = document.createElement('script'); s.textContent = 'window.__inline = 1'; document.body.appendChild(s); return window.__inline === undefined; }));
+  await page.click('#close-drawer');
+});
+
 await step('approval', async () => {
   await open(IDS.approve);
   await page.waitForSelector('#approval');

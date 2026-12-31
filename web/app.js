@@ -11,9 +11,23 @@
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const E = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const A = s => E(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  // Agent-written markdown: no forms, inputs, images (tracking) or styles.
-  const PURIFY = { FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'img', 'picture', 'video', 'audio', 'iframe', 'style', 'svg', 'math'], FORBID_ATTR: ['style'] };
+  // Agent-written markdown: no forms, inputs, images (tracking) or styles,
+  // and nothing the page's own code looks for: no data-* (the click
+  // dispatcher acts on data-act), no id, class or name (they'd stand in for
+  // the page's own controls). Links: http(s) only, in a new tab that can't
+  // reach back.
+  const PURIFY = { FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'option', 'label', 'img', 'picture', 'video', 'audio', 'iframe', 'style', 'svg', 'math', 'dialog', 'object', 'embed', 'link', 'meta', 'base'],
+    FORBID_ATTR: ['style', 'id', 'class', 'name', 'for', 'tabindex', 'contenteditable', 'draggable', 'slot', 'is'], ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, ALLOW_UNKNOWN_PROTOCOLS: false };
+  const safeHref = u => { try { const x = new URL(u); return ['http:', 'https:'].includes(x.protocol) && !x.username && !x.password ? x.href : ''; } catch { return ''; } };
+  if (window.DOMPurify) DOMPurify.addHook('afterSanitizeAttributes', n => {
+    if (n.nodeName !== 'A') return;
+    const h = safeHref(n.getAttribute('href') || '');
+    if (h) { n.setAttribute('href', h); n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); }
+    else { n.removeAttribute('href'); n.removeAttribute('target'); }
+  });
   const MD = t => window.marked && window.DOMPurify ? DOMPurify.sanitize(marked.parse(String(t ?? '')), PURIFY) : `<pre>${E(t)}</pre>`;
+  // Inside rendered agent text? Nothing there is one of the page's controls.
+  const inAgentText = el => !!(el && el.closest && el.closest('.md'));
   const COLS = [['backlog', 'Backlog'], ['todo', 'To do'], ['in_progress', 'In progress'], ['done', 'Done']];
   const MODELS = ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
   // Rough list prices (USD per M tokens, in/out), only for the +/- estimate.
@@ -163,16 +177,27 @@
     try { S.task = await call('GET', '/api/cm/tasks/' + encodeURIComponent(S.sel)); }
     catch (e) { if (e.status === 404) S.task = null; else throw e; }
   }
-  async function loadRun(id) {
-    if (!id) return;
+  // One fetch of a run's new lines at a time: a second call while one is
+  // going waits for it and looks once more (two at once read the same
+  // lines twice).
+  function loadRun(id) {
+    if (!id) return Promise.resolve();
     const r = S.runs[id] || (S.runs[id] = { lines: [], next: 0, prompt: null });
-    try {
-      for (let i = 0; i < 20; i++) {
-        const d = await call('GET', `/api/cm/runs/${encodeURIComponent(id)}/transcript?from=${r.next}&limit=500`);
-        if (d.prompt != null) r.prompt = d.prompt;
-        r.lines.push(...d.lines); if (!d.lines.length || d.next === r.next) break; r.next = d.next;
-      }
-    } catch (e) { if (e.status !== 404) throw e; }
+    if (r.busy) { r.again = true; return r.busy; }
+    r.busy = (async () => {
+      try {
+        do {
+          r.again = false;
+          for (let i = 0; i < 20; i++) {
+            const d = await call('GET', `/api/cm/runs/${encodeURIComponent(id)}/transcript?from=${r.next}&limit=500`);
+            if (d.prompt != null) r.prompt = d.prompt;
+            r.lines.push(...d.lines); if (!d.lines.length || d.next === r.next) break; r.next = d.next;
+          }
+        } while (r.again);
+      } catch (e) { if (e.status !== 404) throw e; }
+      finally { r.busy = null; }
+    })();
+    return r.busy;
   }
   async function loadMaster() { S.master = await call('GET', '/api/cm/master'); }
   // The journal, all of it, fetched in pages and then only what's new.
@@ -588,7 +613,7 @@
   // A command to copy, in a monospace box (select-all if the clipboard is refused).
   const copyBox = (text, id) => `<div class="copybox"${id ? ` id="${A(id)}"` : ''}><pre class="pre cbtext">${E(text)}</pre><button class="btn sm" type="button" data-act="copy">Copy</button></div>`;
   // A link from agent output: http(s) only, a new tab that can't reach back to this one.
-  const safeUrl = u => { try { const x = new URL(u); return ['http:', 'https:'].includes(x.protocol) ? x.href : ''; } catch { return ''; } };
+  const safeUrl = safeHref; // no user:password@ part either: `https://github.com@evil.example/` isn't github.com
   const extLink = u => { const h = safeUrl(u); return h ? `<a class="ext mono" href="${A(h)}" target="_blank" rel="noopener noreferrer">${E(h)}</a>` : ''; };
 
   // What a block stop needs from you: one line, and the thing to copy or open.
@@ -601,7 +626,9 @@
       else { line = `Run this on your machine (not in the sandbox) to allow ${host}, then Retry.`; more = copyBox((q.commands || []).join('\n'), 'block-cmd'); }
     } else if (q.source === 'login') {
       const link = extLink(q.url || '');
-      line = link ? `It\u2019s waiting for a sign-in: ${link}${q.code ? ` \u00b7 code <b class="mono">${E(q.code)}</b>` : ''}` : `It\u2019s waiting for a sign-in${q.login_command ? ` (<code>${E(q.login_command)}</code>)` : ''}.`;
+      // The site it goes to, said first and in full: the link's text is the agent's.
+      const at = link ? new URL(safeUrl(q.url)).host : '';
+      line = link ? `It\u2019s waiting for a sign-in at <b class="mono" id="login-host">${E(at)}</b>: ${link}${q.code ? ` \u00b7 code <b class="mono">${E(q.code)}</b>` : ''}` : `It\u2019s waiting for a sign-in${q.login_command ? ` (<code>${E(q.login_command)}</code>)` : ''}.`;
       more = `<div class="mu">Or Continue myself and finish it in the terminal:</div>${copyBox(q.attach || `crowmark attach ${t.id}`, 'block-cmd')}`;
     } else if (q.source === 'tool') {
       if (q.allowable === false) line = E(q.why || 'This tool is never allowed.');
@@ -865,7 +892,7 @@
     }
     const push = pushBox(t);
     if (['queued', 'blocked', 'planning', 'awaiting_approval', 'approved'].includes(t.status) && !t.tree) return top + '<div class="box"><p class="t2">No changes yet.</p></div>';
-    const d = S.diff;
+    const d = S.diff && S.diff.card === S.sel ? S.diff : null;
     let diff;
     if (!d) diff = '<div class="box mu">Loading changes\u2026</div>';
     else if (d.error) diff = `<div class="box">${E(d.error)}</div>`;
@@ -939,7 +966,11 @@
     if (T) return T;
     if (!window.Terminal || !window.FitAddon) { T = { card: id, pane, failed: 'the terminal didn\'t load' }; TT.set(id, T); return T; }
     const el = document.createElement('div'); el.className = 'term';
-    const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME,
+    // What the session prints is the agent's: links it marks up (OSC 8) open
+    // like the ones in its text (http/https, a new tab, no way back), window
+    // operations stay off, and no clipboard addon is loaded (OSC 52 does nothing).
+    const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME, windowOptions: {}, allowProposedApi: false,
+      linkHandler: { activate: (e, uri) => { const h = safeUrl(uri); if (h) window.open(h, '_blank', 'noopener,noreferrer'); } },
       fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' });
     const fit = new window.FitAddon.FitAddon(); term.loadAddon(fit);
     // Links in the output open in a new tab (http/https only, no way back to this page).
@@ -1358,13 +1389,15 @@
 
   document.addEventListener('click', e => {
     if (S.themeMenu && !e.target.closest('.mwrap')) { S.themeMenu = false; renderTop(); }
+    // Agent text is never a control: a click in it does what a click on text does (links open).
+    if (inAgentText(e.target)) return;
     const el = e.target.closest('[data-act]');
     if (!el || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && el.type !== 'button')) {
       const card = !el && e.target.closest('[data-card]'); if (card) select(card.dataset.card); return;
     }
     const h = handlers[el.dataset.act]; if (h) { e.preventDefault(); h(el, e); }
   });
-  document.addEventListener('change', e => { const el = e.target.closest('[data-act]'); if (el && (el.tagName === 'SELECT' || el.type === 'checkbox')) { const h = handlers[el.dataset.act]; if (h) h(el, e); } });
+  document.addEventListener('change', e => { if (inAgentText(e.target)) return; const el = e.target.closest('[data-act]'); if (el && (el.tagName === 'SELECT' || el.type === 'checkbox')) { const h = handlers[el.dataset.act]; if (h) h(el, e); } });
   document.addEventListener('input', e => {
     const el = e.target;
     if (el.dataset && el.dataset.draft) { if (el.dataset.draft === 'ask' || el.dataset.draft.startsWith('send-')) S.draft['|' + el.dataset.draft] = el.value; else setDraft(el.dataset.draft, el.value); }
@@ -1470,7 +1503,12 @@
     if (t.status !== S.subStatus) { if (!S.subPicked) S.sub = ownTab(t); S.subStatus = t.status; S.subPicked = false; }
     await loadFeed().catch(() => {});
     if (S.sub === 'activity') for (const r of t.runs || []) if (!S.runs[r] || r === t.current_run) await loadRun(r);
-    if (S.sub === 'changes') { try { S.diff = await call('GET', `/api/cm/tasks/${tid()}/diff`); } catch (e) { S.diff = { error: e.message }; } }
+    if (S.sub === 'changes') {
+      // Kept with the card it's of: a reply that lands after you opened another card isn't shown there.
+      const card = t.id; let d;
+      try { d = await call('GET', `/api/cm/tasks/${encodeURIComponent(card)}/diff`); } catch (e) { d = { error: e.message }; }
+      d.card = card; if (S.sel === card) S.diff = d;
+    }
     if (t.status === 'ended' && S.sub === 'activity') { try { S.screen[t.id] = await call('GET', `/api/cm/tasks/${tid()}/screen?lines=300`); } catch { /* gone */ } }
     if (liveTerm(t)) S.detail[t.id] = { ...(S.detail[t.id] || {}), pane: t.pane };
   }
@@ -1495,13 +1533,26 @@
     catch (e) { toast(e.message); }
     finally { inflight = false; }
   }
+  // Live updates. If the stream drops (Crowmark restarted, the laptop
+  // slept), say so, try again with a growing pause, and catch up on return.
+  let liveTries = 0, liveT = null;
+  function offline(on) { const b = $('#conn'); if (b) b.hidden = !on; }
   function live() {
+    clearTimeout(liveT);
     const es = new EventSource('/api/cm/stream');
+    es.onopen = () => { if (liveTries) refresh(); liveTries = 0; offline(false); };
+    es.onerror = () => {
+      offline(true);
+      // The browser retries by itself unless it gave up (closed): then we do.
+      if (es.readyState !== 2) return;
+      es.close(); liveTries++;
+      liveT = setTimeout(live, Math.min(15000, 1000 * 2 ** Math.min(liveTries, 4)));
+    };
     es.onmessage = ev => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (m.kind === 'run') {
         const onShow = $(`#sess pre[data-stream="${CSS.escape(m.task || '')}"]`);
-        if (m.task === S.sel || onShow) loadRun(m.run_id).then(() => { renderStreams(); if (m.task === S.sel && S.sub === 'activity') renderBoard(); });
+        if (m.task === S.sel || onShow) loadRun(m.run_id).then(() => { renderStreams(); if (m.task === S.sel && S.sub === 'activity') renderBoard(); }).catch(() => {});
         return;
       }
       refresh();

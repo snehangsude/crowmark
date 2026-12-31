@@ -49,6 +49,7 @@ def functional_fixture(ids):
     ids["budget"] = M.planned_and_approved("[m][budget] UI budget", "assisted", budget={"turns": 12, "minutes": 25, "dollars": 2})
     ids["manual"] = M.planned_and_approved("[m] UI manual", "manual")
     ids["xss"] = M.planned_and_approved("[m][ask] <img src=x onerror=window.__xss=1>", "assisted")
+    ids["inject"] = M.card("[m][inject] UI hostile plan")
     ids["cancel"] = M.card("[m] UI cancel me")
     ids["reject"] = M.card("[m] UI replan me")
     ids["leak"] = M.planned_and_approved("[m][leak] UI leaky", "assisted")
@@ -66,7 +67,7 @@ def functional_fixture(ids):
     (uislot / "sandbox.toml").write_text(f'prefix = "uislot"\n\n[[project]]\npath = "{newrepo}"\nname = "kept"\n\n'
                                          f'[[project]]\npath = "{M.tmp / "host" / "moved-away"}"\nname = "gone"\n')
     ids["slot"] = str(uislot)
-    for k in ("approve", "nochecks", "cancel", "reject"):
+    for k in ("approve", "nochecks", "cancel", "reject", "inject"):
         M.status_is(ids[k], "awaiting_approval")
     for k in ("question", "tf", "budget", "xss", "leak", "netblock", "corp", "login", "toolrefused", "pushrefused"):
         M.status_is(ids[k], "needs_you")

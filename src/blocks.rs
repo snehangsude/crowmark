@@ -135,8 +135,12 @@ fn clean_host(h: &str) -> Option<String> {
 
 fn url_host(u: &str) -> Option<String> {
     let rest = u.split_once("://")?.1;
-    let auth = rest.split(['/', '?', '#']).next()?;
-    let hostport = auth.rsplit('@').next()?;
+    let auth = rest.split(['/', '?', '#', '\\']).next()?;
+    // No `user@host`: `https://github.com@evil.example/` reads as github.com and isn't.
+    if auth.contains('@') {
+        return None;
+    }
+    let hostport = auth;
     let host = if hostport.starts_with('[') { return None } else { hostport.split(':').next()? };
     clean_host(host)
 }
@@ -263,6 +267,38 @@ pub fn check_rule(rule: &str) -> Result<(), (String, Option<&'static str>)> {
         return Err((format!("{rule} would allow what's always denied"), Some(WHY_BROAD)));
     }
     Ok(())
+}
+
+/// Is `rule` the rule a card stopped on, or a narrower one? The same rule;
+/// the stopped tool with a pattern where the stop had none (`WebFetch` →
+/// `WebFetch(domain:docs.rs)`); or, for a Bash prefix rule, a longer prefix
+/// of the same command (`Bash(npm install:*)` → `Bash(npm install left-pad:*)`).
+pub fn rule_within(rule: &str, stopped: &str) -> bool {
+    if stopped.is_empty() {
+        return false;
+    }
+    if rule == stopped {
+        return true;
+    }
+    let split = |r: &str| -> (String, Option<String>) {
+        match r.split_once('(') {
+            Some((n, rest)) => (n.to_string(), Some(rest.trim_end_matches(')').to_string())),
+            None => (r.to_string(), None),
+        }
+    };
+    let ((tool, pat), (stool, spat)) = (split(rule), split(stopped));
+    if tool != stool {
+        return false;
+    }
+    match (pat, spat) {
+        (Some(_), None) => true,
+        (Some(p), Some(sp)) if tool == "Bash" => {
+            let Some(prefix) = sp.strip_suffix(":*") else { return false };
+            let p = p.strip_suffix(":*").unwrap_or(&p);
+            !p.contains('*') && p.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(' '))
+        }
+        _ => false,
+    }
 }
 
 /// Single-quoted for a POSIX shell (rules have no quotes, see `check_rule`).
@@ -396,7 +432,9 @@ impl App {
     }
 
     /// Allow a tool for this card's headless runs (journaled). If the card
-    /// stopped because that tool was refused, its build carries on.
+    /// stopped because that tool was refused, its build carries on; then
+    /// only the rule it stopped on (or a narrower one) is taken, so a click
+    /// on that stop can't allow something else.
     pub fn allow_tool(&self, id: &str, rule: &str, actor: &str) -> Result<Value, ApiError> {
         let rule = rule.trim();
         let (t, src) = self.stop_source(id)?;
@@ -415,15 +453,30 @@ impl App {
                 let why = t.question.as_ref().and_then(|q| q.get("why")).and_then(Value::as_str).unwrap_or(WHY_BROAD);
                 return Err(ApiError::Conflict(format!("what it was refused can't be allowed: {why}"), json!({"why": why, "hard_deny": true})));
             }
+            let stopped = t.question.as_ref().and_then(|q| q.get("rule")).and_then(Value::as_str).unwrap_or("");
+            if !rule_within(rule, stopped) {
+                return Err(ApiError::Conflict(format!("the card stopped on {stopped}: allow that (or something narrower), not {rule}"), json!({"stopped_on": stopped})));
+            }
             self.budget_ok(&t)?;
         }
+        let mut entries = Vec::new();
         if !t.allowed_tools.iter().any(|r| r == rule) {
-            self.record(Some(id), "tool.allowed", actor, json!({"rule": rule, "continued": waiting})).map_err(ApiError::Internal)?;
+            entries.push(("tool.allowed", actor, json!({"rule": rule, "continued": waiting})));
         }
         if waiting {
-            self.record(Some(id), "build.continue", actor, json!({
+            entries.push(("build.continue", actor, json!({
                 "prompt": format!("The user allowed {rule} for this card. Retry the step that needed it, and carry on with the plan."),
-            })).map_err(ApiError::Internal)?;
+            })));
+        }
+        // Checked and journaled in one step: of two clicks (or a click and a
+        // cancel, an answer, a take-over) one continues the build.
+        let (was, asked) = (t.status, t.question.clone());
+        self.record_if(Some(id), entries, |st| match st.tasks.get(id) {
+            Some(n) if n.status == was && (!waiting || n.question == asked) => Ok(()),
+            Some(n) => Err(ApiError::Conflict(format!("task is {}: the card moved on meanwhile, look again", format!("{:?}", n.status).to_lowercase()), json!({}))),
+            None => Err(ApiError::NotFound(format!("no task {id}"))),
+        })?;
+        if waiting {
             self.wake.notify_one();
         }
         Ok(json!({"ok": true, "rule": rule, "continued": waiting}))
@@ -442,8 +495,16 @@ impl App {
             ("network", None) => "Network access was allowed; retry the step.".to_string(),
             _ => "The user completed the login; retry the step.".to_string(),
         };
-        self.record(Some(id), "block.retried", actor, json!({"source": src, "host": host})).map_err(ApiError::Internal)?;
-        self.record(Some(id), "build.continue", actor, json!({"prompt": prompt})).map_err(ApiError::Internal)?;
+        // One retry per stop: a second click finds the question gone.
+        let asked = t.question.clone();
+        self.record_if(Some(id), vec![
+            ("block.retried", actor, json!({"source": src, "host": host})),
+            ("build.continue", actor, json!({"prompt": prompt})),
+        ], |st| match st.tasks.get(id) {
+            Some(n) if n.status == Status::NeedsYou && n.question == asked => Ok(()),
+            Some(n) => Err(ApiError::Conflict(format!("task is {}: it was retried or the card moved on meanwhile", format!("{:?}", n.status).to_lowercase()), json!({}))),
+            None => Err(ApiError::NotFound(format!("no task {id}"))),
+        })?;
         self.wake.notify_one();
         Ok(())
     }
@@ -551,6 +612,10 @@ mod tests {
         assert_eq!(login_output("See https://docs.npmjs.com for details"), None);
         assert_eq!(login_output("Open this URL in your browser"), None, "nothing to open");
         assert_eq!(login_output("Open this URL: javascript:alert(1)"), None);
+        // A link whose host isn't the one it shows first.
+        assert_eq!(login_output("Open this URL in your browser: https://github.com@evil.example/login/device"), None);
+        assert_eq!(login_output("Open this URL in your browser: https://github.com:pw@evil.example/x"), None);
+        assert_eq!(url_host("https://github.com\\@evil.example/"), Some("github.com".into()), "what a browser opens too");
         assert_eq!(login_command("gh auth login --web"), Some("gh auth login".into()));
         assert_eq!(login_command("cd app && npx vercel login"), Some("vercel login".into()));
         assert_eq!(login_command("echo $T | gh auth login --with-token"), None);
@@ -582,6 +647,19 @@ mod tests {
         assert_eq!((r.why, r.label().as_str()), (Some(WHY_PUSH), "Bash(git push origin HEAD)"));
         assert_eq!(refusal("Bash", &bash("terraform apply -auto-approve")).why, Some(WHY_TF));
         assert_eq!(refusal("Bash", &bash("npm install left-pad")).why, None);
+    }
+
+    #[test]
+    fn only_the_rule_it_stopped_on_or_narrower() {
+        for (rule, stopped) in [("WebFetch(domain:docs.rs)", "WebFetch(domain:docs.rs)"), ("WebFetch(domain:docs.rs)", "WebFetch"),
+                                ("Bash(npm install left-pad:*)", "Bash(npm install:*)"), ("Bash(npm install left-pad)", "Bash(npm install:*)"), ("Bash(make:*)", "Bash(make:*)")] {
+            assert!(rule_within(rule, stopped), "{rule} within {stopped}");
+        }
+        for (rule, stopped) in [("WebFetch", "WebFetch(domain:docs.rs)"), ("WebFetch(domain:evil.example)", "WebFetch(domain:docs.rs)"), ("Bash(curl:*)", "WebFetch(domain:docs.rs)"),
+                                ("Bash(npm:*)", "Bash(npm install:*)"), ("Bash(npm installer:*)", "Bash(npm install:*)"), ("Bash(npm install *:*)", "Bash(npm install:*)"),
+                                ("Bash(sh:*)", "Bash(npm install:*)"), ("Read", "WebFetch"), ("WebFetch", ""), ("Bash(npm install x)", "Bash(npm install)")] {
+            assert!(!rule_within(rule, stopped), "{rule} not within {stopped}");
+        }
     }
 
     #[test]

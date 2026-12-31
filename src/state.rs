@@ -295,6 +295,13 @@ impl State {
         if matches!(e.kind.as_str(), "task.approved" | "task.rejected") && t.status != Status::AwaitingApproval {
             return;
         }
+        // Another build run only follows a build: one that is running, or
+        // stopped for you (answered, allowed, retried, fixed). Not a card
+        // that was queued, planned or ended meanwhile (a late or doubled
+        // request must not put it back in the build queue).
+        if e.kind == "build.continue" && !matches!(t.status, Status::Building | Status::NeedsYou | Status::Ready | Status::Approved) {
+            return;
+        }
         // An approval binds one plan: it doesn't apply to another.
         if e.kind == "task.approved" {
             let bound = d.get("binding").and_then(|b| b.get("plan_hash")).and_then(Value::as_str);
@@ -567,6 +574,30 @@ mod tests {
 
     fn e(seq: u64, task: Option<&str>, kind: &str, data: Value) -> Entry {
         Entry { seq, at: format!("t{seq}"), task_id: task.map(Into::into), kind: kind.into(), actor: "x".into(), data }
+    }
+
+    /// M2: another build run only follows a build (a doubled or late
+    /// request never puts a queued, planned or ended card in the build queue).
+    #[test]
+    fn continue_only_follows_a_build() {
+        let q = e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"}));
+        let go = |seq| e(seq, Some("a"), "build.continue", json!({"prompt": "again"}));
+        let status = |es: Vec<Entry>| State::replay(&es).tasks["a"].status;
+        assert_eq!(status(vec![q.clone(), go(2)]), Status::Queued);
+        assert_eq!(status(vec![q.clone(), e(2, Some("a"), "plan.started", json!({"run_id": "p"})), go(3)]), Status::Planning);
+        let ended = vec![q.clone(), e(2, Some("a"), "build.started", json!({"pane": "%1"})), e(3, Some("a"), "build.ended", json!({})), go(4)];
+        assert_eq!(status(ended), Status::Ended);
+        // Stopped for you, then two continues (a double click): one build run, the first prompt's.
+        let asked = vec![q.clone(), e(2, Some("a"), "step.started", json!({"phase": "build", "run_id": "r"})), e(3, Some("a"), "question.asked", json!({"source": "tool"}))];
+        let mut twice = asked.clone();
+        twice.push(go(4));
+        let t = State::replay(&twice).tasks["a"].clone();
+        assert_eq!((t.status, t.question.clone(), t.next_prompt.as_deref()), (Status::Approved, None, Some("again")));
+        // From a running step (a fix) it applies too.
+        let mut fix = asked[..2].to_vec();
+        fix.push(e(3, Some("a"), "build.continue", json!({"prompt": "fix", "fix": true})));
+        let t = State::replay(&fix).tasks["a"].clone();
+        assert_eq!((t.status, t.fix_attempts), (Status::Approved, 1));
     }
 
     #[test]

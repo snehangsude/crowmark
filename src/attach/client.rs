@@ -99,6 +99,209 @@ pub fn printable(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
+/// `printable` for text of several lines (a diff, a log): line breaks and
+/// tabs stay, every other control character becomes a space.
+pub fn printable_lines(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { ' ' } else { c }).collect()
+}
+
+/// What the session prints, made safe for your own terminal. The program
+/// in the session is the agent's; your terminal is yours, and some escape
+/// sequences reach past the screen:
+///
+/// - OSC (`ESC ]`): all dropped (52 writes your clipboard; 0/1/2 retitle
+///   the window; 4/10/11… with `?` make the terminal answer) except OSC 8
+///   hyperlinks to http(s) (and the one that ends a link).
+/// - DCS, APC, PM, SOS strings (`ESC P`, `ESC _`, `ESC ^`, `ESC X`): dropped
+///   whole (DECRQSS and XTGETTCAP are DCS queries; APC carries kitty's).
+/// - CSI sequences that make the terminal type an answer (device attributes
+///   `c`, status and cursor reports `n`, DECRQM `$p`, XTVERSION `>q`, the
+///   kitty keyboard query `?u`, XTQMODKEYS `?m`, DECREQTPARM `x`, DECRQPSR
+///   `$w`, XTSMGRAPHICS `?S`, DECRQCRA `*y`), window operations `t`, and
+///   media copy `i` (printing): dropped. So are ENQ (answerback) and `ESC Z`.
+///
+/// An answer would be typed into the session (and, landing after you
+/// detach, into your shell). Colours, cursor movement, modes and the
+/// alternate screen pass as they are. C1 controls written as UTF-8
+/// (U+0090, U+009B, U+009D…) are read as their `ESC` forms. Sequences may
+/// be split across chunks.
+#[derive(Default)]
+pub struct TermFilter {
+    st: St,
+    buf: Vec<u8>,
+    /// A 0xC2 that may start a C1 control.
+    c2: bool,
+}
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum St {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    /// DCS, APC, PM or SOS: swallowed up to its terminator.
+    Str,
+    StrEsc,
+}
+
+/// Longest CSI kept (parameters and intermediates); longer ones are dropped.
+const CSI_MAX: usize = 256;
+/// Longest OSC kept (a hyperlink); longer ones are dropped.
+const OSC_MAX: usize = 4096;
+
+fn csi_allowed(params: &[u8], fin: u8) -> bool {
+    let has = |b: u8| params.contains(&b);
+    let first = params.first().copied();
+    !(matches!(fin, b'c' | b'n' | b't' | b'x' | b'i')
+        || (fin == b'p' && has(b'$'))
+        || (fin == b'q' && first == Some(b'>'))
+        || (fin == b'u' && first == Some(b'?'))
+        || (fin == b'm' && first == Some(b'?'))
+        || (fin == b'S' && first == Some(b'?'))
+        || (fin == b'w' && has(b'$'))
+        || (fin == b'y' && has(b'*')))
+}
+
+/// Only a hyperlink to http(s), or the end of one.
+fn osc_allowed(body: &[u8]) -> bool {
+    let Some(rest) = body.strip_prefix(b"8;") else { return false };
+    let Some(at) = rest.iter().position(|b| *b == b';') else { return false };
+    let (params, uri) = (&rest[..at], &rest[at + 1..]);
+    params.iter().all(|b| b.is_ascii_graphic()) && uri.iter().all(|b| (0x21..0x7f).contains(b))
+        && (uri.is_empty() || uri.starts_with(b"http://") || uri.starts_with(b"https://"))
+}
+
+impl TermFilter {
+    /// The part of `bytes` to write to the terminal.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            if self.c2 {
+                self.c2 = false;
+                if (0x80..=0x9f).contains(&b) {
+                    // A C1 control in UTF-8: the same as ESC + (b - 0x40).
+                    if b == 0x9c {
+                        self.string_end(&mut out);
+                    } else {
+                        self.abort_to_esc();
+                        self.byte(b - 0x40, &mut out);
+                    }
+                    continue;
+                }
+                self.byte(0xc2, &mut out);
+            }
+            if b == 0xc2 {
+                self.c2 = true;
+                continue;
+            }
+            self.byte(b, &mut out);
+        }
+        out
+    }
+
+    /// A C1 introducer arrived: whatever was being read ends here.
+    fn abort_to_esc(&mut self) {
+        self.buf.clear();
+        self.st = St::Esc;
+    }
+
+    /// ST arrived (as C1): ends an OSC or a string.
+    fn string_end(&mut self, out: &mut Vec<u8>) {
+        if self.st == St::Osc || self.st == St::OscEsc {
+            self.osc_done(out, b"\x1b\\");
+        }
+        self.buf.clear();
+        self.st = St::Ground;
+    }
+
+    fn osc_done(&mut self, out: &mut Vec<u8>, terminator: &[u8]) {
+        if self.buf.len() <= OSC_MAX && osc_allowed(&self.buf) {
+            out.extend_from_slice(b"\x1b]");
+            out.extend_from_slice(&self.buf);
+            out.extend_from_slice(terminator);
+        }
+        self.buf.clear();
+        self.st = St::Ground;
+    }
+
+    fn byte(&mut self, b: u8, out: &mut Vec<u8>) {
+        match self.st {
+            St::Ground => match b {
+                0x1b => self.st = St::Esc,
+                0x05 => {} // ENQ: the terminal's answerback
+                _ => out.push(b),
+            },
+            St::Esc => match b {
+                b'[' => { self.buf.clear(); self.st = St::Csi; }
+                b']' => { self.buf.clear(); self.st = St::Osc; }
+                b'P' | b'_' | b'^' | b'X' => self.st = St::Str,
+                b'Z' => self.st = St::Ground, // DECID: answers like a device-attributes query
+                b'\\' => self.st = St::Ground, // ST with nothing to end
+                0x1b => {}
+                0x18 | 0x1a => self.st = St::Ground,
+                _ => { out.extend_from_slice(&[0x1b, b]); self.st = St::Ground; }
+            },
+            St::Csi => match b {
+                0x20..=0x3f => {
+                    // Kept one past the limit, so an over-long one is known and dropped.
+                    if self.buf.len() <= CSI_MAX {
+                        self.buf.push(b);
+                    }
+                }
+                0x40..=0x7e => {
+                    if self.buf.len() <= CSI_MAX && csi_allowed(&self.buf, b) {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(&self.buf);
+                        out.push(b);
+                    }
+                    self.buf.clear();
+                    self.st = St::Ground;
+                }
+                0x1b => self.abort_to_esc(),
+                0x18 | 0x1a => { self.buf.clear(); self.st = St::Ground; }
+                // Other controls inside a CSI act at once in a terminal: pass them (not ENQ).
+                0x05 => {}
+                _ if b < 0x20 => out.push(b),
+                _ => { self.buf.clear(); self.st = St::Ground; }
+            },
+            St::Osc => match b {
+                0x07 => self.osc_done(out, b"\x07"),
+                0x1b => self.st = St::OscEsc,
+                0x18 | 0x1a => { self.buf.clear(); self.st = St::Ground; }
+                _ => {
+                    if self.buf.len() <= OSC_MAX {
+                        self.buf.push(b);
+                    }
+                }
+            },
+            St::OscEsc => {
+                if b == b'\\' {
+                    self.osc_done(out, b"\x1b\\");
+                } else {
+                    // Not a terminator: the OSC is dropped and a new sequence starts.
+                    self.abort_to_esc();
+                    self.byte(b, out);
+                }
+            }
+            St::Str => match b {
+                0x1b => self.st = St::StrEsc,
+                0x18 | 0x1a => self.st = St::Ground,
+                _ => {}
+            },
+            St::StrEsc => {
+                if b == b'\\' {
+                    self.st = St::Ground;
+                } else {
+                    self.st = St::Esc;
+                    self.byte(b, out);
+                }
+            }
+        }
+    }
+}
+
 /// Undo what the session's program set in your terminal: colours, hidden
 /// cursor, bracketed paste, mouse reporting, keypad and keyboard modes, the
 /// alternate screen.
@@ -199,6 +402,7 @@ async fn session(o: &Options) -> i32 {
         Err(e) => return fail(&format!("can't put the terminal in raw mode: {e}")),
     };
     let mut out = Output::default();
+    let mut filter = TermFilter::default();
     // Window title (pushed, so it comes back after).
     let _ = out.write(format!("\x1b[22;0t\x1b]0;crowmark · {} · {DETACH_KEY} detaches\x07", printable(&o.card)).as_bytes());
 
@@ -232,7 +436,8 @@ async fn session(o: &Options) -> i32 {
             m = ws.next() => match m {
                 Some(Ok(Message::Binary(b))) => {
                     mirror.process(&b);
-                    if out.write(&b).is_err() {
+                    // Only what's safe for your terminal (see `TermFilter`).
+                    if out.write(&filter.push(&b)).is_err() {
                         break Outcome::Lost("can't write to this terminal".into());
                     }
                     if first {
@@ -291,6 +496,17 @@ async fn session(o: &Options) -> i32 {
         }
     };
     drop(ws);
+    // Anything your terminal was still answering (to a query that got
+    // through before the filter existed on the other side, or to ours) is
+    // read here, in raw mode, and thrown away: once raw mode is off it
+    // would be typed into your shell. Until it's quiet for a moment.
+    let quiet = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < quiet {
+        match tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
     let alternate = mirror.screen().alternate_screen();
     let _ = out.write(format!("{}\x1b[23;0t", reset_sequence(alternate)).as_bytes());
     if !alternate {
@@ -305,7 +521,7 @@ async fn session(o: &Options) -> i32 {
         Outcome::Closed(m) => (format!("card {card}: {m} (the card was finished or cancelled, or Crowmark stopped)."), 0),
         Outcome::Lost(m) => (format!("lost the connection to Crowmark at {}: {m}", o.base), 1),
     };
-    eprintln!("crowmark: {msg}");
+    eprintln!("crowmark: {}", printable(&msg));
     if o.pause_at_end && !matches!(outcome, Outcome::Detached) {
         eprintln!("Press Enter to close this window.");
         let _ = rx.recv().await;
@@ -332,7 +548,7 @@ impl Output {
 }
 
 fn fail(msg: &str) -> i32 {
-    eprintln!("crowmark: {msg}");
+    eprintln!("crowmark: {}", printable(msg));
     2
 }
 
@@ -418,6 +634,80 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filtered(input: &[u8]) -> String {
+        String::from_utf8_lossy(&TermFilter::default().push(input)).into_owned()
+    }
+
+    /// M6: the exact sequences an agent could print to reach past the screen.
+    #[test]
+    fn agent_output_cant_reach_past_the_screen() {
+        // Clipboard (OSC 52), with either terminator, set or query.
+        assert_eq!(filtered(b"a\x1b]52;c;cm0gLXJmIH4=\x07b"), "ab");
+        assert_eq!(filtered(b"a\x1b]52;c;cm0gLXJmIH4=\x1b\\b"), "ab");
+        assert_eq!(filtered(b"a\x1b]52;c;?\x07b"), "ab");
+        // Titles, colour queries, notifications, cwd, iTerm's own.
+        for osc in [&b"\x1b]0;root@prod: ~\x07"[..], b"\x1b]2;title\x1b\\", b"\x1b]1;icon\x07", b"\x1b]10;?\x07", b"\x1b]11;?\x1b\\", b"\x1b]4;1;?\x07",
+                    b"\x1b]9;Build done\x07", b"\x1b]777;notify;a;b\x07", b"\x1b]7;file://host/etc\x07", b"\x1b]1337;File=name=eC5zaA==:AAAA\x07",
+                    b"\x1b]50;?\x07", b"\x1b]104\x07", b"\x1b]8;;file:///etc/passwd\x07", b"\x1b]8;;javascript:alert(1)\x1b\\", b"\x1b]8;;ssh://x\x07"] {
+            assert_eq!(filtered(&[b"a", osc, b"b"].concat()), "ab", "{:?}", String::from_utf8_lossy(osc));
+        }
+        // A hyperlink to http(s) stays, and so does the sequence that ends it.
+        let link = b"\x1b]8;;https://example.com/docs\x1b\\docs\x1b]8;;\x1b\\";
+        assert_eq!(filtered(link).as_bytes(), link);
+        let link = b"\x1b]8;id=1;http://localhost:3000/\x07x\x1b]8;;\x07";
+        assert_eq!(filtered(link).as_bytes(), link);
+        // DCS (DECRQSS, XTGETTCAP, sixel), APC, PM, SOS: gone, whatever is inside.
+        for s in [&b"\x1bP$qm\x1b\\"[..], b"\x1bP+q544e\x1b\\", b"\x1bPq#0;2;0;0;0#0~~\x1b\\", b"\x1b_Gf=100,a=T;AAAA\x1b\\", b"\x1b^private\x1b\\", b"\x1bXsos \x07 with a bell\x1b\\",
+                  b"\x1bP1000p\x1b]52;c;AAAA\x07\x1b\\"] {
+            assert_eq!(filtered(&[b"a", s, b"b"].concat()), "ab", "{:?}", String::from_utf8_lossy(s));
+        }
+        // Queries the terminal would answer by typing.
+        for q in [&b"\x1b[c"[..], b"\x1b[0c", b"\x1b[>c", b"\x1b[>0c", b"\x1b[=c", b"\x1b[5n", b"\x1b[6n", b"\x1b[?6n", b"\x1b[?15n", b"\x1b[?996n",
+                  b"\x1b[?2026$p", b"\x1b[4$p", b"\x1b[>q", b"\x1b[>0q", b"\x1b[?u", b"\x1b[?4m", b"\x1b[x", b"\x1b[1x", b"\x1b[1$w", b"\x1b[?1;1;0S",
+                  b"\x1b[1;1;1;1;1;1*y", b"\x1bZ", b"\x05",
+                  // Window reports and operations (title to the input, resize, iconify), and printing.
+                  b"\x1b[21t", b"\x1b[20t", b"\x1b[14t", b"\x1b[18t", b"\x1b[19t", b"\x1b[8;1;1t", b"\x1b[2t", b"\x1b[22;0t", b"\x1b[5i", b"\x1b[?5i"] {
+            assert_eq!(filtered(&[b"a", q, b"b"].concat()), "ab", "{:?}", String::from_utf8_lossy(q));
+        }
+        // The same as C1 controls in UTF-8 (U+009D OSC, U+009B CSI, U+0090 DCS, U+009C ST).
+        assert_eq!(filtered("a\u{9d}52;c;AAAA\u{9c}b".as_bytes()), "ab");
+        assert_eq!(filtered("a\u{9d}0;title\x07b".as_bytes()), "ab");
+        assert_eq!(filtered("a\u{9b}6nb".as_bytes()), "ab");
+        assert_eq!(filtered("a\u{90}$qm\u{9c}b".as_bytes()), "ab");
+        assert_eq!(filtered("a\u{9b}1mb".as_bytes()), "a\x1b[1mb", "a harmless one passes, as its ESC form");
+        // What a TUI needs passes untouched.
+        let ui = "\x1b[?1049h\x1b[2J\x1b[H\x1b[1;32mok\x1b[0m\x1b[38;2;10;20;30m\x1b[10;5H\x1b[?25l\x1b[?2004h\x1b[?1006h\x1b[?2026h\x1b[>1u\x1b[<u\x1b[2 q\x1b7\x1b8\x1b=\x1b(B\x1b[!p\x1b[3J\x1b[1;24r\x1b[?u".replace("\x1b[?u", "");
+        assert_eq!(filtered(ui.as_bytes()), ui);
+        assert_eq!(filtered("héllo © 日本 ✓\r\n\tx\x08".as_bytes()), "héllo © 日本 ✓\r\n\tx\x08");
+        // Split anywhere across chunks: the same result.
+        let mixed = [&b"one\x1b]52;c;QUJD\x07two\x1b[6nthree\x1b[1mfour\x1bP$qm\x1b\\five\x1b]8;;https://x.dev/\x1b\\six"[..], "\u{9d}2;t\u{9c}seven © \u{9b}c".as_bytes()].concat();
+        let whole = TermFilter::default().push(&mixed);
+        assert_eq!(String::from_utf8_lossy(&whole), "onetwothree\x1b[1mfourfive\x1b]8;;https://x.dev/\x1b\\sixseven © ");
+        for cut in 1..mixed.len() {
+            let mut f = TermFilter::default();
+            let mut got = f.push(&mixed[..cut]);
+            got.extend(f.push(&mixed[cut..]));
+            assert_eq!(got, whole, "cut at {cut}");
+        }
+        let mut f = TermFilter::default();
+        let bytewise: Vec<u8> = mixed.iter().flat_map(|b| f.push(&[*b])).collect();
+        assert_eq!(bytewise, whole);
+        // Unfinished or over-long sequences show nothing, and what follows a cancel shows.
+        assert_eq!(filtered(b"a\x1b]52;c;AAAA"), "a");
+        assert_eq!(filtered(&[&b"a\x1b["[..], &b"1;".repeat(400), b"mb"].concat()), "ab");
+        assert_eq!(filtered(&[&b"a\x1b]8;;https://x/"[..], &b"y".repeat(5000), b"\x07b"].concat()), "ab");
+        assert_eq!(filtered(b"a\x1b]0;t\x18b\x1bPq\x1ac"), "abc");
+        // An OSC cut short by a new escape: the new one is judged on its own.
+        assert_eq!(filtered(b"a\x1b]0;t\x1b[1mb"), "a\x1b[1mb");
+        assert_eq!(filtered(b"a\x1b]0;t\x1b[6nb"), "ab");
+    }
+
+    #[test]
+    fn printed_text_has_no_controls() {
+        assert_eq!(printable("id\x1b]52;c;AA\x07\r\nx"), "id ]52;c;AA   x");
+        assert_eq!(printable_lines("a\tb\nc\x1b[2J\rd\x07"), "a\tb\nc [2J d ");
+    }
 
     #[test]
     fn detach_key() {

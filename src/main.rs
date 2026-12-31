@@ -11,6 +11,17 @@ use std::sync::Arc;
 
 use crowmark::{app::App, auth, board, config::Config, server, service, slot, workspaces};
 
+// Everything the CLI prints goes through these: text from the server (card
+// titles, session ids, sandbox errors, diffs: much of it agent-written)
+// can't move the cursor, retitle the window or write the clipboard. Line
+// breaks and tabs stay; other control characters become spaces.
+macro_rules! pln {
+    ($($a:tt)*) => { println!("{}", crowmark::attach::client::printable_lines(&format!($($a)*))) };
+}
+macro_rules! epln {
+    ($($a:tt)*) => { eprintln!("{}", crowmark::attach::client::printable_lines(&format!($($a)*))) };
+}
+
 #[derive(Parser)]
 #[command(name = "crowmark", version, about = "A board of cards per project → plan → approve → Claude Code builds in Docker sandboxes → push.")]
 struct Cli {
@@ -156,7 +167,7 @@ enum TokenOp {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("crowmark: {msg}");
+    epln!("crowmark: {msg}");
     std::process::exit(2)
 }
 
@@ -183,14 +194,14 @@ fn main() {
             std::process::exit(r.unwrap_or_else(|e| die(&e)));
         }
         Cmd::Check => {
-            println!("ok: {} workspace(s) in {}, listening on {}, data in {}", cfg.workspaces.len(), cli.config.display(), cfg.listen, cfg.data_dir.display());
+            pln!("ok: {} workspace(s) in {}, listening on {}, data in {}", cfg.workspaces.len(), cli.config.display(), cfg.listen, cfg.data_dir.display());
         }
         Cmd::Token { op } => {
             let rotate = matches!(op, TokenOp::Rotate);
             let tok = if rotate { auth::rotate_token(&cfg.data_dir, "admin") } else { auth::load_token(&cfg.data_dir, "admin") };
-            println!("{}", tok.unwrap_or_else(|e| die(&e)));
+            pln!("{}", tok.unwrap_or_else(|e| die(&e)));
             if rotate {
-                eprintln!("crowmark: rotated; restart the server to use it");
+                epln!("crowmark: rotated; restart the server to use it");
             }
         }
         Cmd::Add { repo, name, workspace, new_crow, memory, import } => {
@@ -208,14 +219,14 @@ fn main() {
                 }
             }
             let body = json!({"repo": repo.map(abs), "name": name, "workspace": workspace, "new_crow": new_crow, "memory": memory, "import": import.map(abs)});
-            eprintln!("crowmark: adding (creating a sandbox can take a minute)…");
+            epln!("crowmark: adding (creating a sandbox can take a minute)…");
             let r = c.call("POST", "/api/cm/projects", Some(body));
             for l in r["log"].as_array().into_iter().flatten() {
-                println!("  {}", l.as_str().unwrap_or(""));
+                pln!("  {}", l.as_str().unwrap_or(""));
             }
-            println!("added workspace {}", r["workspace"].as_str().unwrap_or("?"));
+            pln!("added workspace {}", r["workspace"].as_str().unwrap_or("?"));
             for l in added_report(&r) {
-                println!("{l}");
+                pln!("{l}");
             }
         }
         Cmd::Status => status(&Client::new(&cfg)),
@@ -224,7 +235,7 @@ fn main() {
             let mut failed = false;
             for x in r["results"].as_array().into_iter().flatten() {
                 failed |= x["ok"] != true;
-                println!("{} {}: {}", if x["ok"] == true { "✓" } else { "✗" }, x["project"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or(""));
+                pln!("{} {}: {}", if x["ok"] == true { "✓" } else { "✗" }, x["project"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or(""));
             }
             if failed {
                 std::process::exit(1);
@@ -233,19 +244,19 @@ fn main() {
         Cmd::Push { card, allow_secrets } => {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/tasks/{}/push", enc(&card)), Some(json!({"allow_secrets": allow_secrets})));
             let sha = r["sha"].as_str().unwrap_or("");
-            println!("pushed {} ({}) to {}", r["branch"].as_str().unwrap_or(""), &sha[..10.min(sha.len())], r["to"].as_str().unwrap_or(""));
+            pln!("pushed {} ({}) to {}", r["branch"].as_str().unwrap_or(""), &sha[..10.min(sha.len())], r["to"].as_str().unwrap_or(""));
         }
         Cmd::Diff { card, stat } => {
             let r = Client::new(&cfg).call("GET", &format!("/api/cm/tasks/{}/diff", enc(&card)), None);
             for s in r["secrets"].as_array().into_iter().flatten() {
-                eprintln!("! possible credential: {} in {}:{}", s["kind"].as_str().unwrap_or(""), s["file"].as_str().unwrap_or("?"), s["line"]);
+                epln!("! possible credential: {} in {}:{}", s["kind"].as_str().unwrap_or(""), s["file"].as_str().unwrap_or("?"), s["line"]);
             }
             if stat {
                 for f in r["files"].as_array().into_iter().flatten() {
-                    println!("{}", f.as_str().unwrap_or(""));
+                    pln!("{}", f.as_str().unwrap_or(""));
                 }
             } else {
-                print!("{}", r["diff"].as_str().unwrap_or(""));
+                print!("{}", crowmark::attach::client::printable_lines(r["diff"].as_str().unwrap_or("")));
             }
         }
         Cmd::Start { workspace, card, crow, agent } => start(&Client::new(&cfg), workspace, card, crow, agent),
@@ -264,23 +275,23 @@ fn main() {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/tasks/{}/allow", enc(&card)), Some(json!({"rule": rule})));
             let rule = r["rule"].as_str().unwrap_or(&rule);
             if r["continued"] == true {
-                println!("allowed {rule} for {card}: its build carries on");
+                pln!("allowed {rule} for {card}: its build carries on");
             } else {
-                println!("allowed {rule} for {card}'s next build runs");
+                pln!("allowed {rule} for {card}'s next build runs");
             }
         }
         Cmd::Set { workspace, max_sandboxes } => {
             let Some(n) = max_sandboxes else { die("nothing to set: give --max-sandboxes N") };
             Client::new(&cfg).call("POST", &format!("/api/cm/workspaces/{}/max_sandboxes", enc(&workspace)), Some(json!({"max_sandboxes": n})));
-            println!("{workspace}: up to {n} agent sandbox{}", if n == 1 { "" } else { "es" });
+            pln!("{workspace}: up to {n} agent sandbox{}", if n == 1 { "" } else { "es" });
         }
         Cmd::Stop { workspace } => {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/workspaces/{}/stop", enc(&workspace)), None);
-            println!("stopped {}", r["stopped"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default());
+            pln!("stopped {}", r["stopped"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default());
         }
         Cmd::StartSandbox { workspace } => {
             let r = Client::new(&cfg).call("POST", &format!("/api/cm/workspaces/{}/start", enc(&workspace)), None);
-            println!("{}", if r["released"] == true { format!("{workspace}: started; its cards carry on") } else { format!("{workspace} wasn't stopped") });
+            pln!("{}", if r["released"] == true { format!("{workspace}: started; its cards carry on") } else { format!("{workspace} wasn't stopped") });
         }
         Cmd::Doctor => std::process::exit(doctor(&cfg)),
     }
@@ -366,7 +377,7 @@ impl Client {
                 let v: Value = r.into_json().unwrap_or(Value::Null);
                 let detail = v["detail"].as_str().map(str::to_string).unwrap_or_else(|| format!("HTTP {code}"));
                 for f in v["info"]["secrets"].as_array().into_iter().flatten() {
-                    eprintln!("! {} in {}:{}", f["kind"].as_str().unwrap_or(""), f["file"].as_str().unwrap_or("?"), f["line"]);
+                    epln!("! {} in {}:{}", f["kind"].as_str().unwrap_or(""), f["file"].as_str().unwrap_or("?"), f["line"]);
                 }
                 die(&detail)
             }
@@ -379,42 +390,42 @@ fn status(c: &Client) {
     let p = c.call("GET", "/api/cm/projects", None);
     let s = c.call("GET", "/api/cm/state", None);
     if p["workspaces"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
-        println!("No projects yet: `crowmark add <repo>` (or Add project in the UI).");
+        pln!("No projects yet: `crowmark add <repo>` (or Add project in the UI).");
     }
     for w in p["workspaces"].as_array().into_iter().flatten() {
-        println!("{}  (crow {}, cap {}, {}){}", w["id"].as_str().unwrap_or(""), w["crow"], w["mode_cap"].as_str().unwrap_or(""), w["root"].as_str().unwrap_or(""),
+        pln!("{}  (crow {}, cap {}, {}){}", w["id"].as_str().unwrap_or(""), w["crow"], w["mode_cap"].as_str().unwrap_or(""), w["root"].as_str().unwrap_or(""),
             if w["held"] == true { "  sandbox stopped: `crowmark start-sandbox` to continue" } else { "" });
         if w["max_sandboxes"].as_u64().unwrap_or(1) > 1 || w["growing"] == true {
-            println!("  up to {} agent sandboxes{}", w["max_sandboxes"], if w["growing"] == true { " (making another…)" } else { "" });
+            pln!("  up to {} agent sandboxes{}", w["max_sandboxes"], if w["growing"] == true { " (making another…)" } else { "" });
         }
         for a in w["agents"].as_array().into_iter().flatten() {
             let usage = match (a["cpu_pct"].as_f64(), a["mem_used_gb"].as_f64(), a["mem_total_gb"].as_f64()) {
                 (Some(c), Some(u), Some(t)) => format!(", cpu {c:.0}%, mem {u:.1}/{t:.1} GB"),
                 _ => String::new(),
             };
-            println!("  sandbox {:<24} {:<10} {} of ours, {} others{usage}{}", a["sandbox"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""), a["running"], a["external"],
+            pln!("  sandbox {:<24} {:<10} {} of ours, {} others{usage}{}", a["sandbox"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""), a["running"], a["external"],
                 if a["auto"] == true { " (made by Crowmark)" } else { "" });
             for x in a["sessions"].as_array().into_iter().flatten() {
                 let what = match (x["task"].as_str(), x["title"].as_str()) {
                     (Some(id), Some(t)) => format!("{id} {t}"),
                     _ => String::new(),
                 };
-                println!("    {:<12} {:<10} {}{}", x["kind"].as_str().unwrap_or(""), x["stage"].as_str().unwrap_or(""), what,
+                pln!("    {:<12} {:<10} {}{}", x["kind"].as_str().unwrap_or(""), x["stage"].as_str().unwrap_or(""), what,
                     x["folder"].as_str().map(|f| format!("  in {f}")).unwrap_or_default());
             }
         }
         for r in w["projects"].as_array().into_iter().flatten() {
-            println!("  project {:<24} on {} (cards start from {})", r["name"].as_str().unwrap_or(""), r["branch"].as_str().unwrap_or("?"), r["base"].as_str().unwrap_or("?"));
+            pln!("  project {:<24} on {} (cards start from {})", r["name"].as_str().unwrap_or(""), r["branch"].as_str().unwrap_or("?"), r["base"].as_str().unwrap_or("?"));
         }
     }
     if s["paused"] == true {
-        println!("\nDispatch is paused.");
+        pln!("\nDispatch is paused.");
     }
     let tasks: Vec<&Value> = s["tasks"].as_array().into_iter().flatten().filter(|t| !matches!(t["status"].as_str(), Some("done" | "failed" | "cancelled"))).collect();
     if !tasks.is_empty() {
-        println!("\nCards:");
+        pln!("\nCards:");
         for t in tasks {
-            println!("  {:<14} {:<18} {}{}", t["id"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""),
+            pln!("  {:<14} {:<18} {}{}", t["id"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""),
                 t["waiting"].as_str().map(|w| format!("  — {w}")).unwrap_or_default());
         }
     }
@@ -448,7 +459,7 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Opti
     let dir = slot::paths::crow_dir(&root, crow_n);
     std::env::set_current_dir(&dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
     let Some(id) = card else {
-        eprintln!("crowmark: opening {sandbox}");
+        epln!("crowmark: opening {sandbox}");
         // Agents don't push; Crowmark does.
         std::process::exit(slot::sbx::run_interactive(&sandbox, &["--disallowedTools".to_string(), "Bash(git push:*)".to_string()]));
     };
@@ -459,10 +470,10 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Opti
     let claude: Vec<String> = s["claude"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect();
     let subdir = s["subdir"].as_str().map(str::to_string).unwrap_or_else(|| format!("trees/{}", slot::paths::sanitize_ref(&t)));
     let sandbox = s["sandbox"].as_str().map(str::to_string).unwrap_or(sandbox);
-    eprintln!("crowmark: opening {sandbox} in {subdir}{}", s["session_id"].as_str().map(|x| format!(", conversation {x}")).unwrap_or_default());
+    epln!("crowmark: opening {sandbox} in {subdir}{}", s["session_id"].as_str().map(|x| format!(", conversation {x}")).unwrap_or_default());
     // Crowmark made this worktree (and its clone): don't open on Claude Code's trust dialog.
     if let Err(e) = slot::trust::trust(&sandbox, &slot::trust::card_dirs(&t, card_project.as_deref())) {
-        eprintln!("crowmark: couldn't mark the worktree trusted in Claude Code ({e}); it may ask you to trust it");
+        epln!("crowmark: couldn't mark the worktree trusted in Claude Code ({e}); it may ask you to trust it");
     }
     let banner = s["notice"].as_str().map(|n| format!("Crowmark: {n}"));
     let argv = slot::sbx::subdir_argv(&sandbox, &subdir, &claude, None, banner.as_deref());
@@ -474,10 +485,10 @@ fn doctor(cfg: &Config) -> i32 {
     let mut bad = 0;
     let mut check = |ok: bool, what: &str, fix: &str| {
         if ok {
-            println!("✓ {what}");
+            pln!("✓ {what}");
         } else {
             bad += 1;
-            println!("✗ {what}\n    {fix}");
+            pln!("✗ {what}\n    {fix}");
         }
     };
     let sbx_bin = slot::sbx::bin();
@@ -513,9 +524,9 @@ fn doctor(cfg: &Config) -> i32 {
         }
     }
     if list.is_empty() {
-        println!("· no projects yet: `crowmark add <repo>` once the server runs");
+        pln!("· no projects yet: `crowmark add <repo>` once the server runs");
         if let Some(f) = std::env::current_dir().ok().and_then(|d| slot::paths::find_slot_folder(&d)) {
-            println!("· {} is a folder of the slot tool: `crowmark add --import {}` to make a project of it", f.display(), f.display());
+            pln!("· {} is a folder of the slot tool: `crowmark add --import {}` to make a project of it", f.display(), f.display());
         }
     }
     if bad == 0 { 0 } else { 1 }
@@ -550,12 +561,12 @@ async fn serve(mut cfg: Config, imports: Vec<PathBuf>) {
     }
     if imports.is_empty() && list.is_empty() {
         if let Some(f) = std::env::current_dir().ok().and_then(|d| slot::paths::find_slot_folder(&d)) {
-            eprintln!("crowmark: {} is a folder of the slot tool. Crowmark doesn't use it as it is: import it (read only) with `crowmark serve --import {}`, or Add project → Import from slot",
+            epln!("crowmark: {} is a folder of the slot tool. Crowmark doesn't use it as it is: import it (read only) with `crowmark serve --import {}`, or Add project → Import from slot",
                 f.display(), f.display());
         }
     }
     for line in workspaces::map_projects(&mut list, &store).unwrap_or_else(|e| die(&e)) {
-        eprintln!("crowmark: {line}");
+        epln!("crowmark: {line}");
     }
     let from_toml: Vec<String> = cfg.workspaces.iter().map(|w| w.id.clone()).collect();
     let registry: Vec<_> = list.iter().filter(|w| !from_toml.contains(&w.id)).cloned().collect();
@@ -567,26 +578,26 @@ async fn serve(mut cfg: Config, imports: Vec<PathBuf>) {
     for i in &imports {
         let i = std::path::absolute(i).unwrap_or_else(|_| i.clone());
         if let Some(id) = app.imported_as(&i) {
-            eprintln!("crowmark: {} is already imported, as workspace {id:?}", i.display());
+            epln!("crowmark: {} is already imported, as workspace {id:?}", i.display());
             continue;
         }
-        eprintln!("crowmark: importing {} (creating a sandbox can take a minute)…", i.display());
+        epln!("crowmark: importing {} (creating a sandbox can take a minute)…", i.display());
         let req = crowmark::projects::AddProject { import: Some(i.clone()), ..Default::default() };
         match app.add_project(req, "cli").await {
             Ok(r) => {
                 for l in r["log"].as_array().into_iter().flatten() {
-                    eprintln!("crowmark: {}", l.as_str().unwrap_or(""));
+                    epln!("crowmark: {}", l.as_str().unwrap_or(""));
                 }
-                eprintln!("crowmark: imported {} as workspace {:?}", i.display(), r["workspace"].as_str().unwrap_or("?"));
+                epln!("crowmark: imported {} as workspace {:?}", i.display(), r["workspace"].as_str().unwrap_or("?"));
                 for l in added_report(&r) {
-                    eprintln!("crowmark: {l}");
+                    epln!("crowmark: {l}");
                 }
             }
             Err(e) => die(&format!("import {}: {}", i.display(), e.message())),
         }
     }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(&format!("bind {listen}: {e}")));
-    eprintln!("crowmark: listening on http://{listen}  (sign in with `crowmark token show`)");
+    epln!("crowmark: listening on http://{listen}  (sign in with `crowmark token show`)");
     app.refresh_agents(true).await;
     tokio::spawn(app.clone().run_loop());
     tokio::spawn(app.clone().master_loop());

@@ -395,7 +395,7 @@ await step('manual session', async () => {
   check('its pane has a tmux-like status line', /\[crow-e2e-1-1\]/.test(await page.textContent(`${pane(IDS.manual)} .tline`)));
   check('the Running column says "Running", the session reads "Your terminal #id"', (await page.textContent('#sess .colhead h2')) === 'Running' && (await page.textContent(`#sess .stabs [data-key="t:${IDS.manual}"]`)) === `Your terminal #${IDS.manual.slice(0, 4)}`);
   check('the card header names no crow or sandbox', !/crow/i.test(await page.textContent('#drawer .crumbs')));
-  check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(id => window.CM.termText(id), IDS.manual)).includes('Trust this repository'));
+  check('no trust dialog: Crowmark trusted its worktree', !(await page.evaluate(id => window.CM.termText(id), IDS.manual)).includes('Trust this '));
   await page.click(`${pane(IDS.manual)} .xterm`);
   await page.keyboard.type('hello ui');
   await page.keyboard.press('Enter');

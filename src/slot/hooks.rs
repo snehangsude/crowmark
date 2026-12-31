@@ -1,8 +1,17 @@
 //! Hooks: scripts in the project folder's `hooks/<phase>/`, run in filename
 //! order with `CROW_*` variables set (and the same values as `SLOT_*`, so
-//! hooks imported from the slot tool keep working). Safe mode strips the
-//! environment to an allowlist — no SSH agent, cloud credentials, git tokens
-//! or Docker access reach a hook.
+//! hooks imported from the slot tool keep working). Safe mode (`mode =
+//! "safe"` in crow.toml) strips the environment to an allowlist — no SSH
+//! agent, cloud credentials, git tokens or Docker access reach a hook. In
+//! either mode Crowmark's own secrets (`CROWMARK_ADMIN_TOKEN` and the like)
+//! never do.
+//!
+//! Hooks are your scripts: they live in the project folder's `hooks/`, which
+//! no sandbox mounts (only `crow-<n>/` is), so an agent can't write them.
+//! They run on this machine with the project folder as their working
+//! directory (never the crow's folder), also when a crow grows another
+//! sandbox by itself (post-setup). `CROW_DIR` names the crow's folder, which
+//! agents do write: a hook should treat what's in it as data.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,8 +61,16 @@ pub fn parse_env_file(p: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// The hook environment: safe mode = allowlist only; default = everything.
-/// `.env.agents` values layer on top; CROW_* (and SLOT_*) always win.
+/// A variable holding one of Crowmark's own secrets (the admin token, any
+/// `CROWMARK_*` token, secret, key or password): never a hook's business.
+pub fn crowmark_secret(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n.starts_with("CROWMARK_") && ["TOKEN", "SECRET", "PASSWORD", "KEY", "COOKIE"].iter().any(|w| n.contains(w))
+}
+
+/// The hook environment: safe mode = allowlist only; default = everything
+/// but Crowmark's own secrets. `.env.agents` values layer on top; CROW_*
+/// (and SLOT_*) always win.
 pub fn build_env(safe: bool, extra: &BTreeMap<String, String>, file_values: &BTreeMap<String, String>, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if safe {
@@ -64,7 +81,7 @@ pub fn build_env(safe: bool, extra: &BTreeMap<String, String>, file_values: &BTr
             }
         }
     } else {
-        env.extend(base.clone());
+        env.extend(base.iter().filter(|(k, _)| !crowmark_secret(k)).map(|(k, v)| (k.clone(), v.clone())));
     }
     env.extend(file_values.clone());
     env.extend(extra.clone());
@@ -109,7 +126,7 @@ pub fn run_phase(root: &Path, phase: &str, ctx: &PhaseCtx) -> Result<(), String>
     let extra = hook_vars(root, phase, ctx);
     let file_values = ctx.env_file.filter(|p| p.is_file()).map(parse_env_file).unwrap_or_default();
     let base: BTreeMap<String, String> = std::env::vars().collect();
-    let env = build_env(false, &extra, &file_values, &base);
+    let env = build_env(ctx.cfg.mode == super::config::MODE_SAFE, &extra, &file_values, &base);
     for hook in hooks {
         let name = hook.file_name().unwrap().to_string_lossy().to_string();
         let shebang = std::fs::read(&hook).map(|b| b.starts_with(b"#!")).unwrap_or(false);
@@ -160,6 +177,17 @@ mod tests {
         let open = build_env(false, &extra, &file, &base);
         assert_eq!(open["GITHUB_TOKEN"], "g");
         assert_eq!(open["CROW_NUM"], "1");
+        // Crowmark's own secrets reach no hook, in either mode.
+        let mut base = base;
+        for k in ["CROWMARK_ADMIN_TOKEN", "CROWMARK_MASTER_TOKEN", "CROWMARK_SESSION_SECRET", "crowmark_admin_token"] {
+            base.insert(k.into(), "t0p".into());
+        }
+        base.insert("CROWMARK_DATA".into(), "/d".into());
+        for safe in [true, false] {
+            let e = build_env(safe, &extra, &file, &base);
+            assert!(!e.values().any(|v| v == "t0p"), "{safe}: {e:?}");
+        }
+        assert_eq!(build_env(false, &extra, &file, &base)["CROWMARK_DATA"], "/d", "settings that aren't secrets stay");
     }
 
     #[test]
@@ -204,8 +232,23 @@ mod tests {
         let cfg = SlotConfig::parse("prefix='x'\n[[project]]\npath='/a'").unwrap();
         let ctx = PhaseCtx { cfg: &cfg, crow: 3, crow_dir: root, sandbox: None, env_file: Some(&root.join(".env.agents")), skills_allowlist: None };
         std::env::set_var("AWS_X", "leak");
+        // M1: a hook that prints its environment never sees the admin token.
+        std::env::set_var("CROWMARK_HOOKTEST_TOKEN", "admin-t0ken-value");
+        let dump = root.join("env.txt");
+        std::fs::write(ph.join("00-env.sh"), format!("#!/bin/sh\nenv > '{}'\npwd >> '{}'\n", dump.display().to_string().replace('\\', "/"), dump.display().to_string().replace('\\', "/"))).unwrap();
         run_phase(root, "post-clone", &ctx).unwrap();
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        assert!(!seen.contains("admin-t0ken-value") && !seen.contains("CROWMARK_HOOKTEST_TOKEN"), "{seen}");
+        assert!(seen.contains("AWS_X=leak") && seen.contains("CROW_NUM=3"), "default mode: the rest of your environment\n{seen}");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nb 3 post-clone 3 leak fromfile\n");
+        // mode = "safe" in crow.toml is honoured: an allowlist, nothing else of yours.
+        let safe_cfg = SlotConfig::parse("prefix='x'\nmode='safe'\n[[project]]\npath='/a'").unwrap();
+        std::fs::remove_file(&out).unwrap();
+        run_phase(root, "post-clone", &PhaseCtx { cfg: &safe_cfg, crow: 3, crow_dir: root, sandbox: None, env_file: Some(&root.join(".env.agents")), skills_allowlist: None }).unwrap();
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        assert!(!seen.contains("AWS_X") && !seen.contains("admin-t0ken-value") && seen.contains("K=fromfile") && seen.contains("CROW_MODE=safe"), "{seen}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nb 3 post-clone 3 none fromfile\n");
+        std::env::remove_var("CROWMARK_HOOKTEST_TOKEN");
         std::fs::write(ph.join("04-fail.sh"), "#!/bin/sh\nexit 7\n").unwrap();
         assert!(run_phase(root, "post-clone", &ctx).unwrap_err().contains("04-fail.sh (exit 7)"));
         assert!(discover(root, "nope").is_err());

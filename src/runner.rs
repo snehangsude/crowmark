@@ -41,15 +41,24 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 }
 
 /// The branch cards start from: the workspace's `base_ref`, else the
-/// project's `branch` in crow.toml, else the branch the crow's clone is on.
+/// project's `branch` in crow.toml, else the branch the crow's clone is on
+/// if your repo has a branch of that name, else the branch your repo is on.
+/// (The clone's HEAD is the agent's to move: it never names a base your
+/// repo doesn't have.)
 pub fn base_ref(ws: &Workspace, cfg: &SlotConfig, project: &str) -> String {
+    use crate::slot::git;
     if !ws.base_ref.is_empty() {
         return ws.base_ref.clone();
     }
-    if let Some(b) = cfg.project(project).and_then(|p| p.branch.clone()) {
+    let spec = cfg.project(project);
+    if let Some(b) = spec.and_then(|p| p.branch.clone()) {
         return b;
     }
-    crate::slot::git::clone_head_branch(&ops::repo(&ws.root, ws.crow, project)).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into())
+    let yours = spec.map(|p| p.path.clone());
+    let has = |b: &String| yours.as_ref().is_some_and(|y| git::branch_exists(y, b));
+    git::clone_head_branch(&ops::repo(&ws.root, ws.crow, project)).ok().filter(|b| !b.is_empty() && has(b))
+        .or_else(|| yours.as_ref().and_then(|y| git::current_branch(y).ok()).filter(|b| !b.is_empty()))
+        .unwrap_or_else(|| "main".into())
 }
 
 /// Make sure the task's worktree exists (a new branch named after the card,
@@ -60,13 +69,13 @@ pub async fn ensure_tree(ws: &Workspace, project: &str, tree: &str, sandbox: &st
     blocking(move || {
         let cfg = SlotConfig::load(&ws2.root)?;
         let base = base_ref(&ws2, &cfg, &project);
+        let sh = ops::sandbox_shell(sb);
         let head = if tree_path(&ws2, &tree).is_dir() {
             crate::slot::git::branch_sha(&ops::mirror(&ws2.root, ws2.crow, &project)?, &tree)?
         } else {
-            let sh = ops::sandbox_shell(sb);
             ops::add_tree(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, &sh)?.1
         };
-        Ok((head, ops::diff_base(&ws2.root, &cfg, ws2.crow, &project, &base, &tree)?))
+        Ok((head, ops::diff_base(&ws2.root, &cfg, ws2.crow, &project, &base, &tree, Some(&sh))?))
     }).await.map_err(|e| format!("could not add worktree: {e}"))
 }
 
@@ -319,6 +328,39 @@ mod tests {
         std::fs::write(&p, format!("{}\nlast line", "x".repeat(10_000))).unwrap();
         assert_eq!(super::file_tail(&p, 11), "x\nlast line");
         assert_eq!(super::file_tail(&d.path().join("missing"), 12), "");
+    }
+
+    /// H1: the clone's HEAD is the agent's; it never names a base your repo doesn't have.
+    #[test]
+    fn base_is_a_branch_of_your_repo() {
+        use crate::slot::git::testutil;
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host/web");
+        std::fs::create_dir_all(&host).unwrap();
+        testutil::repo(&host);
+        testutil::git(&host, &["branch", "release"]);
+        let root = d.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let toml = format!("prefix='x'\n[[project]]\npath='{}'\n", host.display().to_string().replace('\\', "/"));
+        std::fs::write(root.join("crow.toml"), &toml).unwrap();
+        let cfg = super::SlotConfig::load(&root).unwrap();
+        crate::slot::ops::clone_project(&root, 1, &cfg.projects[0], &mut |_| {}).unwrap();
+        let mut ws = crate::workspaces::from_project(&root, 1).unwrap();
+        let clone = super::ops::repo(&ws.root, 1, "web");
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "main", "the branch the clone is on");
+        // The clone moved to another branch your repo has: that one.
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/release\n").unwrap();
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "release");
+        // To a branch only the clone has (the agent made it): your repo's branch.
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/planted\n").unwrap();
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "main");
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/--upload-pack=touch\n").unwrap();
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "main");
+        testutil::git(&host, &["checkout", "-q", "release"]);
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "release", "follows the branch your repo is on");
+        // What you set wins.
+        ws.base_ref = "develop".into();
+        assert_eq!(super::base_ref(&ws, &cfg, "web"), "develop");
     }
 
     #[test]

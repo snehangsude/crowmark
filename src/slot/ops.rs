@@ -64,6 +64,37 @@ fn exists_no_follow(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// Give the crow's clone your repo's `branch` as it is now, and return its
+/// commit. Git never fetches in the clone on this machine (the clone's
+/// config would choose the source: `url.<x>.insteadOf` can point your
+/// repo's path at any other repo here). Your repo writes a bundle file
+/// (with your config) into the crow's folder, and the sandbox fetches from
+/// that file. `copy` is this machine's copy of the clone: what the clone
+/// already has is left out of the bundle.
+pub fn deliver(root: &Path, crow: u32, proj: &ProjectSpec, branch: &str, copy: &Path, sh: Shell) -> Result<String, String> {
+    let sha = git::branch_sha(&proj.path, branch)?;
+    // Already there (the usual case when your repo hasn't moved)?
+    if sh(&format!("cd {} && git cat-file -e {}", q(&proj.name), q(&format!("{sha}^{{commit}}")))).is_ok() {
+        return Ok(sha);
+    }
+    let heads: Vec<String> = git::refs(copy)?.into_iter().filter(|(r, _)| r.starts_with("refs/heads/")).map(|(_, o)| o).take(256).collect();
+    let have = git::known_commits(&proj.path, &heads);
+    let mut b = [0u8; 12];
+    getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+    // A name nobody can guess (so nothing is waiting there), in the crow's own folder.
+    let name = format!(".crowmark-base-{}.bundle", hex::encode(b));
+    let file = crow_dir(root, crow).join(&name);
+    let made = git::bundle_branch(&proj.path, branch, &have, &file).or_else(|_| git::bundle_branch(&proj.path, branch, &[], &file));
+    let res = made.and_then(|sha| {
+        sh(&format!("cd {} && git fetch --quiet --no-tags {} {}", q(&proj.name), q(&format!("../{name}")), q(&format!("refs/heads/{branch}"))))?;
+        Ok(sha)
+    });
+    if std::fs::symlink_metadata(&file).is_ok() {
+        let _ = std::fs::remove_file(&file);
+    }
+    res
+}
+
 /// A worktree on a new branch `name`, starting from `base` freshly fetched
 /// from your repo (so every plan starts from the latest base). Returns the
 /// worktree and the commit its branch is at.
@@ -92,7 +123,7 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
         // The card was planned before (moved back to todo): carry on from its branch.
         sh(&reuse)?;
     } else {
-        let sha = git::fetch_branch(&repo, &proj.path, base).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
+        let sha = deliver(root, crow, proj, base, &copy, sh).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
         if let Err(e) = sh(&format!("cd {} && git worktree prune && git worktree add --quiet -b {} {} {}", q(&proj.name), q(name), q(&to), q(&sha))) {
             // The branch appeared meanwhile: carry on from it.
             if !git::branch_exists(&mirror(root, crow, &proj.name)?, name) || exists_no_follow(&wt) {
@@ -113,7 +144,10 @@ pub fn add_tree(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, ba
 /// before planning) are the card's changes too. A fork point your repo
 /// doesn't know (the clone's history can be faked) counts as no fork
 /// point: then the base's tip, so every file that differs shows.
-pub fn diff_base(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, branch: &str) -> Result<String, String> {
+///
+/// With a shell, the clone is given that base's tip when it's what comes
+/// back and the branch doesn't hold it (so the sandbox can diff against it).
+pub fn diff_base(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, base: &str, branch: &str, sh: Option<Shell>) -> Result<String, String> {
     let proj = project(cfg, root, project_name)?;
     let copy = mirror(root, crow, &proj.name)?;
     let head = git::branch_sha(&copy, branch)?;
@@ -121,7 +155,12 @@ pub fn diff_base(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, b
     let tip = git::fetch_base(&copy, &proj.path, base, &base_ref_name(base)).map_err(|e| format!("could not fetch {base:?} from {}: {e}", proj.path.display()))?;
     Ok(match git::merge_base(&copy, &head, &tip) {
         Ok(mb) if git::is_ancestor(&proj.path, &mb, &tip) => mb,
-        _ => tip,
+        _ => {
+            if let Some(sh) = sh.filter(|_| !git::is_ancestor(&copy, &tip, &head)) {
+                let _ = deliver(root, crow, proj, base, &copy, sh);
+            }
+            tip
+        }
     })
 }
 
@@ -199,7 +238,7 @@ pub fn pull(root: &Path, cfg: &SlotConfig, crow: u32, project_name: &str, sh: Sh
     if !git::is_ancestor(&copy, &before, &sha) {
         return Err(format!("{branch} in the crow's clone has commits your repo doesn't: not a fast-forward"));
     }
-    git::fetch_branch(&repo, &proj.path, &branch).map_err(|e| format!("pull {branch} from {}: {e}", proj.path.display()))?;
+    let sha = deliver(root, crow, proj, &branch, &copy, sh).map_err(|e| format!("pull {branch} from {}: {e}", proj.path.display()))?;
     sh(&format!("cd {} && git merge --ff-only --quiet {}", q(&proj.name), q(&sha)))?;
     let after = git::branch_sha(&mirror(root, crow, &proj.name)?, &branch)?;
     Ok(format!("{branch}: {} → {}", &before[..10], &after[..10]))
@@ -513,7 +552,7 @@ mod tests {
         let (wt, base) = add_tree(&root, &cfg, 1, "web", "main", "sy-1", &sh).unwrap();
         assert!(wt.join("b.txt").exists(), "fetched the latest main first");
         assert_eq!(base, git::branch_sha(&host, "main").unwrap());
-        assert_eq!(diff_base(&root, &cfg, 1, "web", "main", "sy-1").unwrap(), base, "a fresh branch: its own start");
+        assert_eq!(diff_base(&root, &cfg, 1, "web", "main", "sy-1", Some(&sh)).unwrap(), base, "a fresh branch: its own start");
         // Asked again for the same card: the worktree it already has.
         assert_eq!(add_tree(&root, &cfg, 1, "web", "main", "sy-1", &sh).unwrap(), (wt.clone(), base.clone()));
         // Something else (not a folder) where the worktree goes: refused.
@@ -570,7 +609,7 @@ mod tests {
         assert!(refused.starts_with(git::CLONE_REFUSED) && refused.contains("url."), "{refused}");
         assert!(testutil::git(&evil, &["for-each-ref"]).is_empty() && git::commit_sha(&host, &incoming_ref("sy-1")).is_err(), "nothing went anywhere");
         assert!(add_tree(&root, &cfg, 1, "web", "main", "sy-7", &sh).unwrap_err().starts_with(git::CLONE_REFUSED));
-        assert!(diff_base(&root, &cfg, 1, "web", "main", "sy-1").unwrap_err().starts_with(git::CLONE_REFUSED));
+        assert!(diff_base(&root, &cfg, 1, "web", "main", "sy-1", None).unwrap_err().starts_with(git::CLONE_REFUSED));
         assert!(pull(&root, &cfg, 1, "web", &sh).unwrap_err().starts_with(git::CLONE_REFUSED));
         // Even with the tripwire out of the way (the settings written after
         // it looked), the copy's fetch and your repo's fetch from the copy
@@ -586,6 +625,38 @@ mod tests {
         let s3 = stage_branch(&root, &cfg, 1, "web", "sy-1").unwrap().sha;
         assert_eq!(git::commit_sha(&host, &incoming_ref("sy-1")).unwrap(), s3, "landed in your repo");
         land_branch(&host, "sy-1", &s3).unwrap();
+        // H1: with `url.<other>.insteadOf = <your repo>` in the clone, a
+        // fetch run in the clone on this machine reads another repo of yours
+        // into the shared folder. (This is that fetch: it does.)
+        let private = d.path().join("private");
+        testutil::repo(&private);
+        testutil::commit(&private, "payroll.txt", "secret\n", "private work");
+        let leaked = git::branch_sha(&private, "main").unwrap();
+        testutil::git(&clone, &["config", &format!("url.{}.insteadOf", private.display()), h]);
+        testutil::git(&clone, &["fetch", "-q", "--no-tags", "--", h, "refs/heads/main"]);
+        assert_eq!(git::commit_sha(&clone, "FETCH_HEAD").unwrap(), leaked, "the repro: the clone's config chose the source");
+        // (Undo the repro's leak, keep the setting.)
+        std::fs::remove_file(clone.join(".git/FETCH_HEAD")).unwrap();
+        testutil::git(&clone, &["-c", "gc.reflogExpire=now", "gc", "-q", "--prune=now"]);
+        assert!(git::commit_sha(&clone, &leaked).is_err());
+        // What Crowmark does instead never asks the clone where your repo
+        // is: your repo writes a bundle, the sandbox reads the file.
+        testutil::commit(&host, "fresh.txt", "f", "fresh");
+        let tip = git::branch_sha(&host, "main").unwrap();
+        assert!(git::commit_sha(&clone, &tip).is_err());
+        assert_eq!(deliver(&root, 1, &cfg.projects[0], "main", &copy, &sh).unwrap(), tip);
+        assert!(git::commit_sha(&clone, &tip).is_ok(), "your base arrived");
+        assert!(git::commit_sha(&clone, &leaked).is_err(), "nothing of the other repo did");
+        let left: Vec<_> = std::fs::read_dir(crow_dir(&root, 1)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains("bundle")).collect();
+        assert!(left.is_empty(), "the bundle file is removed: {left:?}");
+        // Asked again: nothing to send, and no file is written.
+        assert_eq!(deliver(&root, 1, &cfg.projects[0], "main", &copy, &sh).unwrap(), tip);
+        // And the clone is refused for the setting anyway.
+        assert!(add_tree(&root, &cfg, 1, "web", "main", "sy-8", &sh).unwrap_err().contains("insteadof"));
+        testutil::git(&clone, &["config", "--unset-all", &format!("url.{}.insteadOf", private.display())]);
+        let (wt8, at) = add_tree(&root, &cfg, 1, "web", "main", "sy-8", &sh).unwrap();
+        assert!(at == tip && wt8.join("fresh.txt").exists());
+        remove_tree(&root, 1, "web", "sy-8", Some(&sh)).unwrap();
         // Your branch moved on separately: refused, not overwritten.
         testutil::git(&host, &["checkout", "-q", "sy-1"]);
         testutil::commit(&host, "mine.txt", "m", "mine");

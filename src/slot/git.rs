@@ -380,19 +380,33 @@ pub fn clone_head_branch(clone: &Path) -> Result<String, String> {
     })
 }
 
-/// Bring `branch` from `source` (your repo) into the crow's clone `repo`, and
-/// return the commit it's at in your repo. The clone's own branch of that
-/// name is moved too unless it's checked out there (then only the objects
-/// come over: moving a checkout is the sandbox's job). Never rewrites it.
-pub fn fetch_branch(repo: &Path, source: &Path, branch: &str) -> Result<String, String> {
+/// Which of `shas` are commits `repo` has.
+pub fn known_commits(repo: &Path, shas: &[String]) -> Vec<String> {
+    let ok: Vec<&String> = shas.iter().filter(|s| s.len() >= 40 && s.chars().all(|c| c.is_ascii_hexdigit())).collect();
+    if ok.is_empty() {
+        return vec![];
+    }
+    let input: String = ok.iter().map(|s| format!("{s}\n")).collect();
+    let out = git_raw_in(repo, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(input)).unwrap_or_default();
+    out.lines().filter_map(|l| l.strip_suffix(" commit").map(str::to_string)).collect()
+}
+
+/// Write `branch` of `repo` (your repo) as a bundle file at `dest`, leaving
+/// out what the commits in `have` already reach. Returns the commit the
+/// bundle holds for the branch. Runs in your repo with your config; the
+/// crow's clone isn't involved (it reads the file inside the sandbox).
+pub fn bundle_branch(repo: &Path, branch: &str, have: &[String], dest: &Path) -> Result<String, String> {
     need_repo(repo, "Not a git repository")?;
-    need_repo(source, "Source is not a git repository")?;
     need_branch(branch)?;
-    let sha = branch_sha(source, branch)?;
-    let s = source.to_string_lossy().to_string();
-    let spec = if current_branch(repo)? == branch { format!("refs/heads/{branch}") } else { format!("refs/heads/{branch}:refs/heads/{branch}") };
-    git_c(repo, &["fetch", "--quiet", "--no-tags", "--", &s, &spec])?;
-    Ok(sha)
+    let d = dest.to_string_lossy().to_string();
+    let r = format!("refs/heads/{branch}");
+    let mut a = vec!["bundle".to_string(), "create".into(), "--quiet".into(), d.clone(), r.clone()];
+    a.extend(have.iter().filter(|h| h.len() >= 40 && h.chars().all(|c| c.is_ascii_hexdigit())).map(|h| format!("^{h}")));
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    git_c(repo, &a)?;
+    let heads = git_c(repo, &["bundle", "list-heads", &d])?;
+    heads.lines().filter_map(|l| l.split_once(' ')).find(|(_, name)| *name == r).map(|(sha, _)| sha.to_string())
+        .ok_or_else(|| format!("the bundle doesn't hold {branch}"))
 }
 
 /// Copy `branch` from `source` (your repo) into `repo` (the copy this
@@ -638,14 +652,18 @@ mod tests {
         // Your repo moves on; the clone's checked-out main gets the objects, not a checkout.
         commit(&real, "b.txt", "b", "two");
         let before = commit_sha(&slot, "HEAD").unwrap();
-        let sha = fetch_branch(&slot, &real, "main").unwrap();
+        // (As a bundle file the sandbox reads: git never fetches in the clone here.)
+        let bundle = d.path().join("base.bundle");
+        let sha = bundle_branch(&real, "main", &[before.clone()], &bundle).unwrap();
         assert_eq!(sha, branch_sha(&real, "main").unwrap());
+        git(&slot, &["fetch", "-q", "--no-tags", bundle.to_str().unwrap(), "refs/heads/main"]);
         assert_eq!(commit_sha(&slot, "HEAD").unwrap(), before, "checkout untouched");
         assert!(commit_sha(&slot, &sha).is_ok(), "objects arrived");
-        // A branch that isn't checked out there moves.
-        git(&real, &["branch", "side"]);
-        fetch_branch(&slot, &real, "side").unwrap();
-        assert_eq!(branch_sha(&slot, "side").unwrap(), sha);
+        // Only what the clone lacks is in it; nothing to send is an error.
+        assert!(std::fs::metadata(&bundle).unwrap().len() < 2000);
+        assert!(bundle_branch(&real, "main", &[sha.clone()], &bundle).is_err(), "an empty bundle");
+        assert!(bundle_branch(&real, "nope", &[], &bundle).is_err());
+        assert_eq!(known_commits(&real, &[sha.clone(), "0".repeat(40), "junk".into()]), [sha.clone()]);
 
         // Work in the clone goes back to a holding ref, then lands.
         git(&slot, &["checkout", "-qb", "feat", &sha]);
@@ -712,7 +730,8 @@ mod tests {
         clone_local(real, slot, None).unwrap();
         commit(real, "b.txt", "bbb\n", "two");
         let base = commit_sha(slot, "HEAD").unwrap();
-        let head = fetch_branch(slot, real, "main").unwrap();
+        git(slot, &["fetch", "-q", "--no-tags", real.to_str().unwrap(), "main"]);
+        let head = commit_sha(slot, "FETCH_HEAD").unwrap();
         git(slot, &["update-ref", "refs/heads/work", &head]);
         let blob = git(slot, &["rev-parse", &format!("{head}:b.txt")]);
         let loose = slot.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
@@ -759,7 +778,6 @@ mod tests {
         let _ = new_history(&slot, &head, &[base.clone()]);
         let _ = new_files(&slot, &head, &[base.clone()]);
         let _ = merge_base(&slot, &base, &head);
-        let _ = fetch_branch(&slot, &real, "main");
         let _ = fetch_sha(&real, &slot, &head, "refs/crowmark/incoming/x");
         assert!(!pwned.exists(), "a lazy fetch ran the clone's uploadpack");
         // The copy's fetch from it (upload-pack on the clone's side): the same.
@@ -807,9 +825,9 @@ mod tests {
             }
         }
         commit(&real, "b.txt", "b", "two");
-        let base = branch_sha(&real, "main~1").or_else(|_| commit_sha(&real, "HEAD~1")).unwrap();
+        let base = commit_sha(&real, "HEAD~1").unwrap();
         // Straight on the clone (each may fail; none may run anything).
-        let sha = fetch_branch(&slot, &real, "main").unwrap_or_else(|_| branch_sha(&real, "main").unwrap());
+        let sha = branch_sha(&real, "main").unwrap();
         let _ = diff_commits(&slot, &base, &sha, false);
         let _ = diff_text(&slot, &base, &sha);
         let _ = history_patch(&slot, &base, &sha);

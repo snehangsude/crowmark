@@ -87,6 +87,17 @@ pub fn pidfile_path(run_id: &str) -> String {
     format!("/tmp/crowmark-run-{run_id}.pid")
 }
 
+/// Shell (one command, safe between `;` or `&&`): write this shell's pid to
+/// the run's pidfile (claude's pid, once the shell `exec`s it), name the
+/// file in `CROWMARK_PIDFILE`, and leave a watcher that removes the file
+/// within a second of that process ending, so pidfiles don't pile up in
+/// the sandbox's /tmp. The watcher holds none of the run's pipes or its
+/// terminal, and outlives a hangup or Ctrl+C just long enough to tidy up.
+pub fn pidfile_command(pidfile: &str) -> String {
+    let q = shell_quote(pidfile);
+    format!("echo $$ > {q} && export CROWMARK_PIDFILE={q} && {{ (trap '' HUP INT; while kill -0 $$ 2>/dev/null; do sleep 1; done; rm -f {q}) </dev/null >/dev/null 2>&1 & }}")
+}
+
 pub fn claude_args_for(resume: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut a: Vec<String> = CLAUDE_BASE_ARGS.iter().map(|s| s.to_string()).collect();
     if let Some(r) = resume {
@@ -104,7 +115,7 @@ pub fn build_inner_command(run_id: &str, subdir: Option<&str>, timeout: Option<u
     if let Some(d) = subdir {
         parts.push(format!("cd {}", shell_quote(d)));
     }
-    parts.push(format!("echo $$ > {}", shell_quote(&pidfile_path(run_id))));
+    parts.push(pidfile_command(&pidfile_path(run_id)));
     match timeout {
         Some(t) if t > 0 => parts.push(format!(
             "if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after={KILL_GRACE_SECONDS} {t} {argv}; else exec {argv}; fi"
@@ -342,7 +353,7 @@ pub fn kill_in_sandbox(sandbox: &str, run_id: &str) -> bool {
     }
     let pf = shell_quote(&pidfile_path(run_id));
     let script = format!(
-        "pid=$(cat {pf} 2>/dev/null || true); [ -n \"$pid\" ] || exit 0; kill -TERM \"$pid\" 2>/dev/null || exit 0; echo stopped; for i in $(seq 1 {KILL_GRACE_SECONDS}); do kill -0 \"$pid\" 2>/dev/null || exit 0; sleep 1; done; kill -KILL \"$pid\" 2>/dev/null || true"
+        "pid=$(cat {pf} 2>/dev/null || true); [ -n \"$pid\" ] || exit 0; trap 'rm -f {pf}' EXIT; kill -TERM \"$pid\" 2>/dev/null || exit 0; echo stopped; for i in $(seq 1 {KILL_GRACE_SECONDS}); do kill -0 \"$pid\" 2>/dev/null || exit 0; sleep 1; done; kill -KILL \"$pid\" 2>/dev/null || true"
     );
     sbx::exec(sandbox, &script).map(|o| String::from_utf8_lossy(&o.stdout).contains("stopped")).unwrap_or(false)
 }
@@ -395,10 +406,30 @@ mod tests {
         let args = claude_args_for(Some("sess"), &["--model".into(), "claude-opus-5-5".into()]);
         assert_eq!(args, ["-p", "--output-format", "stream-json", "--verbose", "--resume", "sess", "--model", "claude-opus-5-5"]);
         let cmd = build_inner_command("r1", Some("trees/a b"), Some(60), &["-p".into()], &[]);
-        assert_eq!(cmd, "set -euo pipefail; cd 'trees/a b'; echo $$ > /tmp/crowmark-run-r1.pid; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=10 60 claude -p; else exec claude -p; fi");
-        assert_eq!(build_inner_command("r1", None, None, &[], &[]), "set -euo pipefail; echo $$ > /tmp/crowmark-run-r1.pid; exec claude");
+        let pf = pidfile_command("/tmp/crowmark-run-r1.pid");
+        assert_eq!(pf, "echo $$ > /tmp/crowmark-run-r1.pid && export CROWMARK_PIDFILE=/tmp/crowmark-run-r1.pid && { (trap '' HUP INT; while kill -0 $$ 2>/dev/null; do sleep 1; done; rm -f /tmp/crowmark-run-r1.pid) </dev/null >/dev/null 2>&1 & }");
+        assert_eq!(cmd, format!("set -euo pipefail; cd 'trees/a b'; {pf}; if command -v timeout >/dev/null 2>&1; then exec timeout --signal=TERM --kill-after=10 60 claude -p; else exec claude -p; fi"));
+        assert_eq!(build_inner_command("r1", None, None, &[], &[]), format!("set -euo pipefail; {pf}; exec claude"));
         let pre = [export_env("A", "x y"), export_env_from_file("T", ".crowmark/r1.token")];
-        assert_eq!(build_inner_command("r1", None, None, &[], &pre), "set -euo pipefail; export A='x y'; export T=\"$(cat .crowmark/r1.token)\"; echo $$ > /tmp/crowmark-run-r1.pid; exec claude");
+        assert_eq!(build_inner_command("r1", None, None, &[], &pre), format!("set -euo pipefail; export A='x y'; export T=\"$(cat .crowmark/r1.token)\"; {pf}; exec claude"));
+    }
+
+    /// The pidfile is there while the run's process lives and gone soon after.
+    #[cfg(unix)]
+    #[test]
+    fn pidfiles_are_removed_when_the_run_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("crowmark-run-x y.pid");
+        let script = format!("set -euo pipefail; {}; exec sh -c 'cat \"$CROWMARK_PIDFILE\"; echo $$; sleep 1'", pidfile_command(pf.to_str().unwrap()));
+        let t = std::time::Instant::now();
+        let o = std::process::Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_millis(1900), "the watcher doesn't hold the run's output open: {:?}", t.elapsed());
+        let out = String::from_utf8_lossy(&o.stdout);
+        let pids: Vec<&str> = out.lines().collect();
+        assert!(o.status.success() && pids.len() == 2 && pids[0] == pids[1], "the file held the pid of what was exec'd: {out:?} {}", String::from_utf8_lossy(&o.stderr));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pf.exists() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(!pf.exists(), "removed within a moment of the run ending");
     }
 
     #[test]

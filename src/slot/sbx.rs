@@ -373,7 +373,7 @@ pub fn shell_quote(s: &str) -> String {
 pub fn subdir_command(subdir: &str, passthrough: &[String], pidfile: Option<&str>, banner: Option<&str>) -> String {
     let mut inner = format!("cd {} && ", shell_quote(subdir));
     if let Some(pf) = pidfile {
-        inner.push_str(&format!("echo $$ > {} && ", shell_quote(pf)));
+        inner.push_str(&format!("{} && ", super::headless::pidfile_command(pf)));
     }
     if let Some(b) = banner {
         inner.push_str(&format!("printf '%s\\n' {} && ", shell_quote(b)));
@@ -591,7 +591,7 @@ mod tests {
         assert!(m.contains("docker network rm p-1-1-net") && m.contains("sbx rm p-1-1"));
         assert!(network_collision_message("p-1-1", None).contains("docker network ls | grep p-1-1"));
         assert_eq!(subdir_command("trees/feat x", &["--resume".into(), "it's".into()], None, None), "cd 'trees/feat x' && exec claude --resume 'it'\"'\"'s'");
-        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/crowmark-run-s 1.pid"), None), "cd trees/a && echo $$ > '/tmp/crowmark-run-s 1.pid' && exec claude");
+        assert_eq!(subdir_command("trees/a", &[], Some("/tmp/crowmark-run-s 1.pid"), None), format!("cd trees/a && {} && exec claude", crate::slot::headless::pidfile_command("/tmp/crowmark-run-s 1.pid")));
         assert_eq!(subdir_command("trees/a", &[], None, Some("Crowmark: it's new")), "cd trees/a && printf '%s\\n' 'Crowmark: it'\"'\"'s new' && exec claude");
     }
 }

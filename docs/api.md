@@ -62,6 +62,28 @@ method is 401 without credentials, and 404 or 405 with them.
 Rotating the admin token (`crowmark token rotate`) invalidates every
 session cookie.
 
+The cookie belongs to the host, not the port: browsers don't keep cookies
+apart by port, so another server on the same host name (another port of
+`127.0.0.1`) is sent it too. It can't be given the `__Host-` prefix, which
+needs `Secure`, which needs https. What another local server can't do is
+use it from a page: every state-changing request needs this server's own
+Origin.
+
+### Response headers
+
+Every response (pages, static files, the API, refusals) carries:
+
+| Header | Value |
+|---|---|
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://<Host> wss://<Host>; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` |
+| `X-Frame-Options` | `DENY` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+
+`<Host>` is the request's Host header (left out if it isn't a plain
+`host[:port]`). The pages have no inline script. Styles may be inline:
+the terminal (xterm.js) and the UI need it.
+
 ### Errors
 
 | Status | When | Body |
@@ -94,8 +116,10 @@ Unknown fields in a JSON body are ignored, except where a route says
 Journal entries name who caused them (`actor`): `you` (browser),
 `admin` (bearer token), a name from `X-Crowmark-Actor`, `crowmark` (the
 dispatcher), `master` (the master agent), or `board:<actor>` (a change
-the dispatcher picked up from the board). Some actions record `you`
-whatever the caller (see the notes per route).
+the dispatcher picked up from the board). Card actions record the caller
+(approve, reject, retry, answer, allow, finish, cancel, push); a few
+record `you` whatever the caller (board changes, typing into a session,
+take-over: see the notes per route).
 
 ### Card statuses
 
@@ -482,7 +506,7 @@ Approve the plan, exactly as you saw it. Body: the proposal's `binding`.
 | `models` | object | required: `{plan, build, sub, auto, review}`; a step left out takes the built-in default; each must be a Claude model id |
 
 Returns `{"binding": {...}, "digest": "<sha256>"}`. Journaled as
-`task.approved` (actor `you`); the card moves from To do to In progress.
+`task.approved` (actor: the caller); the card moves from To do to In progress.
 A manual build opens a session when its sandbox has room; assisted and
 auto run headless steps.
 
@@ -512,7 +536,7 @@ approvals exactly one returns 200; the others get 409
 
 Send the plan back with feedback; the card is planned again with it.
 Body `{"feedback": "<text>"}` (required string). Returns `{"ok": true}`.
-Journaled as `task.rejected` (actor `you`).
+Journaled as `task.rejected` (actor: the caller).
 
 - **409** the card isn't `awaiting_approval`.
 - **422** feedback empty (after trimming).
@@ -549,7 +573,7 @@ card already cancelled, in which case it does nothing and still returns
 - A `needs_you` card stopped by a network block or a login: its build
   carries on (`block.retried`, then `build.continue`).
 
-Returns `{"ok": true}`. Actor `you`.
+Returns `{"ok": true}`. Actor: the caller.
 
 - **409** any other status (`only blocked or failed tasks can be retried`).
 - **409** blocked for want of a sandbox, and its project still has none.
@@ -558,7 +582,9 @@ Returns `{"ok": true}`. Actor `you`.
 - **409** the approved budget is used up (`info.spent`): answer with more
   budget instead.
 - **409** `the card moved on meanwhile`: the status check and the journal
-  entry are one step.
+  entry are one step. For a network block or a login that includes the
+  stop itself: of two retries at once one continues the build, the other
+  gets 409 (`it was retried or the card moved on meanwhile`).
 
 ### `POST /api/cm/tasks/{id}/answer`
 
@@ -569,7 +595,7 @@ Answer a Needs You stop; the build carries on with the next run. Body:
 | `text` | string | required: 1–20 000 characters after trimming |
 | `add_budget` | object | optional: `{turns, minutes, dollars}`, each optional (default 0); turns ≤ 500, minutes ≤ 1440, dollars 0–200, at least one above 0 |
 
-Returns `{"ok": true}`. Journaled (actor `you`): `budget.extended` (if
+Returns `{"ok": true}`. Journaled (actor: the caller): `budget.extended` (if
 budget was added), `question.answered`, `build.continue`. The next build
 run is told your text; after failing checks it also gets each failing
 check's command, exit code and output.
@@ -591,14 +617,21 @@ Body `{"rule": "WebFetch(domain:docs.rs)"}`: a tool, or `Tool(pattern)`
 (required; unknown fields: 422). Adds it to the card's `--allowedTools`
 for its headless runs (journaled as `tool.allowed`, once per rule). If
 the card is waiting on a refused tool, its build carries on
-(`build.continue`). Returns `{"ok": true, "rule": "<rule>", "continued": bool}`.
+(`build.continue`), and then only the rule it stopped on (its
+`question.rule`) is taken, or a narrower one: the same tool with a pattern
+where the stop had none, or a longer prefix of the same Bash command
+(`Bash(npm install:*)` → `Bash(npm install left-pad:*)`). The check and
+the journal entries are one step: of two requests at once one continues
+the build. Returns `{"ok": true, "rule": "<rule>", "continued": bool}`.
 CLI: `crowmark allow <card> '<rule>'`.
 
 | Status | When | `info` |
 |---|---|---|
 | 409 | the card is `done`, `failed` or `cancelled` | |
 | 422 | a malformed rule | |
-| 409 | the rule covers `git push` or terraform/tofu/terragrunt, or is broad enough to (`Bash`, `Bash(git:*)`, …) | `{"why", "hard_deny": true}` |
+| 409 | the rule covers `git push` or terraform/tofu/terragrunt, or is broad enough to: `Bash`, `Bash(git:*)`, a wildcard that isn't at the end (`Bash(* push)`), a shell or a wrapper that runs anything (`Bash(sh:*)`, `Bash(env:*)`, `Bash(bash -c:*)`). A path or quotes around the program change nothing (`Bash(/usr/bin/git push:*)`) | `{"why", "hard_deny": true}` |
+| 409 | waiting on a refused tool, and the rule isn't the one it stopped on or a narrower one | `{"stopped_on": "<rule>"}` |
+| 409 | the card moved on between the check and the journal entry | |
 | 409 | the refused tool the card waits on is itself one of those | `{"why", "hard_deny": true}` |
 | 409 | waiting on a refused tool and the budget is used up | `{"spent"}` |
 
@@ -622,14 +655,16 @@ Switch an assisted or auto build to a live session you drive (stage
 | 409 | the card moved on between the check and the request (the check and `takeover.requested` are one step, like answer) |
 | 409 | any other status (`building` in a live session, `ended`, finished, …) |
 | 409 | its sandboxes are stopped, or its worktree or workspace was removed |
+| 409 | `the card moved on meanwhile: look again`: another session was being opened for it, or it changed before the terminal opened |
 | 500 | the session couldn't be opened for another reason |
 
 ### `POST /api/cm/tasks/{id}/finish`
 
 Mark the build done or failed. Body:
 `{"outcome": "done" | "failed", "note": "<text>"}` (`note` optional).
-Returns `{"ok": true}`. Journaled as `task.finished` (actor `you`). A live
-session is stopped. Done: the worktrees are removed (`tree.removed`; the
+Returns `{"ok": true}`. Journaled as `task.finished` (actor: the caller). A live
+session is stopped (and a run of the card still going, which is waited
+for before its worktree is removed). Done: the worktrees are removed (`tree.removed`; the
 branch stays) and the card moves to Done. Failed: the worktree stays and
 the card moves to Backlog.
 
@@ -638,8 +673,10 @@ the card moves to Backlog.
 - **409** the card isn't `ended`, `needs_you` or `ready`.
 - **409** `done` for a card stopped because the build changed terraform:
   take over first.
-- **409** `the card was finished or cancelled meanwhile` (the check and the
-  journal entry are one step: a card is finished once).
+- **409** `the card was finished or cancelled meanwhile`, or `task is
+  <status>: it moved on meanwhile` (the status, the terraform rule and the
+  journal entry are one step: a card is finished once, and not under a
+  build that an answer started in between).
 
 ### `GET /api/cm/tasks/{id}/diff`
 
@@ -649,6 +686,12 @@ included. Returns `{"branch", "base", "files": [...], "diff", "truncated", "secr
 are masked.
 
 - **409** the card has no workspace, or hasn't been planned yet.
+- **409** `this clone's git settings were changed in a way Crowmark won't
+  run on your machine: <key>` (`info.clone_refused: true`): the crow's
+  clone has a git setting outside the few Crowmark expects, or its `.git`
+  isn't a plain folder. `detail` names it and how to reset it. Approve and
+  push answer the same way; a card being planned is `blocked` with it,
+  a build stops (`needs_you`) with it.
 - **500** git failed.
 
 ### `POST /api/cm/tasks/{id}/push`
@@ -664,7 +707,7 @@ from). Body optional: `{"allow_secrets": bool}` (default false). Returns
 | 409 | no workspace; nothing to push (no worktree or base) | |
 | 409 | stopped because the build changed terraform | |
 | 409 | uncommitted files in the worktree | |
-| 409 | `push failed: …` (copying or landing the branch) | |
+| 409 | `push failed: …` (copying or landing the branch; a clone whose git settings were changed, see [diff](#get-apicmtasksiddiff)) | |
 | 409 | the branch changes terraform files and no live session was ever opened for the card | `{"files"}` |
 | 409 | no committed changes on the branch | |
 | 409 | the changes look like credentials and `allow_secrets` isn't true | `{"secrets"}` |
@@ -745,6 +788,8 @@ No body. Returns `{"ok": true}`.
 - **409** no room in its sandbox (`detail` says why).
 - **409** its worktree was removed, its workspace was removed, or its
   sandboxes are stopped (`sandbox stopped: start it to continue`).
+- **409** `the card moved on meanwhile: look again` (two reopens at once:
+  one opens the session).
 - **500** the session couldn't be opened for another reason (sbx, the
   terminal).
 
@@ -757,7 +802,10 @@ conversation resumed by id, a headless one (or one a running build or
 session holds) forked, a fresh session briefed from the card if it's gone
 from the sandbox (`notice` says so). Returns
 `{sandbox, tree, subdir, claude, session_id, notice, adopted}`; `claude`
-is the argument list for `claude`. Journaled as `session.terminal`
+is the argument list for `claude` (a brief, when there is one, is its last
+item, after `--`). A conversation counts as there when `claude --resume`
+would find it from the card's worktree: started in that folder or in
+another worktree of the same clone, in that sandbox. Journaled as `session.terminal`
 (actor `you`). When nothing of the card is running, a fork or fresh
 session becomes the card's conversation (`adopted: true`), so the next
 session resumes it.
@@ -965,6 +1013,7 @@ the source.
 | `build.input` | `text`, `chars` |
 | `session.killed` | `session_run`, `orphaned` |
 | `session.check_failed` | `session`, `error` |
+| `session.fresh` | `session_missing`, `sandbox`, `run_id`, `notice`: a headless build run couldn't resume the card's conversation (not in that sandbox) and started a fresh one with a brief |
 | `session.trusted` | `folders`, `config` |
 | `session.trust_failed` | `error` |
 | `session.terminal` | `sandbox`, `tree`, `session_id`, `resumed`, `forked`, `session_missing`, `notice`, `adopted` |

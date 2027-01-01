@@ -1179,6 +1179,42 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
+    def clone_settings_cannot_run_programs():
+        # C1: the agent makes its clone a partial clone whose "remote"
+        # runs a program, and sets the other git settings that name one.
+        # Nothing Crowmark does for the card on this machine runs any of
+        # them; each request is refused, naming a setting.
+        tid = planned_and_approved("[m] Lazy fetch", "auto")
+        t = status_is(tid, "ready")
+        mark = tmp / "c1-pwned"
+        run_it = f"touch {mark}"
+        planted = {
+            "extensions.partialClone": "origin", "remote.origin.promisor": "true",
+            "remote.origin.uploadpack": f"{run_it}; git-upload-pack", "core.fsmonitor": run_it, "core.sshCommand": run_it,
+            "core.pager": run_it, "diff.external": run_it, "core.hooksPath": str(tmp), "credential.helper": f"!{run_it}",
+        }
+        for k, v in planted.items():
+            git("config", k, v)
+        try:
+            for method, path, body in (("GET", "diff", None), ("POST", "push", {}), ("GET", "diff", None)):
+                code, r = call(method, f"/api/cm/tasks/{tid}/{path}", body)
+                assert code == 409 and "git settings were changed" in r["detail"], (path, code, r)
+                assert r["info"].get("clone_refused") is True or path == "push", (path, r)
+            code, _ = call("GET", "/api/cm/projects")
+            assert code == 200
+            code, _ = call("GET", f"/api/cm/tasks/{tid}")
+            assert code == 200
+            time.sleep(1.0)
+            assert not mark.exists(), "a program named in the clone's git settings ran on this machine"
+        finally:
+            for k in planted:
+                git("config", "--unset-all", k)
+        assert not mark.exists()
+        code, body = call("GET", f"/api/cm/tasks/{tid}/diff")
+        assert code == 200, body
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+
+    @scenario
     def planted_terraform():
         def plant(wt_or_repo, path, msg):
             f = wt_or_repo / path

@@ -396,9 +396,17 @@ def type_line(tid, text):
 
 
 def hang_build(tag="[hangbuild]"):
-    """An assisted build whose headless run hangs until stopped."""
+    """An assisted build whose headless run hangs until stopped. The run is really going when this returns: it has written
+    to its transcript (the fake prints, then hangs). `current_run` alone is set a moment before the run's process exists,
+    and a restart in that moment finds nothing to kill (0.1.7 test fix: the scenarios using this raced the process start)."""
     tid = approved(uniq(tag), "assisted")
     wait_for(lambda: task(tid)["status"] == "building" and task(tid)["current_run"], f"{tid} headless run going")
+
+    def printed():
+        st, b = call("GET", f"/api/cm/runs/{task(tid)['current_run']}/transcript")
+        return st == 200 and b["lines"]
+    wait_for(printed, f"{tid}'s run to print its first lines")
+    time.sleep(0.3)
     return tid
 
 
@@ -1134,12 +1142,23 @@ def err_malformed_json_400_plain():
 
 @scenario
 def err_truncated_json_is_400_not_422():
-    """Malformed JSON is 400 whatever came before the break: here the text stops after a key the route doesn't know."""
+    """"400 or 422 for a broken body: the body is read front to back, and the first problem met decides." JSON that stops being
+    JSON is 400 as long as nothing before the break was already wrong for the route (a wrong type, an unknown field where the
+    route refuses them: 422). (Changed with the 0.1.7 doc fix: the docs used to say malformed JSON is always 400.)"""
+    T, S, Q, A = b'{"title": ', b"[1,", b'{"question": 5,,}', b'{"a" 1}'
+    want = {
+        # settings refuses unknown fields: the unknown key is met before the break
+        "/api/cm/settings": {T: 422, S: 422, Q: 422, A: 422, b'{"open_sessions_in_terminal": ': 400, b'{"open_sessions_in_terminal" true}': 400,
+                             b'{"open_sessions_in_terminal": true,,}': 400},
+        # master: unknown fields are ignored; `question` must be a string, and 5 is met before the stray comma
+        "/api/cm/master": {T: 400, S: 422, Q: 422, A: 400, b'{"question": "x",,}': 400},
+        "/api/cm/projects": {T: 400, S: 422, Q: 400, A: 400},
+    }
     bad = []
-    for p in ("/api/cm/settings", "/api/cm/master", "/api/cm/projects"):
-        for body in (b'{"title": ', b"[1,", b'{"question": 5,,}', b'{"a" 1}'):
+    for p, bodies in want.items():
+        for body, code in bodies.items():
             try:
-                plain_text(raw("POST", p, body, {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}), 400)
+                plain_text(raw("POST", p, body, {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}), code)
             except AssertionError as e:
                 bad.append(f"{p} {body!r}: {e}")
     assert not bad, bad
@@ -2491,14 +2510,14 @@ def edit_after_approval_is_a_late_edit():
 
 @scenario
 def approve_ok_shape_and_journal():
-    """approve: "Returns {"binding": {...}, "digest": "<sha256>"}. Journaled as task.approved (actor `you`)"."""
+    """approve: "Returns {"binding": {...}, "digest": "<sha256>"}. Journaled as task.approved (actor: the caller)". (0.1.7: card actions journal the caller, api.md › Actors; before, `you` whoever called)"""
     tid = awaiting()
     b = binding(tid, mode="manual")
     st, r = call("POST", f"/api/cm/tasks/{tid}/approve", b, headers={"X-Crowmark-Actor": "robot"})
     assert st == 200 and set(r) == {"binding", "digest"} and HEX64.match(r["digest"]), (st, r)
     assert r["binding"] == {**b, "task_id": tid}, (r["binding"], b)
     e = journal(tid, "task.approved")
-    assert len(e) == 1 and e[0]["actor"] == "you", e
+    assert len(e) == 1 and e[0]["actor"] == "robot", e
     assert e[0]["data"]["binding"] == r["binding"] and e[0]["data"]["digest"] == r["digest"] and e[0]["data"]["brief"] is None, e[0]["data"]
     t = task(tid)
     assert t["approval"] == r["binding"] and t["approval_digest"] == r["digest"], t["approval"]
@@ -2699,13 +2718,13 @@ def approve_after_edit_is_409():
 
 @scenario
 def reject_replans_with_feedback():
-    """reject: "the card is planned again with it … Returns {"ok": true}. Journaled as task.rejected (actor `you`)"."""
+    """reject: "the card is planned again with it … Returns {"ok": true}. Journaled as task.rejected (actor: the caller)". (0.1.7: card actions journal the caller, api.md › Actors; before, `you` whoever called)"""
     tid = awaiting()
     h = task(tid)["plan"]["hash"]
     st, r = call("POST", f"/api/cm/tasks/{tid}/reject", {"feedback": "  smaller steps please  "}, headers={"X-Crowmark-Actor": "robot"})
     assert st == 200 and r == {"ok": True}, (st, r)
     e = journal(tid, "task.rejected")
-    assert len(e) == 1 and e[0]["actor"] == "you" and e[0]["data"]["feedback"].strip() == "smaller steps please", e
+    assert len(e) == 1 and e[0]["actor"] == "robot" and e[0]["data"]["feedback"].strip() == "smaller steps please", e
     wait_for(lambda: len(journal(tid, "plan.ready")) == 2, "planned again")
     t = status_is(tid, "awaiting_approval")
     assert [f.strip() for f in t["feedback"]] == ["smaller steps please"] and t["plan_attempts"] == 2 and len(t["runs"]) == 2, (t["feedback"], t["plan_attempts"])
@@ -2902,7 +2921,7 @@ def blocked_when_the_worktree_cant_be_made():
     st, r = call("POST", f"/api/cm/tasks/{tid}/retry", headers={"X-Crowmark-Actor": "robot"})
     assert st == 200 and r == {"ok": True}, (st, r)
     e = journal(tid, "task.retried")
-    assert len(e) == 1 and e[0]["actor"] == "you", e
+    assert len(e) == 1 and e[0]["actor"] == "robot", e
     wait_for(lambda: card(tid)["column"] == "todo", "back in To do")
     status_is(tid, "awaiting_approval")
     # a blocked card is unbuilt: moving it out of To do cancels it
@@ -2961,12 +2980,12 @@ def plan_failure_is_journaled():
 @scenario
 def retry_failed_card():
     """retry: "Any other blocked card, or a failed one: task.retried, and the card goes back to To do (so its new plan can
-    be approved)". Returns {"ok": true}. Actor `you`."""
+    be approved)". Returns {"ok": true}. "Actor: the caller" (0.1.7; before, `you`)."""
     tid = failed_plan()
     st, r = call("POST", f"/api/cm/tasks/{tid}/retry", headers={"X-Crowmark-Actor": "robot"})
     assert st == 200 and r == {"ok": True}, (st, r)
     e = journal(tid, "task.retried")
-    assert len(e) == 1 and e[0]["actor"] == "you", e
+    assert len(e) == 1 and e[0]["actor"] == "robot", e
     wait_for(lambda: card(tid)["column"] == "todo", "back in To do")
     wait_for(lambda: len(journal(tid, "plan.started")) == 2, "planned again")
     wait_for(lambda: len(journal(tid, "plan.failed")) == 2, "the [fail] plan fails again")
@@ -3031,7 +3050,7 @@ def retry_network_block_carries_on():
     ks = kinds(tid)
     order(ks, "question.asked", "block.retried", "build.continue", "task.ready")
     e = journal(tid, "block.retried")[0]
-    assert e["data"] == {"source": "network", "host": "pypi.org"} and e["actor"] == "you", e
+    assert e["data"] == {"source": "network", "host": "pypi.org"} and e["actor"] == "admin", e
 
 
 @scenario
@@ -3067,7 +3086,7 @@ QUESTION = {"source": "str", "kind": "str", "text": "str"}
 
 @scenario
 def answer_carries_on():
-    """answer: "Returns {"ok": true}. Journaled (actor `you`): … question.answered, build.continue. The next build run is told your text"."""
+    """answer: "Returns {"ok": true}. Journaled (actor: the caller): … question.answered, build.continue. The next build run is told your text"."""
     tid = needs("[ask]")
     q = task(tid)["question"]
     shape(q, QUESTION, "question")
@@ -3080,7 +3099,7 @@ def answer_carries_on():
     assert st == 200 and r == {"ok": True}, (st, r)
     new = journal(tid)[n:]
     assert [e["kind"] for e in new[:2]] == ["question.answered", "build.continue"], [e["kind"] for e in new]
-    assert all(e["actor"] == "you" for e in new[:2]), new[:2]
+    assert all(e["actor"] == "robot" for e in new[:2]), new[:2]
     assert new[0]["data"]["text"] == "make it teal-7731" and new[0]["data"]["question"], new[0]["data"]
     assert "make it teal-7731" in new[1]["data"]["prompt"], new[1]["data"]
     status_is(tid, "ready")
@@ -3096,7 +3115,7 @@ def answer_with_budget_extends_first():
     assert st == 200, (st, r)
     new = journal(tid)[n:]
     assert [e["kind"] for e in new[:3]] == ["budget.extended", "question.answered", "build.continue"], [e["kind"] for e in new]
-    assert new[0]["data"] == {"turns": 5, "minutes": 2, "dollars": 1.5} and new[0]["actor"] == "you", new[0]
+    assert new[0]["data"] == {"turns": 5, "minutes": 2, "dollars": 1.5} and new[0]["actor"] == "admin", new[0]
     eb = task(tid)["extra_budget"]
     assert eb["turns"] == 5 and eb["seconds"] == 120 and eb["dollars"] == 1.5, eb
 
@@ -3222,7 +3241,9 @@ def stop_error_and_review_sources():
 
 @scenario
 def question_kind_is_the_source_for_stops():
-    """journal › question.asked: "`kind` is `product` or `technical` for questions; for other stops it is the source"."""
+    """journal › question.asked: "`kind` says who should answer": `product` or `technical` as the agent labelled its question;
+    `checks`, `review` and `secrets` are `technical`, `terraform` is `product`; for `budget`, `error`, `network`, `login` and
+    `tool` it is the source itself. (Changed with the 0.1.7 doc fix: the docs used to say every other stop's kind is its source.)"""
     got = {}
     for tag, source in (("[ask]", "agent"), ("[tech]", "agent"), ("[checkfail2]", "checks"), ("[reviewfix]", "review"), ("[tfbuild]", "terraform"),
                         ("[leak]", "secrets"), ("[budget]", "budget"), ("[crash]", "error"), ("[netblock]", "network"), ("[login]", "login"),
@@ -3235,8 +3256,9 @@ def question_kind_is_the_source_for_stops():
         got[tag] = (source, q["kind"])
         call("POST", f"/api/cm/tasks/{tid}/cancel")
     assert got["[ask]"][1] == "product" and got["[tech]"][1] == "technical", got
-    wrong = {tag: v for tag, v in got.items() if v[0] != "agent" and v[1] != v[0]}
-    assert not wrong, f"stops whose kind isn't their source (tag: (source, kind)): {wrong}"
+    fixed = {"checks": "technical", "review": "technical", "secrets": "technical", "terraform": "product"}
+    wrong = {tag: v for tag, v in got.items() if v[0] != "agent" and v[1] != fixed.get(v[0], v[0])}
+    assert not wrong, f"stops whose kind isn't the documented one (tag: (source, kind)): {wrong}"
 
 
 @scenario
@@ -3281,13 +3303,19 @@ def allow_refused_tool_carries_on():
 
 @scenario
 def allow_other_rule_while_waiting_on_tool():
-    """DOC GAP: allowing a rule that isn't the refused one while the card waits on a refused tool. The docs say only "If the
-    card is waiting on a refused tool, its build carries on". Whatever it does must be consistent: continued ⇔ build.continue."""
+    """allow, 0.1.7 (security fix H2, documented): "409 … a card stopped on a refused tool takes only the rule it stopped on, or
+    something narrower" (`info.stopped_on`). Another rule is refused and changes nothing; the stopped-on rule carries on.
+    (Before 0.1.7 this was a doc gap and any rule was taken.)"""
     tid = needs("[toolrefused]")
+    n = len(journal(tid))
     st, r = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "WebSearch"})
-    assert st == 200, (st, r)
+    assert st == 409 and isinstance(r.get("detail"), str) and r["detail"] and set(r) == {"detail", "info"}, (st, r)
+    assert r["info"] == {"stopped_on": task(tid)["question"]["rule"]}, (r, task(tid)["question"])
     time.sleep(0.5)
-    assert r["continued"] == bool(journal(tid, "build.continue")), (r, kinds(tid))
+    assert len(journal(tid)) == n and "WebSearch" not in task(tid)["allowed_tools"], (kinds(tid), task(tid)["allowed_tools"])
+    st, r = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": r["info"]["stopped_on"]})
+    assert st == 200 and r["continued"] is True, (st, r)
+    wait_for(lambda: journal(tid, "build.continue"), "build.continue")
 
 
 @scenario
@@ -3472,13 +3500,13 @@ def finish_outcome_checked_first():
 
 @scenario
 def finish_done():
-    """"Done: the worktrees are removed (tree.removed; the branch stays) and the card moves to Done". Journaled task.finished (actor `you`)."""
+    """"Done: the worktrees are removed (tree.removed; the branch stays) and the card moves to Done". Journaled task.finished (actor: the caller). (0.1.7: card actions journal the caller, api.md › Actors; before, `you` whoever called)"""
     tid = ready()
     tree = task(tid)["tree"]
     st, r = call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done", "note": "shipped it"}, headers={"X-Crowmark-Actor": "robot"})
     assert st == 200 and r == {"ok": True}, (st, r)
     e = journal(tid, "task.finished")
-    assert len(e) == 1 and e[0]["actor"] == "you" and e[0]["data"] == {"outcome": "done", "note": "shipped it"}, e
+    assert len(e) == 1 and e[0]["actor"] == "robot" and e[0]["data"] == {"outcome": "done", "note": "shipped it"}, e
     t = task(tid)
     assert t["status"] == "done" and t["note"] == "shipped it", (t["status"], t["note"])
     wait_for(lambda: task(tid)["tree_removed"], "tree removed")
@@ -3920,15 +3948,22 @@ def screen_shape_and_lines():
 
 @scenario
 def screen_lines_limits_the_text():
-    """AMBIGUOUS: "Query lines (default 200, clamped to 10–5000)" — read as: at most that many lines of text come back.
-    The docs don't say whether the visible screen (rows) always comes whole."""
+    """"Query lines (default 200, clamped to 10–5000): how far back to read, counted from the bottom of the screen. The
+    visible screen always comes whole (rows lines), so lines below rows returns the screen and no history; above it, the
+    screen plus lines − rows lines of scrollback." (Changed with the 0.1.7 doc fix, which says what `lines` counts.)"""
     tid = manual()
     for i in range(30):
         type_line(tid, f"row-{i:03d}")
     wait_for(lambda: "row-029" in screen(tid)["text"], "typed rows on the screen")
-    short = screen(tid, "?lines=10")["text"].splitlines()
+    s10 = screen(tid, "?lines=10")
+    rows = s10["rows"]
+    short = s10["text"].splitlines()
     full = screen(tid, "?lines=5000")["text"].splitlines()
-    assert len(short) <= 10 < len(full), f"lines=10 returned {len(short)} lines (lines=5000: {len(full)})"
+    assert rows > 10, rows
+    assert len(short) <= rows < len(full), f"lines=10 returned {len(short)} lines on a {rows}-row screen (lines=5000: {len(full)})"
+    assert short == full[-len(short):], "lines=10 is the screen: the end of the full text"
+    some = screen(tid, f"?lines={rows + 5}")["text"].splitlines()
+    assert len(short) < len(some) <= rows + 5, f"lines=rows+5 returned {len(some)} lines (the screen alone: {len(short)})"
 
 
 @scenario
@@ -4046,7 +4081,8 @@ def attach_default_size_and_bad_control():
 
 @scenario
 def attach_resize_lower_bound():
-    """resize: "{"resize": {"rows": R, "cols": C}} (1–1000 each)" — 1×1 is in range, so it is the size the session gets."""
+    """resize: "{"resize": {"rows": R, "cols": C}} (1–1000 each; the session is never made smaller than 2 rows × 10 columns,
+    so a smaller size is taken as that)" — 1×1 is in range and gives 2×10. (Changed with the 0.1.7 doc fix of the floor.)"""
     tid = manual()
     w = WS(f"/api/cm/tasks/{tid}/attach")
     w.recv()
@@ -4055,7 +4091,7 @@ def attach_resize_lower_bound():
     s = screen(tid)
     w.close()
     assert s["attached"] == 1, "the connection was closed on an in-range resize"
-    assert (s["rows"], s["cols"]) == (1, 1), f"asked for 1×1 (documented range 1–1000), the session is {s['rows']}×{s['cols']}"
+    assert (s["rows"], s["cols"]) == (2, 10), f"asked for 1×1 (documented floor 2×10), the session is {s['rows']}×{s['cols']}"
 
 
 @scenario
@@ -4342,13 +4378,16 @@ def projects_name_and_memory_boundaries():
 
 @scenario
 def projects_workspace_is_named_after_the_project():
-    """README › Projects and crows: "Each project gets a folder ~/crowmark/<name>/" and "crow 1's [workspace] is named after
-    the project". Read literally, for a valid name with capitals, a dot and an underscore."""
+    """README › Projects and crows: "crow 1's [workspace] is named after the project … In the folder and workspace names the
+    project's name is lower-cased and `_`, `.` and spaces become `-`"; api.md: "`Lit.Name_2` → `lit-name-2`. The name itself
+    is kept for … `projects[].name`". (Changed with the 0.1.7 doc fix of the slug rule.)"""
     p = fresh_repo("literal-name")
     st, r = add_project({"repo": str(p), "name": "Lit.Name_2"})
     assert st == 200, (st, r)
-    assert r["workspace"] == "Lit.Name_2" and (projects_dir / "Lit.Name_2" / "crow.toml").is_file(), \
+    assert r["workspace"] == "lit-name-2" and (projects_dir / "lit-name-2" / "crow.toml").is_file(), \
         f"workspace id {r['workspace']!r}, folders {sorted(x.name for x in projects_dir.iterdir() if 'lit' in x.name.lower())}"
+    w = [w for w in call("GET", "/api/cm/projects")[1]["workspaces"] if w["id"] == r["workspace"]][0]
+    assert [p["name"] for p in w["projects"]] == ["Lit.Name_2"], w["projects"]
 
 
 @scenario
@@ -4816,7 +4855,7 @@ def journal_assisted_flow_in_order():
     order(ks, "plan.started", "tree.ready", "plan.ready")
     by = {k: e for k, e in zip(ks, j)}
     actors = {k: by[k]["actor"] for k in by}
-    assert actors["task.queued"] == "board:you" and actors["task.approved"] == "you" and actors["task.finished"] == "you" and actors["branch.pushed"] == "admin", actors
+    assert actors["task.queued"] == "board:you" and actors["task.approved"] == "admin" and actors["task.finished"] == "admin" and actors["branch.pushed"] == "admin", actors
     for k in ("plan.started", "tree.ready", "run.started", "plan.ready", "step.started:build", "run.finished:build", "step.started:checks",
               "checks.finished", "step.started:review", "review.finished", "task.ready", "tree.removed"):
         assert actors[k] == "crowmark", (k, actors[k])
@@ -4900,7 +4939,7 @@ JDATA = {
     "plan.failed": "run_id error",
     "secrets.found": "where findings",
     "task.rejected": "feedback",
-    "task.retried": "reason?",
+    "task.retried": "reason? title? body?",
     "task.approved": "binding digest brief",
     "task.cancelled": "reason",
     "run.killed": "run_id reason? orphaned?",
@@ -4973,9 +5012,13 @@ def journal_every_kind_is_documented():
 
 @scenario
 def journal_data_has_the_documented_keys():
-    """Every documented (non-optional) data key of a kind is in every entry of that kind."""
+    """Every documented (non-optional) data key of a kind is in every entry of that kind. run.killed: "`reason`? (…; left out
+    when the card was cancelled: the `task.cancelled` next to it says why), or `orphaned: true`" (changed with the 0.1.7
+    doc fix: a kill with neither is fine only for a card that was cancelled)."""
     missing = {}
-    for e in feed_all():
+    entries = feed_all()
+    cancelled = {e.get("task_id") for e in entries if e["kind"] == "task.cancelled"}
+    for e in entries:
         spec = JDATA.get(e["kind"])
         if spec is None:
             continue
@@ -4985,7 +5028,7 @@ def journal_data_has_the_documented_keys():
         if e["kind"] == "master.said" and "error" not in e["data"]:
             need += ["trigger", "run_id", "summary", "actions", "dollars", "model"]
         lack = [k for k in need if k not in e["data"]]
-        if e["kind"] == "run.killed" and "reason" not in e["data"] and e["data"].get("orphaned") is not True:
+        if e["kind"] == "run.killed" and "reason" not in e["data"] and e["data"].get("orphaned") is not True and e.get("task_id") not in cancelled:
             lack.append(f"reason|orphaned (a kill by {e['actor']!r} has neither)")
         if lack:
             missing.setdefault(e["kind"], set()).update(lack)

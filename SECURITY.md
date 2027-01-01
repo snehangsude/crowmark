@@ -177,6 +177,15 @@ From an independent security and code review:
 - Interactive sessions now get their brief (it was read as a tool rule),
   and a build that can't find its conversation in the sandbox starts a
   fresh one with a brief instead of failing.
+- Adding a project never writes into a folder Crowmark didn't make (409
+  instead); a header naming the actor with bytes that aren't text is
+  refused (400) rather than ignored.
+- The diff shows files the session hasn't added yet, so what you review
+  (and the credential scan of the diff) covers them. They are read by the
+  sandbox's git inside the sandbox; a new symlink shows as a link and is
+  never read through.
+- The approval card says when a check can't fail (the rule auto mode
+  uses).
 
 ## Not verified yet
 

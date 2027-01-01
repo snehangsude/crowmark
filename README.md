@@ -78,7 +78,10 @@ Each project gets a folder `~/crowmark/<name>/` with a `crow.toml`. A
 project's repos, the cards' worktrees, and the sandboxes that work in them.
 A project starts with crow 1; `crowmark add --to <workspace> --new-crow`
 adds crow 2, 3, … for more room. Each crow is a workspace on the board:
-crow 1's is named after the project, crow N's `<name>-c<N>`.
+crow 1's is named after the project, crow N's `<name>-c<N>`. In the
+folder and workspace names the project's name is lower-cased and `_`, `.`
+and spaces become `-` (`My.App_2` → `my-app-2`). A folder of that name
+that Crowmark didn't make is never written into: pick another name.
 
 The UI only shows crows when a project has more than one: a project with
 one crow (the usual case) shows as the project and its sandboxes, with
@@ -322,7 +325,10 @@ is published on the host's 127.0.0.1 only, and requests must name
 ## Config
 
 Optional. [`crowmark.example.toml`](crowmark.example.toml) documents every
-field; `crowmark check` validates a file.
+field; `crowmark check` validates a file (its syntax, keys and values,
+not whether the folders and sandboxes exist: that's `crowmark doctor`).
+CLI commands exit 0 when done and 2 when refused or failed; see
+[docs/api.md](docs/api.md#the-cli).
 
 | Variable | Default |
 |---|---|
@@ -346,8 +352,9 @@ restart the server to apply it.
 
 No real sbx or Claude account needed: the tests use fakes. `cargo test`
 runs the unit tests; [CONTRIBUTING.md](CONTRIBUTING.md) lists the
-end-to-end (`tests/e2e/e2e.py`, `modes_e2e.py`, and `edge_e2e.py`, edge
-cases written from the docs alone), UI, Docker and installer tests. CI runs all of them on Linux,
+end-to-end (`tests/e2e/e2e.py`, `modes_e2e.py`, `edge_e2e.py`, edge
+cases written from the docs alone, and `contract_e2e.py`, every route of
+docs/api.md as documented), UI, Docker and installer tests. CI runs all of them on Linux,
 and the unit tests and a start-up check on Windows, on every push. The macOS
 unit tests and start-up check run weekly and on demand, since GitHub's macOS
 runners are often short; release tags build the macOS binary too.

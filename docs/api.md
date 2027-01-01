@@ -88,7 +88,7 @@ the terminal (xterm.js) and the UI need it.
 
 | Status | When | Body |
 |---|---|---|
-| 400 | Gate: bad `X-Crowmark-Actor`. Axum: malformed JSON, or a query string that doesn't parse (e.g. `?limit=abc`) | gate: `{"detail"}`; axum: plain text |
+| 400 | Gate: bad `X-Crowmark-Actor` (anything but 1–32 of a–z, 0–9, `_`, `-` after lower-casing; bytes that aren't ASCII included). Axum: JSON that isn't well formed (see below), or a query string that doesn't parse (e.g. `?limit=abc`) | gate: `{"detail"}`; axum: plain text |
 | 401 | Gate: no or wrong credentials | `{"detail"}` |
 | 403 | Gate: Host not allowed, cross-site request, Origin missing or wrong | `{"detail"}` |
 | 404 | Unknown route; or the thing named doesn't exist | see below |
@@ -111,11 +111,25 @@ Routes whose body is optional (cancel, session, push) take no body when
 Unknown fields in a JSON body are ignored, except where a route says
 "unknown fields: 422".
 
+400 or 422 for a broken body: the body is read front to back, and the
+first problem met decides. JSON that stops being JSON (a stray comma, a
+missing colon, text that ends early) is **400**. A value of the wrong
+type, an unknown field where the route refuses them, or a missing
+required field is **422**, also when the text breaks further on
+(`{"question": 5,,}` sent to the master agent is 422: the number is met
+before the stray comma; `{"title": ` sent to settings is 422: settings
+refuses unknown fields, and the key is met before the end). A body that
+is an array is read as the fields in order, so `[1,` is a wrong type
+(422) wherever the first field isn't a number. A body cut off in the
+middle is 400 as long as nothing before the cut was already wrong for
+the route.
+
 ### Actors
 
 Journal entries name who caused them (`actor`): `you` (browser),
-`admin` (bearer token), a name from `X-Crowmark-Actor`, `crowmark` (the
-dispatcher), `master` (the master agent), or `board:<actor>` (a change
+`admin` (bearer token), a name from `X-Crowmark-Actor` (the `crowmark`
+CLI sends `cli`, so what you do from the command line is journaled as
+`cli`), `crowmark` (the dispatcher), `master` (the master agent), or `board:<actor>` (a change
 the dispatcher picked up from the board). Card actions record the caller
 (approve, reject, retry, answer, allow, finish, cancel, push); a few
 record `you` whatever the caller (board changes, typing into a session,
@@ -430,7 +444,7 @@ What the approval card shows. Null without a plan or a workspace.
 | `terraform` | bool | the plan touches terraform (always manual) |
 | `planned_by` | string \| null | the model that planned it |
 | `secrets` | array | credentials spotted (masked) |
-| `check_warnings` | array | per check: null, or why it doesn't look like a real check |
+| `check_warnings` | array | per check: null, or one line of why it doesn't look like a real check. A check that can't fail (`true`, `x \|\| true`, `x &`, `echo ok`: what auto mode doesn't count, decided by the same rule) says so; a check that can fail may still be warned about when it seems to rely on what it prints (a bare `grep`, a comment that expects output) |
 
 The mode rules: a mode above the workspace's `mode_cap` drops to the cap;
 `auto` without at least one real check drops to `assisted`; any plan that
@@ -439,7 +453,8 @@ touches terraform runs `manual`.
 ### `GET /api/cm/feed`
 
 The journal. Query: `since` (seq, default 0), `limit` (default 500,
-clamped to 1–1000). Returns `{"entries": [...], "cursor": <last seq, or since>}`.
+clamped to 1–1000: 0 and negative numbers count as 1, as in
+`/api/events`; only something that isn't a whole number is 400). Returns `{"entries": [...], "cursor": <last seq, or since>}`.
 Each entry: `{seq, at, task_id?, kind, actor, data}` (`task_id` left out
 for entries about no card). A `plan` in `data` is cut to `{"hash"}`; read
 the plan from the task. See [Journal entries](#journal-entries).
@@ -501,7 +516,7 @@ Approve the plan, exactly as you saw it. Body: the proposal's `binding`.
 | `plan_hash` | string | required |
 | `base_sha` | string | required |
 | `criteria_hash` | string | required: sha256 of the plan's checks |
-| `mode` | string | required: `manual`, `assisted` or `auto` |
+| `mode` | string | required: exactly `manual`, `assisted` or `auto` (lower case); anything else is **422** (`mode must be "manual", "assisted" or "auto"`), like any other malformed field, before the card is looked at |
 | `budget` | object | required: `{turns, minutes, dollars}`, each optional (null or left out: no limit); turns 1–500, minutes 1–1440, dollars above 0 and at most 200 |
 | `models` | object | required: `{plan, build, sub, auto, review}`; a step left out takes the built-in default; each must be a Claude model id |
 
@@ -569,7 +584,9 @@ card already cancelled, in which case it does nothing and still returns
 - A `blocked` card whose project had no sandbox: queued again
   (`task.queued`) if the project has one now.
 - Any other `blocked` card, or a `failed` one: `task.retried`, and the
-  card goes back to To do (so its new plan can be approved).
+  card goes back to To do (so its new plan can be approved). It is
+  planned as the card reads on the board now: a title or body fixed
+  while it sat failed counts (`task.retried` carries that text).
 - A `needs_you` card stopped by a network block or a login: its build
   carries on (`block.retried`, then `build.continue`).
 
@@ -681,7 +698,12 @@ the card moves to Backlog.
 ### `GET /api/cm/tasks/{id}/diff`
 
 The card's changes against where its branch forks, uncommitted work
-included. Returns `{"branch", "base", "files": [...], "diff", "truncated", "secrets": [...]}`.
+included: changes to tracked files, and files the session made and
+hasn't `git add`ed (each shown whole, as a new file; ignored files are
+left out; a new symlink is shown as a link, never read through). The
+uncommitted part is read by the sandbox's git inside the sandbox, so it
+is there only while the sandbox can be reached; committed work is read
+on this machine. Returns `{"branch", "base", "files": [...], "diff", "truncated", "secrets": [...]}`.
 `diff` is cut at 400 000 bytes (`truncated: true`) and credentials in it
 are masked.
 
@@ -734,7 +756,11 @@ Type into the live session (the UI's prompt box). Body
 ### `GET /api/cm/tasks/{id}/screen`
 
 The session's screen as text (also after it exited). Query `lines`
-(default 200, clamped to 10–5000). Returns
+(default 200, clamped to 10–5000): how far back to read, counted from
+the bottom of the screen. The visible screen always comes whole (`rows`
+lines), so `lines` below `rows` returns the screen and no history;
+above it, the screen plus `lines − rows` lines of scrollback. Blank
+lines at the end are dropped, trailing blanks of each line too. Returns
 `{"text", "alive": bool, "status", "rows", "cols", "attached": <viewers>}`.
 
 - **409** the card isn't `building` or `ended`.
@@ -758,8 +784,9 @@ Frames:
 
 - Client → server: **binary** = terminal input, written as is (raw
   keystrokes; the `send` limits don't apply). **Text** = JSON control,
-  only `{"resize": {"rows": R, "cols": C}}` (1–1000 each); anything else
-  closes the connection.
+  only `{"resize": {"rows": R, "cols": C}}` (1–1000 each; the session
+  is never made smaller than 2 rows × 10 columns, so a smaller size is
+  taken as that); anything else closes the connection.
 - Server → client: first **text** `{"type": "hello", "card", "title", "rows", "cols", "viewers"}`,
   then **binary** output (the first binary frame is the whole screen).
   At the end a **text** `{"type": "ended", "status", "message"}` or
@@ -829,7 +856,7 @@ and one or more agent sandboxes.
 | `id`, `root`, `crow`, `mode_cap` | | |
 | `imported_from` | string \| null | the slot folder it was imported from |
 | `from_config` | bool | set in crowmark.toml |
-| `memory` | object | `{total_gb, base_gb, per_session_gb, limit_gb, max_sessions}` |
+| `memory` | object | `{total_gb, base_gb, per_session_gb, limit_gb, max_sessions}`: `total_gb` is the sandbox's memory as asked for (`memory` when the project was added); the rest are Crowmark's estimates for admitting one more session (a base for the VM, a cost per session, a limit under the total) |
 | `agents` | array | as in `/state` |
 | `projects` | array | `[{name, repo, board_project, cloned, branch, base}]` |
 | `running`, `held`, `max_sandboxes`, `growing` | | as in `/state` |
@@ -845,6 +872,11 @@ Add a project. One of four forms:
 | Another crow | `workspace`, `new_crow: true` (no `repo`) |
 | Import from the slot tool | `import` (absolute path to a slot folder or its sandbox.toml), nothing else |
 
+A new project's workspace id (and its folder under the projects folder)
+is the name as a slug: lower-cased, with `_`, `.` and spaces turned into
+`-`, and `-` trimmed from both ends (`Lit.Name_2` → `lit-name-2`). The
+name itself is kept for the clone's folder and `projects[].name`.
+
 Returns `{"workspace": "<id>", "log": [...], "skipped": [...], "warnings": [...]}`
 (`skipped`: imported projects left out, with `name`, `path`, `reason`,
 `fix`). Journaled as `project.added`.
@@ -855,8 +887,9 @@ Returns `{"workspace": "<id>", "log": [...], "skipped": [...], "warnings": [...]
   the slot folder; board projects that can't be mapped.
 - **404** `no workspace <id>`.
 - **409** already exists: a workspace by that name, the repo already in
-  the workspace, the project folder (or a slot folder there), the slot
-  folder already imported.
+  the workspace, the project folder (any folder, file or link of that
+  name that Crowmark didn't make: nothing is written into it), a slot
+  folder there, the slot folder already imported.
 - **409** making the imported project failed.
 - **500** making the folder, clones or sandbox failed.
 
@@ -921,6 +954,15 @@ no control characters but newline. Journaled as `master.asked`, then
 `master.said`. Returns the `master.said` data:
 `{"trigger": "you", "run_id", "summary", "actions": [{action, allowed, why}], "dollars", "model"}`.
 
+Each of `actions` is one thing the master asked for, after Crowmark
+checked it (at most 10 are read):
+
+| Field | Type | |
+|---|---|---|
+| `action` | object | what it asked, as it wrote it: `{"do": "pause", "why"?}` or `{"do": "stop", "task": "<card id>", "why"?}` |
+| `allowed` | bool | true: it passed the check and was done (the dispatcher paused; the card cancelled, journaled with actor `master`) |
+| `why` | string | empty when allowed; else why not (`no such task`, `it's an interactive session: only you can stop it`, `it's <status>, not running`, `"<x>" isn't something the master agent may do`, or the error of doing it) |
+
 - **422** a question out of range.
 - **409** no sandbox has room for it (or no project is added yet).
 - **500** its run failed or its reply wasn't in the expected form
@@ -961,10 +1003,10 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `plan.failed` | `run_id`, `error` |
 | `secrets.found` | `where` (`plan` or `diff`), `findings` (`[{kind, file?, line?, preview}]`) |
 | `task.rejected` | `feedback` |
-| `task.retried` | `reason`? |
+| `task.retried` | `title`?, `body`? (the card's text on the board when it was retried: what is planned), `reason`? |
 | `task.approved` | `binding`, `digest`, `brief` (the headless brief; null for manual) |
 | `task.cancelled` | `reason` |
-| `run.killed` | `run_id`, and `reason` (`card edited`, a take-over) or `orphaned: true` (after a restart) |
+| `run.killed` | `run_id`; `reason`? (`card edited`, `card finished`, a take-over; left out when the card was cancelled: the `task.cancelled` next to it says why), or `orphaned: true` (after a restart) |
 | `run.finished` | `run_id`, `phase`, `session_id`, `exit_code`, `timed_out`, `cancelled`, `turns`, `seconds`, `dollars`, `is_error`, `block` |
 | `step.started` | `phase` (`build`, `checks`, `review`, `auto_answer`), and per phase `run_id`, `mode`, `resumed`, `tree`, `head` |
 | `step.resumed` | `phase`, `reason` (Crowmark restarted during checks or review) |
@@ -1000,8 +1042,12 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `login` | `url`, `code`, `login_command`, `attach` |
 | `tool` | `tool`, `what`, `rule`, `allowable`, `why`, `command` |
 
-`kind` is `product` or `technical` for questions; for other stops it is
-the source.
+`kind` says who should answer. For a question the agent asked
+(`source: agent`) it is `product` or `technical`, as labelled. Stops
+Crowmark raises after a build step have a fixed one: `checks`, `review`
+and `secrets` are `technical`, `terraform` is `product`. For the other
+sources (`budget`, `error`, `network`, `login`, `tool`) `kind` is the
+source itself.
 
 ### Sessions
 
@@ -1041,3 +1087,33 @@ the source.
 | `settings.changed` | `open_sessions_in_terminal` |
 | `master.asked` | `text` |
 | `master.said` | `trigger` (`you` or `watch`), `run_id`, `summary`, `actions`, `dollars`, `model`; or `error`, `reply` |
+
+## The CLI
+
+`crowmark <command>` talks to the server over this API with the admin
+token (`add`, `status`, `pull`, `push`, `diff`, `start`, `attach`,
+`allow`, `set`, `stop`, `start-sandbox`), so the same errors apply: a
+refusal prints `crowmark: <detail>` on stderr. It sends
+`X-Crowmark-Actor: cli`: journal entries it causes have the actor `cli`.
+
+Exit codes:
+
+| Code | |
+|---|---|
+| 0 | done |
+| 1 | done, with something to look at: `pull` when a repo couldn't be pulled; `doctor` when a check failed |
+| 2 | refused or failed: the server said no (any 4xx/5xx), it can't be reached, a bad settings file, a missing token, wrong arguments (clap's usage errors), `attach` without a terminal |
+| other | `start` and `attach` end with the session's own exit code (`claude`'s) |
+
+`crowmark check` reads the settings file (`--config`, `CROWMARK_CONFIG`,
+else `crowmark.toml`) and validates it without starting anything or
+touching sbx: the TOML parses and every value has the right type (unknown keys are
+ignored); model ids look
+like Claude model ids; workspace ids are unique and made of letters,
+digits, `-`, `_`; crow numbers start at 1; `max_sandboxes` is 1–8;
+`mode_cap` is `manual`, `assisted` or `auto`; the memory numbers leave
+room for one session (`base_gb + per_session_gb ≤ limit_gb ≤ total_gb`,
+`max_sessions ≥ 1`); no board project is mapped to two workspaces. It
+prints `ok: …` and exits 0, or the first problem and exits 2. It doesn't
+check that folders, repos or sandboxes exist: `crowmark doctor` looks at
+the machine.

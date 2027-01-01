@@ -14,6 +14,7 @@ cargo build
 python3 tests/e2e/e2e.py          # dispatcher, sessions, admission, restarts
 python3 tests/e2e/modes_e2e.py    # modes, checks, review, push/pull, secrets, master, CLI
 python3 tests/e2e/edge_e2e.py     # edge cases from the docs only: auth, API errors, races, CLI
+python3 tests/e2e/contract_e2e.py # docs/api.md as a contract: every route, error, journal kind, limit
 # UI in Chromium: a folder with playwright installed
 mkdir -p ../pw && (cd ../pw && npm init -y && npm i playwright@1 && npx playwright install chromium)
 PW_DIR=../pw python3 tests/ui/run_ui.py   # both UI suites; add `visual` or `functional` for one

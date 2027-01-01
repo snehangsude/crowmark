@@ -1215,6 +1215,34 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
 
     @scenario
+    def husky_hooks_are_ordinary():
+        # `npm install` in a husky repo sets core.hooksPath in the clone. The
+        # card builds as usual (its hooks run inside the sandbox) and can be
+        # sent; nothing Crowmark does on this machine runs a hook.
+        mark = tmp / "husky-ran"
+        hooks = tmp / "husky-hooks"
+        hooks.mkdir()
+        for h in ("pre-commit", "commit-msg", "post-commit", "post-checkout", "post-merge", "pre-push", "pre-receive", "update",
+                  "post-receive", "post-update"):
+            (hooks / h).write_text(f"#!/bin/sh\necho {h} >> {mark}\n")
+            (hooks / h).chmod(0o755)
+        git("config", "core.hooksPath", str(hooks))
+        try:
+            tid = planned_and_approved("[m] Husky repo", "auto")
+            t = status_is(tid, "ready")
+            assert "pre-commit" in mark.read_text(), "the hooks are really on: the agent's commit ran them"
+            mark.unlink()
+            code, body = call("GET", f"/api/cm/tasks/{tid}/diff")
+            assert code == 200 and body["files"], (code, body)
+            code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+            assert code == 200, body
+            assert git("rev-parse", t["tree"], cwd=host) == body["sha"], "landed in your repo"
+            assert not mark.exists(), f"a hook ran on this machine: {mark.read_text()}"
+            call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        finally:
+            git("config", "--unset-all", "core.hooksPath")
+
+    @scenario
     def planted_terraform():
         def plant(wt_or_repo, path, msg):
             f = wt_or_repo / path

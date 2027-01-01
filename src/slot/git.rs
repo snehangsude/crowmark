@@ -224,29 +224,50 @@ fn refused(clone: &Path, what: &str, fix: &str) -> String {
     format!("{CLONE_REFUSED}: {shown}. To reset it: {fix} inside the sandbox (in {name}/), or re-create the crow.")
 }
 
-/// Is this setting one a clone Crowmark made (or an agent working normally
-/// in it) has? Keys as `git config --list` prints them: section and variable
-/// in lowercase, the subsection as written.
+/// Is this setting one a clone Crowmark made, or one that ordinary work in
+/// it writes (husky's `core.hooksPath`, `git lfs install --local`, `git
+/// submodule init`, everyday preferences)? Keys as `git config --list`
+/// prints them: section and variable in lowercase, the subsection as written.
+///
+/// The measure: this machine's git never opens the clone as its repository.
+/// The one program that reads the clone's config here is `git upload-pack`,
+/// serving the fetch into Crowmark's own copy. So a setting is allowed when
+/// upload-pack (and the pack-objects it starts) never acts on it: hooks,
+/// filters, editors, aliases and the rest only matter to git run inside
+/// the sandbox. What upload-pack, a transport or repository set-up does
+/// read stays refused: other `extensions.*`, `uploadpack.*`, `remote.*`'s
+/// programs and promisor settings, `url.*`, includes, `core.fsmonitor`,
+/// `core.sshcommand`, `core.gitproxy`, `core.alternaterefscommand`,
+/// `core.worktree`, `credential.*`, `http.*`, `protocol.*`, and any filter
+/// but lfs.
 pub fn config_key_allowed(key: &str, value: &str) -> bool {
     let Some((section, rest)) = key.split_once('.') else { return false };
     let (sub, var) = match rest.rsplit_once('.') {
         Some((s, v)) => (Some(s), v),
         None => (None, rest),
     };
-    let falsy = matches!(value.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0");
     match (section, sub, var) {
         // 1 only so that `extensions.objectformat` (a sha256 repo) can be
         // there; the extensions themselves are listed below.
         ("core", None, "repositoryformatversion") => matches!(value, "0" | "1"),
         ("core", None, "filemode" | "bare" | "logallrefupdates" | "ignorecase" | "precomposeunicode" | "symlinks" | "autocrlf" | "eol") => true,
         ("user", None, "name" | "email") => true,
-        ("branch", Some(_), "remote" | "merge" | "rebase") => true,
-        ("remote", Some(_), "url" | "fetch") => true,
+        // Where the sandbox's git looks for hooks (husky sets it on `npm
+        // install`). No hook runs here: upload-pack has none.
+        ("core", None, "hookspath" | "editor") => true,
+        ("branch", Some(_), "remote" | "merge" | "rebase" | "description" | "pushremote") => true,
+        ("remote", Some(_), "url" | "fetch" | "pushurl" | "tagopt") => true,
         ("gc", None, "auto") => true,
         ("init", None, "defaultbranch") => true,
         ("pull", None, _) => true,
-        ("push", None, "default") => true,
-        ("commit", None, "gpgsign") => falsy,
+        ("push", None, "default" | "autosetupremote" | "followtags") => true,
+        ("commit", None, "gpgsign" | "template") => true,
+        ("fetch", None, "prune") => true,
+        ("merge", None, "conflictstyle") => true,
+        // `git lfs install --local`, `git submodule init`.
+        ("filter", Some("lfs"), "clean" | "smudge" | "process" | "required") => true,
+        ("lfs" | "submodule", _, _) => true,
+        ("rerere" | "color" | "alias" | "rebase" | "advice", _, _) => true,
         ("extensions", None, "worktreeconfig" | "objectformat") => true,
         ("safe", None, _) => true,
         _ => false,
@@ -700,29 +721,129 @@ mod tests {
         let c = cmd.to_string();
         let mut v: Vec<(String, String)> = [
             ("extensions.partialClone", "origin"), ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none"),
-            ("remote.origin.vcs", "pwn"), ("remote.origin.proxy", "http://127.0.0.1:1"), ("remote.origin.pushurl", other),
-            ("remote.origin.tagopt", "--tags"), ("remote.origin.mirror", "true"),
+            ("remote.origin.vcs", "pwn"), ("remote.origin.proxy", "http://127.0.0.1:1"),
+            ("remote.origin.mirror", "true"),
             ("core.worktree", "/"), ("core.attributesFile", "/dev/null"), ("core.excludesFile", "/dev/null"),
             ("protocol.ext.allow", "always"), ("protocol.allow", "always"), ("http.proxy", "http://127.0.0.1:1"), ("http.sslVerify", "false"),
             ("receive.denyCurrentBranch", "ignore"), ("receive.fsckObjects", "false"), ("uploadpack.allowFilter", "true"),
-            ("commit.gpgsign", "true"), ("fetch.fsckObjects", "false"), ("transfer.fsckObjects", "false"), ("submodule.recurse", "true"),
+            ("fetch.fsckObjects", "false"), ("transfer.fsckObjects", "false"), ("extensions.worktreeConfigX", "true"),
+            ("core.bigFileThreshold", "1"), ("pack.threads", "64"), ("credential.useHttpPath", "true"), ("filter.lfsx.required", "true"),
             ("core.sparseCheckout", "true"), ("core.repositoryformatversion", "2"), ("extensions.refStorage", "reftable"),
         ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         for k in ["remote.origin.uploadpack", "remote.origin.receivepack", "core.fsmonitor", "core.sshCommand", "core.gitProxy", "core.alternateRefsCommand",
-                  "core.pager", "core.editor", "core.askPass", "sequence.editor", "filter.x.clean", "filter.x.smudge", "filter.x.process", "diff.external",
+                  "core.pager", "core.askPass", "sequence.editor", "filter.x.clean", "filter.x.smudge", "filter.x.process", "filter.lfs.other", "diff.external",
                   "diff.x.textconv", "diff.x.command", "merge.x.driver", "credential.helper", "uploadpack.packObjectsHook", "gpg.program",
                   "gpg.ssh.program", "pager.diff", "pager.log", "interactive.diffFilter", "sendemail.smtpserver"] {
             v.push((k.to_string(), if k.starts_with("remote.") { format!("{c}; git-upload-pack") } else { c.clone() }));
         }
-        v.push(("alias.diff".into(), format!("!{c}")));
-        v.push(("alias.x".into(), format!("!{c}")));
-        v.push(("core.hooksPath".into(), other.to_string()));
         v.push((format!("url.{other}.insteadOf"), "/".into()));
         v.push((format!("url.{other}.pushInsteadOf"), "/".into()));
         v.push(("include.path".into(), other.to_string()));
         v.push(("includeIf.gitdir:/.path".into(), other.to_string()));
         v.push(("includeIf.onbranch:main.path".into(), other.to_string()));
         v
+    }
+
+    /// What ordinary work writes into a clone's config, each with the
+    /// command (or the hooks folder) where it takes one: husky, git-lfs,
+    /// submodules, everyday preferences. Allowed: none of it is acted on by
+    /// the one git program this machine runs against the clone.
+    fn everyday(cmd: &str, hooks: &str) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = [
+            ("core.hooksPath", hooks), ("core.editor", cmd),
+            ("filter.lfs.clean", cmd), ("filter.lfs.smudge", cmd), ("filter.lfs.process", cmd), ("filter.lfs.required", "true"),
+            ("lfs.repositoryformatversion", "0"), ("lfs.url", "https://example.invalid/lfs"), ("lfs.https://example.invalid/lfs.access", "basic"),
+            ("submodule.active", "."), ("submodule.recurse", "true"), ("submodule.lib.url", "ext::sh -c 'x'"), ("submodule.lib.active", "true"),
+            ("submodule.lib.update", "!x"),
+            ("remote.origin.pushurl", "/nonexistent/elsewhere"), ("remote.origin.tagopt", "--tags"),
+            ("branch.main.description", "the main line"), ("branch.main.pushremote", "origin"),
+            ("push.autoSetupRemote", "true"), ("push.followTags", "true"), ("merge.conflictStyle", "zdiff3"),
+            ("rerere.enabled", "true"), ("rerere.autoUpdate", "true"), ("color.ui", "always"), ("color.diff.meta", "yellow"),
+            ("commit.template", "/nonexistent/template"), ("commit.gpgsign", "true"), ("fetch.prune", "true"),
+            ("rebase.autoStash", "true"), ("rebase.instructionFormat", "%s"), ("advice.detachedHead", "false"),
+        ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for a in ["x", "diff", "fetch", "upload-pack", "pack-objects", "config", "rev-parse"] {
+            v.push((format!("alias.{a}"), format!("!{cmd}")));
+        }
+        for (k, val) in v.iter_mut() {
+            if k == "submodule.lib.url" { *val = format!("ext::sh -c '{cmd}'"); }
+            if k == "submodule.lib.update" { *val = format!("!{cmd}"); }
+        }
+        v
+    }
+
+    /// Husky sets core.hooksPath on `npm install`; git-lfs and submodules
+    /// write their own settings. A clone with all of that, every command
+    /// and every hook writing a marker: Crowmark reads it as usual, and
+    /// nothing of it runs on this machine.
+    #[cfg(unix)]
+    #[test]
+    fn everyday_clone_settings_are_allowed_and_run_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        repo(&real);
+        let slot = d.path().join("slot");
+        clone_local(&real, &slot, Some("main")).unwrap();
+        let mirror = d.path().join("mirrors/slot.git");
+        let mark = d.path().join("ran");
+        let cmd = format!("touch {}", mark.display());
+        // A hooks folder with every hook git knows, as husky's `.husky/_`.
+        let hooks = slot.join(".husky/_");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for h in ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+                  "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update",
+                  "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
+                  "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change", "pre-upload-pack", "post-upload-pack"] {
+            let f = hooks.join(h);
+            std::fs::write(&f, format!("#!/bin/sh\n{cmd}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let set = everyday(&cmd, hooks.to_str().unwrap());
+        for (k, v) in &set {
+            set_config(&slot, k, v);
+            assert!(config_key_allowed(&k.split('.').enumerate().map(|(i, p)| if i == 0 { p.to_lowercase() } else { p.to_string() }).collect::<Vec<_>>().join("."), v)
+                || check_clone(&slot).is_ok(), "{k}");
+        }
+        // In a worktree's own config too (where `git lfs install --worktree` writes).
+        set_config(&slot, "extensions.worktreeConfig", "true");
+        std::fs::write(slot.join(".git/config.worktree"), format!("[core]\n\thooksPath = {}\n[filter \"lfs\"]\n\tprocess = {cmd}\n", hooks.display())).unwrap();
+        check_clone(&slot).unwrap();
+        sync_mirror(&mirror, &slot).unwrap();
+        assert_eq!(branch_sha(&mirror, "main").unwrap(), branch_sha(&real, "main").unwrap());
+        // The clone moves on (a commit made without the hooks, as this test
+        // isn't the sandbox): the copy follows, a base is delivered, a bundle made.
+        git(&slot, &["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+                     "commit", "-q", "--allow-empty", "-m", "more"]);
+        assert!(!mark.exists(), "the test's own commit ran a hook");
+        sync_mirror(&mirror, &slot).unwrap();
+        let head = std::fs::read_to_string(slot.join(".git/refs/heads/main")).unwrap();
+        assert_eq!(branch_sha(&mirror, "main").unwrap(), head.trim());
+        assert_eq!(clone_head_branch(&slot).unwrap(), "main");
+        fetch_base(&mirror, &real, "main", "refs/crowmark/base/main").unwrap();
+        assert!(!mark.exists(), "a program or hook named in the clone's everyday settings ran on this machine");
+    }
+
+    /// What the copy's fetch could act on stays refused, each by name.
+    #[test]
+    fn what_upload_pack_reads_stays_refused() {
+        for (k, v) in [("extensions.partialclone", "origin"), ("extensions.reftable", "true"), ("extensions.anything", "1"),
+                       ("remote.origin.uploadpack", "x"), ("remote.origin.receivepack", "x"), ("remote.origin.promisor", "true"),
+                       ("remote.origin.partialclonefilter", "blob:none"), ("remote.origin.vcs", "x"), ("remote.origin.proxy", "x"),
+                       ("url.x.insteadof", "/"), ("url.x.pushinsteadof", "/"), ("include.path", "x"), ("includeif.gitdir:/.path", "x"),
+                       ("uploadpack.packobjectshook", "x"), ("uploadpack.allowfilter", "true"), ("uploadpack.hiderefs", "refs/heads"),
+                       ("core.fsmonitor", "x"), ("core.sshcommand", "x"), ("core.gitproxy", "x"), ("core.alternaterefscommand", "x"), ("core.worktree", "/"),
+                       ("credential.helper", "x"), ("credential.https://x.helper", "x"), ("http.proxy", "x"), ("http.https://x.proxy", "x"),
+                       ("protocol.allow", "always"), ("protocol.ext.allow", "always"), ("transfer.hiderefs", "x"), ("pack.packsizelimit", "1"),
+                       ("filter.x.clean", "x"), ("filter.x.smudge", "x"), ("filter.x.process", "x"), ("filter.lfs.other", "x"), ("filter.LFS.clean", "x"),
+                       ("core.hookspath.x", "x"), ("hookspath", "x"), ("diff.external", "x"), ("core.pager", "x"), ("gpg.program", "x")] {
+            assert!(!config_key_allowed(k, v), "{k}");
+        }
+        for (k, v) in [("core.hookspath", ".husky/_"), ("core.hookspath", "/anywhere"), ("filter.lfs.process", "git-lfs filter-process"),
+                       ("lfs.repositoryformatversion", "0"), ("lfs.https://x/y.access", "basic"), ("submodule.a/b.url", "x"), ("submodule.recurse", "true"),
+                       ("commit.gpgsign", "true"), ("alias.co", "checkout"), ("color.diff.meta", "blue"), ("advice.detachedhead", "false")] {
+            assert!(config_key_allowed(k, v), "{k}");
+        }
     }
 
     fn set_config(repo: &Path, k: &str, v: &str) {

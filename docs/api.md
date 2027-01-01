@@ -710,8 +710,9 @@ are masked.
 - **409** the card has no workspace, or hasn't been planned yet.
 - **409** `this clone's git settings were changed in a way Crowmark won't
   run on your machine: <key>` (`info.clone_refused: true`): the crow's
-  clone has a git setting outside the few Crowmark expects, or its `.git`
-  isn't a plain folder. `detail` names it and how to reset it. Approve and
+  clone has a git setting outside the ones Crowmark allows (everyday ones,
+  like husky's `core.hooksPath`, git-lfs and submodules, are fine), or its
+  `.git` isn't a plain folder. `detail` names it and how to reset it. Approve and
   push answer the same way; a card being planned is `blocked` with it,
   a build stops (`needs_you`) with it.
 - **500** git failed.

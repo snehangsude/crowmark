@@ -22,7 +22,9 @@ const errors = [];
 const external = [];
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
 // 4xx answers are shown as toasts; a terminal whose session ended just before it connected is refused (409) and the pane says so.
-page.on('console', m => { if (m.type() === 'error' && !/status of (4\d\d|500)|Unexpected response code: 409/.test(m.text())) errors.push('console: ' + m.text()); });
+// The one script 'hostile plan' plants to see it refused (`window.__inline = 1`, by its hash); any other refusal is an error.
+const PLANTED = 'sha256-SlHSUXvpUrZZqHBPWfdJaR/1l5NR39l5yPTcF2NGT3I=';
+page.on('console', m => { if (m.type() === 'error' && !m.text().includes(PLANTED) && !/status of (4\d\d|500)|Unexpected response code: 409/.test(m.text())) errors.push('console: ' + m.text()); });
 page.on('request', r => { const u = new URL(r.url()); if (!['127.0.0.1', 'localhost'].includes(u.hostname) && u.protocol.startsWith('http')) external.push(r.url()); });
 page.on('dialog', d => d.accept());
 
@@ -250,6 +252,7 @@ await step('hostile plan', async () => {
     && await page.evaluate(() => { const d = document.querySelector('#discard'); return !!d && d.tagName === 'BUTTON' && !d.closest('.md'); }));
   await page.click('#models summary').catch(() => {});
   check('an id in the plan doesn\'t stand in for the budget input', await page.evaluate(() => { const e = document.querySelector('#b-turns'); return !e || e.tagName === 'INPUT'; }));
+  await page.click('#models summary').catch(() => {});  // closed again: the page remembers it from card to card
   const links = await readAll(md + ' a', as => as.map(a => ({ href: a.getAttribute('href'), target: a.target, rel: a.rel, text: a.textContent })));
   const docs = links.find(l => l.text === 'the docs');
   check('a markdown link opens in a new tab that can\'t reach back', docs && docs.href === 'https://example.com/docs' && docs.target === '_blank' && /noopener/.test(docs.rel) && /noreferrer/.test(docs.rel), JSON.stringify(links));

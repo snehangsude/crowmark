@@ -748,6 +748,7 @@ mod tests {
     /// command (or the hooks folder) where it takes one: husky, git-lfs,
     /// submodules, everyday preferences. Allowed: none of it is acted on by
     /// the one git program this machine runs against the clone.
+    #[cfg(unix)]
     fn everyday(cmd: &str, hooks: &str) -> Vec<(String, String)> {
         let mut v: Vec<(String, String)> = [
             ("core.hooksPath", hooks), ("core.editor", cmd),

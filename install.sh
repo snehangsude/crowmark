@@ -5,20 +5,28 @@
 #
 # Downloads the latest release (or CROWMARK_VERSION, e.g. v0.1.0), checks it
 # against the release's SHA256SUMS and puts `crowmark` in ~/.local/bin (or
-# CROWMARK_INSTALL_DIR). No sudo. CROWMARK_RELEASES_URL points it at another
-# copy of the releases (tests use a local one).
+# CROWMARK_INSTALL_DIR). No sudo. Over https only, redirects included.
+# CROWMARK_RELEASES_URL points it at another copy of the releases: https, or
+# http on this machine (127.0.0.1 / localhost: tests use a local one).
+#
+# SHA256SUMS comes from the same release as the binary: it shows the
+# download arrived whole, not who made it.
 
 set -eu
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'crowmark install: %s\n' "$*" >&2; exit 1; }
 
+# The one protocol downloads (and their redirects) may use: https, or http
+# when the releases URL is this machine's.
+PROTO=https
+
 # fetch URL FILE
 fetch() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https,http' -o "$2" "$1"
+        curl -fsSL --proto "=$PROTO" --proto-redir "=$PROTO" -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
+        if [ "$PROTO" = https ]; then wget -q --https-only -O "$2" "$1"; else wget -q -O "$2" "$1"; fi
     else
         die "needs curl or wget"
     fi
@@ -27,7 +35,9 @@ fetch() {
 # The tag GitHub's releases/latest redirects to.
 latest_tag() {
     if command -v curl >/dev/null 2>&1; then
-        url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$1/latest") || return 1
+        url=$(curl -fsSL --proto "=$PROTO" --proto-redir "=$PROTO" -o /dev/null -w '%{url_effective}' "$1/latest") || return 1
+    elif [ "$PROTO" = https ]; then
+        url=$(wget --https-only -S --spider "$1/latest" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r')
     else
         url=$(wget -S --spider "$1/latest" 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tail -n 1 | tr -d '\r')
     fi
@@ -89,6 +99,11 @@ platform_name() {
 
 main() {
     releases=${CROWMARK_RELEASES_URL:-https://github.com/snehangsude/crowmark/releases}
+    case "$releases" in
+        https://*) PROTO=https ;;
+        http://127.0.0.1:* | http://127.0.0.1/* | http://localhost:* | http://localhost/* | "http://[::1]:"*) PROTO=http ;;
+        *) die "CROWMARK_RELEASES_URL must be https:// (http:// only for 127.0.0.1 or localhost); got $releases" ;;
+    esac
     dir=${CROWMARK_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
     target=$(target_triple)
 
@@ -111,7 +126,8 @@ main() {
     name="crowmark-$tag-$target"
     asset="$name.tar.gz"
     tmp=$(mktemp -d 2>/dev/null || mktemp -d -t crowmark)
-    trap 'rm -rf "$tmp"' EXIT
+    new=
+    trap 'rm -rf "$tmp"; [ -z "$new" ] || rm -f "$new"' EXIT
     trap 'exit 130' INT TERM
 
     say "Downloading Crowmark $tag for $target"
@@ -136,10 +152,13 @@ main() {
     [ -f "$tmp/$name/crowmark" ] || die "$asset has no $name/crowmark"
 
     mkdir -p "$dir"
-    # Copy then rename: replaces a running crowmark safely.
-    cp "$tmp/$name/crowmark" "$dir/.crowmark.new"
-    chmod 755 "$dir/.crowmark.new"
-    mv -f "$dir/.crowmark.new" "$dir/crowmark"
+    # Copy then rename: replaces a running crowmark safely. Into a file of
+    # its own that mktemp makes (a name nobody can have put a link at).
+    new=$(mktemp "$dir/.crowmark.XXXXXXXX") || die "can't write in $dir"
+    cp "$tmp/$name/crowmark" "$new"
+    chmod 755 "$new"
+    mv -f "$new" "$dir/crowmark"
+    new=
     version=$("$dir/crowmark" --version 2>/dev/null) || die "installed $dir/crowmark, but it doesn't run on this machine"
     say "Installed $version to $dir/crowmark"
 

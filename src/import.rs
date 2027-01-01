@@ -40,12 +40,23 @@ pub fn read_source(p: &Path) -> Result<(PathBuf, SlotConfig), String> {
     }
     let mut cfg = SlotConfig::load_file(&src.join(SLOT_CONFIG_FILENAME))?;
     for p in &mut cfg.projects {
+        // The name becomes a folder in the crow (`crow-1/<name>`): one
+        // folder's name, so the clone can't land anywhere else.
+        if !valid_project_name(&p.name) {
+            return Err(format!("{}: project name {:?} can't be used (it names the clone's folder: letters, digits, - _ . only, up to 60, not starting with a dot)",
+                src.join(SLOT_CONFIG_FILENAME).display(), p.name));
+        }
         p.path = absolute(&src, &p.path);
         for s in &mut p.secrets {
             s.host = absolute(&src, &s.host);
         }
     }
     Ok((src, cfg))
+}
+
+/// A project name that is one folder's name: no separators, no `..`.
+pub fn valid_project_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 60 && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// What an import of a slot folder will make: its sandbox.toml with only the
@@ -169,7 +180,13 @@ pub fn write_project(root: &Path, src: &Path, cfg: &SlotConfig, skipped: &[Probl
     }
     // The redacted values (hooks read them; secrets may list it). Private to you, like the secrets.
     let (from, to) = (src.join(DEFAULT_REDACTED_ENV), root.join(DEFAULT_REDACTED_ENV));
-    if from.is_file() && std::fs::symlink_metadata(&to).is_err() {
+    // (The file itself: a link there could name any file of yours, and its
+    // content would be handed to hooks and agents.)
+    let plain = std::fs::symlink_metadata(&from).map(|m| m.is_file()).unwrap_or(false);
+    if !plain && std::fs::symlink_metadata(&from).is_ok() {
+        log(format!("skipped {} (a link, not a file)", from.display()));
+    }
+    if plain && std::fs::symlink_metadata(&to).is_err() {
         let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
         crate::private::write(&to, &bytes)?;
         log(format!("copied {} → {}", from.display(), to.display()));
@@ -177,8 +194,9 @@ pub fn write_project(root: &Path, src: &Path, cfg: &SlotConfig, skipped: &[Probl
     Ok(())
 }
 
-/// Copy a folder: files (a symlink to a file: its content), folders. Other
-/// symlinks are skipped, so the copy never reaches outside what it reads.
+/// Copy a folder: its files and folders. Symlinks are skipped (and said),
+/// whatever they point at: the copy holds only what is in the folder, never
+/// the content of a file somewhere else that a link in it names.
 fn copy_tree(from: &Path, to: &Path, log: &mut dyn FnMut(String)) -> Result<(), String> {
     std::fs::create_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut entries: Vec<_> = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.flatten().collect();
@@ -188,10 +206,10 @@ fn copy_tree(from: &Path, to: &Path, log: &mut dyn FnMut(String)) -> Result<(), 
         let ft = e.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
         if ft.is_dir() {
             copy_tree(&path, &dest, log)?;
-        } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+        } else if ft.is_file() {
             std::fs::copy(&path, &dest).map_err(|e| format!("copy {}: {e}", path.display()))?;
         } else {
-            log(format!("skipped {} (not a file or folder)", path.display()));
+            log(format!("skipped {} ({})", path.display(), if ft.is_symlink() { "a link" } else { "not a file or folder" }));
         }
     }
     Ok(())
@@ -344,7 +362,8 @@ mod tests {
         let back = SlotConfig::load(&root).unwrap();
         assert_eq!(back.projects, cfg.projects, "crow.toml holds the absolute paths");
         assert!(root.join("hooks/post-clone/01-mark.sh").is_file() && root.join("hooks/post-clone/lib/x.sh").is_file());
-        assert!(root.join("hooks/post-clone/_linked.sh").is_file(), "a link to a file: its content");
+        assert!(std::fs::symlink_metadata(root.join("hooks/post-clone/_linked.sh")).is_err(), "a link, even to a file in the folder, isn't copied");
+        assert!(log.iter().any(|l| l.contains("_linked.sh") && l.contains("a link")), "{log:?}");
         assert!(!root.join("hooks/post-clone/lib/root").exists(), "a link to a folder isn't followed");
         assert_eq!(std::fs::read_to_string(root.join(".env.agents")).unwrap(), "K=v\n", "the redacted values come along");
         {
@@ -353,6 +372,28 @@ mod tests {
         }
         let toml = std::fs::read_to_string(root.join(CONFIG_FILENAME)).unwrap();
         assert!(toml.contains("clone = \".env\"") && !toml.contains("slot ="), "written with Crowmark's key: {toml}");
+        // A slot folder whose .env.agents is a link to another file of
+        // yours: not read. A project named to land outside the crow: refused.
+        let tricky = d.path().join("tricky");
+        std::fs::create_dir_all(&tricky).unwrap();
+        std::fs::write(d.path().join("id_rsa"), "PRIVATE KEY\n").unwrap();
+        std::os::unix::fs::symlink(d.path().join("id_rsa"), tricky.join(".env.agents")).unwrap();
+        std::fs::write(tricky.join("sandbox.toml"), format!("prefix = 't'\n[[project]]\npath = '{}'\n", host.display())).unwrap();
+        let (tsrc, tcfg) = read_source(&tricky).unwrap();
+        let troot = d.path().join("projects/t");
+        let mut tlog = Vec::new();
+        write_project(&troot, &tsrc, &tcfg, &[], &mut |l| tlog.push(l)).unwrap();
+        assert!(std::fs::symlink_metadata(troot.join(".env.agents")).is_err() && tlog.iter().any(|l| l.contains(".env.agents") && l.contains("a link")), "{tlog:?}");
+        for name in ["../../escaped", "a/b", "..", ".hidden", "a\\b", "x y", ""] {
+            std::fs::write(tricky.join("sandbox.toml"), format!("prefix = 't'\n[[project]]\npath = '{}'\nname = {}\n", host.display(), toml::Value::String(name.into()))).unwrap();
+            if name.is_empty() {
+                assert!(read_source(&tricky).is_ok(), "no name: the repo folder's");
+            } else {
+                let e = read_source(&tricky).unwrap_err();
+                assert!(e.contains("can't be used"), "{name:?}: {e}");
+            }
+        }
+        assert!(valid_project_name("web-app_2.0") && !valid_project_name("../x") && !valid_project_name("a/b"));
         // Crow 1, as for a new project (the sandbox aside): clone, secrets, hooks.
         ops::clone_project(&root, 1, &back.projects[0], &mut |l| log.push(l)).unwrap();
         assert_eq!(std::fs::read_to_string(paths::crow_dir(&root, 1).join("web/.env")).unwrap(), "K=v\n");

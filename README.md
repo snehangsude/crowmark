@@ -42,6 +42,8 @@ The installers download the latest
 [release](https://github.com/snehangsude/crowmark/releases), check it
 against the release's `SHA256SUMS`, and put `crowmark` in `~/.local/bin`
 (Windows: `%LOCALAPPDATA%\Programs\crowmark`, added to your PATH).
+`SHA256SUMS` comes from the same release as the binary, over the same
+https: it shows the download arrived whole, not who built it.
 `CROWMARK_VERSION=<tag>` picks a release. **If the releases page is
 empty**, no version has been published yet and the installers stop with
 "couldn't find the latest release": build from source, or on Linux use

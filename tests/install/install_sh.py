@@ -169,7 +169,11 @@ def check(shell: str):
     assert r.returncode != 0 and "should look like v0.1.0" in r.stderr, r.stderr
     r = run(shell, home, CROWMARK_VERSION="v1/../x")
     assert r.returncode != 0 and "odd release tag" in r.stderr, r.stderr
-    assert not list(exe.parent.glob(".crowmark.new")), "no leftovers"
+    # Only https (or http on this machine): another http URL is refused before anything is fetched.
+    for url in ("http://example.invalid/releases", "ftp://example.invalid/r", "file:///tmp/r", "http://127.0.0.1.example.invalid/r"):
+        r = run(shell, home, CROWMARK_RELEASES_URL=url, CROWMARK_VERSION="v0.1.0")
+        assert r.returncode != 0 and "must be https://" in r.stderr, (url, r.stderr)
+    assert not [p for p in (exe.parent.iterdir() if exe.parent.exists() else []) if p.name.startswith(".crowmark")], "no leftovers (the copy has a name of its own, removed or renamed)"
 
 
 def main() -> int:

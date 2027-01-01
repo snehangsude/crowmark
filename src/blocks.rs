@@ -66,6 +66,11 @@ static HARD: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[\s;&|(`]|\$\()(?:(git
 static RULE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z][A-Za-z0-9_\-]{0,80}(?:\(([^()'\n\r]{1,180})\))?$"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9\-]*$"));
 
+/// Shells: a rule for one allows any command line.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "busybox", "eval", "source", "."];
+/// Programs that run the command that follows them (and the shells).
+const RUNNERS: &[&str] = &["env", "sudo", "doas", "su", "exec", "command", "nohup", "time", "timeout", "nice", "ionice", "xargs", "watch", "setsid", "stdbuf", "strace",
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "busybox", "eval", "source", "."];
 /// The commands the hard denies stand for (a rule covering any of them is refused).
 const HARD_CMDS: &[&str] = &["git push", "terraform", "tofu", "terragrunt"];
 pub const WHY_PUSH: &str = "Agents never push: Crowmark sends the branch when you click Send to my repo, after a credential scan.";
@@ -308,14 +313,33 @@ pub fn check_rule(rule: &str) -> Result<(), (String, Option<&'static str>)> {
         return Ok(());
     }
     let inner = c.get(1).map(|m| m.as_str()).unwrap_or("");
-    let p = inner.trim().trim_end_matches('*').trim_end_matches(':').trim();
-    let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+    let denied = |why| Err((format!("{rule} would allow what's always denied"), Some(why)));
+    // The pattern as the command it stands for: no quoting ("git" push),
+    // no path before a program (/usr/bin/git), one space between words.
+    let unquoted: String = inner.chars().filter(|c| !matches!(c, '"' | '\\')).collect();
+    let p = unquoted.trim().trim_end_matches('*').trim_end_matches(':').trim();
+    let words: Vec<&str> = p.split_whitespace().map(|w| if w.starts_with('/') || w.starts_with("./") || w.starts_with("~/") { w.rsplit('/').next().unwrap_or(w) } else { w }).collect();
+    let p = words.join(" ");
     if let Some(why) = hard_denied(&p) {
-        return Err((format!("{rule} would allow what's always denied"), Some(why)));
+        return denied(why);
+    }
+    // A wildcard anywhere but the end can stand for anything, the hard
+    // denies included ("* push", "*erraform*").
+    if p.contains('*') {
+        return denied(WHY_BROAD);
     }
     // A prefix of a hard deny covers it ("git", "terra", or all of Bash).
     if HARD_CMDS.iter().any(|h| h.starts_with(&p)) {
-        return Err((format!("{rule} would allow what's always denied"), Some(WHY_BROAD)));
+        return denied(WHY_BROAD);
+    }
+    // Programs that run whatever they're given: allowing one (or anything
+    // through one) allows every command.
+    if words.first().is_some_and(|w| RUNNERS.contains(w)) {
+        // A shell, or a wrapper with a shell or with no command after it.
+        let after: Vec<&str> = words[1..].iter().copied().filter(|w| !w.contains('=') && !w.starts_with('-')).collect();
+        if SHELLS.contains(&words[0]) || after.is_empty() || after.iter().any(|w| SHELLS.contains(w)) {
+            return denied(WHY_BROAD);
+        }
     }
     Ok(())
 }
@@ -740,6 +764,20 @@ mod tests {
         for (bad, why) in [("Bash(git push:*)", WHY_PUSH), ("Bash(git -C x push origin main)", WHY_PUSH), ("Bash(terraform apply:*)", WHY_TF), ("Bash(tofu:*)", WHY_TF),
                            ("Bash(cd infra && terragrunt plan:*)", WHY_TF), ("Bash", WHY_BROAD), ("Bash(*)", WHY_BROAD), ("Bash(git:*)", WHY_BROAD), ("Bash(git *)", WHY_BROAD), ("Bash(terra:*)", WHY_BROAD)] {
             assert_eq!(check_rule(bad).unwrap_err().1, Some(why), "{bad}");
+        }
+        // The same things said another way: a path, quotes, a wildcard
+        // that isn't at the end, a shell or a wrapper that runs anything.
+        for (bad, why) in [("Bash(/usr/bin/git push:*)", WHY_PUSH), ("Bash(\"git\" push:*)", WHY_PUSH), ("Bash(/usr/local/bin/terraform apply:*)", WHY_TF),
+                           ("Bash(./terraform:*)", WHY_TF), ("Bash(g\\it push:*)", WHY_PUSH), ("Bash(* push)", WHY_BROAD), ("Bash(*erraform*)", WHY_BROAD),
+                           ("Bash(g* push:*)", WHY_BROAD), ("Bash(*:*)", WHY_BROAD), ("Bash(sh:*)", WHY_BROAD), ("Bash(bash -c:*)", WHY_BROAD),
+                           ("Bash(/bin/sh -c:*)", WHY_BROAD), ("Bash(env:*)", WHY_BROAD), ("Bash(env FOO=1 bash:*)", WHY_BROAD), ("Bash(sudo:*)", WHY_BROAD),
+                           ("Bash(sudo -u root sh:*)", WHY_BROAD), ("Bash(xargs:*)", WHY_BROAD), ("Bash(eval:*)", WHY_BROAD), ("Bash(zsh:*)", WHY_BROAD),
+                           ("Bash(env git push:*)", WHY_PUSH), ("Bash(bash -c git push)", WHY_PUSH), ("Bash(timeout 60 tofu apply)", WHY_TF), ("Bash(nohup:*)", WHY_BROAD)] {
+            assert_eq!(check_rule(bad).unwrap_err().1, Some(why), "{bad}");
+        }
+        // A wrapper in front of one named command is that command.
+        for ok in ["Bash(env CI=1 npm test:*)", "Bash(sudo apt-get install:*)", "Bash(timeout 60 pytest:*)", "Bash(/usr/bin/make:*)", "Bash(npm run test:*)", "Bash(shellcheck:*)"] {
+            assert_eq!(check_rule(ok), Ok(()), "{ok}");
         }
         for junk in ["", "Bash(", "Bash(it's)", "a b", "Bash(x)\nWrite", "1abc", "Bash((x))"] {
             assert_eq!(check_rule(junk).unwrap_err().1, None, "{junk:?}");

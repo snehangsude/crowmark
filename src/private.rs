@@ -15,7 +15,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         o.mode(0o600).custom_flags(libc_nofollow());
     }
     let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    restrict(path);
+    restrict_open(&f);
     f.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -30,8 +30,25 @@ fn libc_nofollow() -> i32 {
     { 0 }
 }
 
-/// Make an existing file readable only by you.
+/// Make a file that is open readable only by you: on the file itself
+/// (fchmod), not by its name, which could be made to point elsewhere
+/// between the open and the change.
+pub fn restrict_open(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = f;
+}
+
+/// Make an existing file readable only by you. By name: for files in
+/// folders only you write (the data folder). Never through a symlink.
 pub fn restrict(path: &Path) {
+    if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -85,7 +102,7 @@ pub fn append(path: &Path) -> Result<std::fs::File, String> {
         o.mode(0o600).custom_flags(libc_nofollow());
     }
     let f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    restrict(path);
+    restrict_open(&f);
     Ok(f)
 }
 

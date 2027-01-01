@@ -229,6 +229,18 @@ impl App {
                 continue;
             }
             let run_id = runner::new_run_id("build");
+            // Is the card's conversation where this run would resume it?
+            // Looked up before the step is journaled as started, so that a
+            // started step has its run going at once (a cancel or a restart
+            // right after finds the run, not a gap before it).
+            let tree_dir = t.tree.as_deref().map(|tr| format!("trees/{}", crate::slot::paths::sanitize_ref(tr)));
+            let found = match (t.resume.is_none(), t.session_id.clone().filter(|s| crate::slot::sessions::plain_id(s)), tree_dir) {
+                (true, Some(sid), Some(dir)) => {
+                    let sb = sandbox.clone();
+                    Some(tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &sid, &dir)).await.unwrap_or_else(|e| Err(e.to_string())))
+                }
+                _ => None,
+            };
             let started = match &t.resume {
                 Some(phase) => json!({"phase": phase, "resumed": true, "mode": b.mode}),
                 None => json!({"phase": "build", "run_id": run_id, "mode": b.mode}),
@@ -239,7 +251,7 @@ impl App {
             let me = self.clone();
             tokio::spawn(async move {
                 let id = t.id.clone();
-                if let Err(e) = me.step_job(&t, &ws, &sandbox, &run_id, left).await {
+                if let Err(e) = me.step_job(&t, &ws, &sandbox, &run_id, left, found).await {
                     if me.active_phase(&id) {
                         let _ = me.record(Some(&id), "question.asked", "crowmark", json!({"source": "error", "kind": "error", "text": e}));
                     }
@@ -307,7 +319,10 @@ impl App {
 
     /// The build run and the questions it stopped on. Ok(true): go on to the checks.
     #[allow(clippy::too_many_arguments)]
-    async fn build_run(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, b: &Binding, tree: &str) -> Result<bool, String> {
+    /// `found`: whether the card's conversation is in this sandbox for this
+    /// worktree (`sessions::exists`, looked up by the scheduler).
+    #[allow(clippy::too_many_arguments)]
+    async fn build_run(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, b: &Binding, tree: &str, found: Option<Result<bool, String>>) -> Result<bool, String> {
         let (b, tree) = (b.clone(), tree.to_string());
         let auto = b.mode == "auto";
         let mut prompt = t.next_prompt.clone().unwrap_or_else(|| "Continue where you left off and finish the approved plan.".into());
@@ -315,9 +330,7 @@ impl App {
         // `claude -p --resume <id>` of a conversation it can't find exits 1
         // (another sandbox's, a removed worktree's): look first, as an
         // interactive session does, and start fresh with a brief if it's gone.
-        if let Some(sid) = t.session_id.as_ref().filter(|s| crate::slot::sessions::plain_id(s)) {
-            let (sb, id, dir) = (sandbox.to_string(), sid.clone(), format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)));
-            let found = tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id, &dir)).await.unwrap_or_else(|e| Err(e.to_string()));
+        if let (Some(sid), Some(found)) = (t.session_id.as_ref().filter(|s| crate::slot::sessions::plain_id(s)), found) {
             match found {
                 Ok(false) => {
                     let notice = format!("The card's earlier conversation ({sid}) wasn't found in {sandbox}: this build run starts a fresh one, briefed from the card.");
@@ -409,11 +422,11 @@ impl App {
     /// build → questions → terraform → checks → review, for one approved step.
     /// A step resumed after a restart (`t.resume`) skips the build run, and
     /// for "review" the checks too.
-    async fn step_job(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left) -> Result<(), String> {
+    async fn step_job(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, found: Option<Result<bool, String>>) -> Result<(), String> {
         let b = t.approval.clone().ok_or("approved without a binding")?;
         let tree = t.tree.clone().ok_or("no worktree")?;
         let auto = b.mode == "auto";
-        if t.resume.is_none() && !self.build_run(t, ws, sandbox, run_id, left, &b, &tree).await? {
+        if t.resume.is_none() && !self.build_run(t, ws, sandbox, run_id, left, &b, &tree, found).await? {
             return Ok(());
         }
         // Terraform is always manual, whoever runs it.

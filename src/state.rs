@@ -372,6 +372,11 @@ impl State {
                 }
             }
             "task.retried" => {
+                // Planned again as the card reads now (0.1.7 on).
+                if let Some(title) = s(d, "title") {
+                    t.title = title;
+                    t.body = s(d, "body").unwrap_or_default();
+                }
                 t.status = Status::Queued;
                 t.note = None;
                 t.current_run = None;
@@ -598,6 +603,22 @@ mod tests {
         fix.push(e(3, Some("a"), "build.continue", json!({"prompt": "fix", "fix": true})));
         let t = State::replay(&fix).tasks["a"].clone();
         assert_eq!((t.status, t.fix_attempts), (Status::Approved, 1));
+    }
+
+    #[test]
+    fn a_retry_plans_the_card_as_it_reads_now() {
+        let mut es = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "body": "old", "workspace": "w"})),
+            e(2, Some("a"), "task.finished", json!({"outcome": "failed"})),
+            e(3, Some("a"), "task.edited", json!({"title": "ignored", "body": "ended"})),
+            e(4, Some("a"), "task.retried", json!({"title": "A fixed", "body": "new"})),
+        ];
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.status, t.title.as_str(), t.body.as_str()), (Status::Queued, "A fixed", "new"));
+        // Journals from before 0.1.7 carry no text: the card's stays.
+        es[3] = e(4, Some("a"), "task.retried", json!({}));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.status, t.title.as_str(), t.body.as_str()), (Status::Queued, "A", "old"));
     }
 
     #[test]

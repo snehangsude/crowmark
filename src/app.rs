@@ -854,7 +854,13 @@ impl App {
             self.wake.notify_one();
             return Ok(());
         }
-        self.record_if(Some(id), vec![("task.retried", actor, json!({}))], |st| same_status(st, id, status))?;
+        // The card as it reads on the board now: it may have been fixed
+        // while it sat failed (an edit to an ended card isn't journaled).
+        let text = match self.board.task(id) {
+            Ok(Some(card)) => json!({"title": card.title, "body": card.body.unwrap_or_default()}),
+            _ => json!({}),
+        };
+        self.record_if(Some(id), vec![("task.retried", actor, text)], |st| same_status(st, id, status))?;
         // A failed card was moved off To do (Mark failed, or by you); put it
         // back, so its new plan can be approved (approve wants it in To do).
         if let Err(e) = self.board.move_task(id, "todo") {
@@ -1164,9 +1170,21 @@ pub struct ApproveRequest {
     pub plan_hash: String,
     pub base_sha: String,
     pub criteria_hash: String,
+    /// Exactly `manual`, `assisted` or `auto` (anything else is a malformed body: 422).
+    #[serde(deserialize_with = "one_mode")]
     pub mode: String,
     pub budget: Budget,
     pub models: Models,
+}
+
+fn one_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let m = <String as serde::Deserialize>::deserialize(d)?;
+    if matches!(m.as_str(), "manual" | "assisted" | "auto") {
+        Ok(m)
+    } else {
+        let shown: String = m.chars().take(40).collect();
+        Err(serde::de::Error::custom(format!("mode must be \"manual\", \"assisted\" or \"auto\" (lower case), not {shown:?}")))
+    }
 }
 
 fn validate_budget(b: &Budget) -> Result<(), ApiError> {

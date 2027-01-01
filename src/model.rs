@@ -206,12 +206,12 @@ pub fn effective_mode(requested: &str, cap: &str, plan: &Plan) -> (String, Vec<S
     (mode, why)
 }
 
-/// A check that can actually fail. `true`, `:`, `exit 0` and bare `echo`s don't count.
 /// A plausible Claude model id (`claude-…`, letters, digits, - and .).
 pub fn is_model_id(v: &str) -> bool {
     v.starts_with("claude-") && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
+/// A check that can actually fail. `true`, `:`, `exit 0` and bare `echo`s don't count.
 pub fn is_real_check(c: &str) -> bool {
     let c = c.trim();
     if c.is_empty() || c.len() > 2000 {
@@ -234,10 +234,18 @@ pub fn is_real_check(c: &str) -> bool {
     !segs.iter().all(|(_, s)| trivial(s))
 }
 
-/// One short line when a check looks like it relies on what it prints rather
-/// than its exit code (Crowmark only looks at the exit code). Shown next to
-/// the check on the approval card; it never blocks approval.
+/// Said next to a check auto mode won't count (`is_real_check`, the same
+/// function the auto gate uses).
+pub const NOT_REAL: &str = "This check can\u{2019}t fail (it always passes), so it doesn\u{2019}t count as a real check: auto needs one";
+
+/// One short line when a check isn't a real one (it can't fail), or looks
+/// like it relies on what it prints rather than its exit code (Crowmark only
+/// looks at the exit code). Shown next to the check on the approval card; it
+/// never blocks approval.
 pub fn check_warning(c: &str) -> Option<&'static str> {
+    if !is_real_check(c) {
+        return Some(NOT_REAL);
+    }
     let (cmd, comment) = split_comment(c);
     let comment = comment.map(|s| s.to_ascii_lowercase());
     let wants_nothing = comment.as_deref().is_some_and(|s| ["nothing", "no output", "no match", "empty", "no result", "0 match", "zero"].iter().any(|w| s.contains(w)));
@@ -471,8 +479,13 @@ mod tests {
         assert!(check_warning("ls dist # should list app.js").is_some());
         for ok in ["pytest -q", "! grep -q 'v0.3.1' README.md", "grep -q foo f", "grep -nq foo f", "grep --quiet foo f",
                    r#"test "$(grep -c 'X' f)" -eq 1"#, "[ \"$(grep -c X f)\" = 1 ]", "! grep -rn TODO src", "cargo test # unit tests",
-                   "grep -q '#' f", "echo 'a # should print' | wc -l"] {
+                   "grep -q '#' f", "echo 'a # should print' | grep -q a"] {
             assert_eq!(check_warning(ok), None, "{ok}");
+        }
+        // What the auto gate won't count is said too (one function decides both).
+        for unreal in ["true", "pytest || true", "pytest &", "echo ok", "echo 'a # should print' | wc -l", ""] {
+            assert!(!is_real_check(unreal), "{unreal}");
+            assert_eq!(check_warning(unreal), Some(NOT_REAL), "{unreal}");
         }
     }
 

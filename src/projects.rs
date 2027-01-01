@@ -294,6 +294,11 @@ impl App {
                 if root.join(paths::SLOT_CONFIG_FILENAME).exists() {
                     return Err(conflict(format!("{} is a folder of the slot tool: import it (Import from slot), or pick another name", root.display())));
                 }
+                // A folder Crowmark didn't make is never written into
+                // (whatever it is: a folder, a file, a link to somewhere).
+                if root.symlink_metadata().is_ok() {
+                    return Err(conflict(format!("{} already exists and Crowmark didn't make it: pick another name, or move it away", root.display())));
+                }
                 let (root2, repo2, name2) = (root.clone(), repo.clone(), name.clone());
                 let (lines, m) = make_project(root.clone(), move |l| {
                     std::fs::create_dir_all(&root2).map_err(|e| format!("{}: {e}", root2.display()))?;

@@ -69,11 +69,16 @@ pub fn parse_memory_gb(s: &str) -> Option<f64> {
 
 /// Admission limits for one sandbox of `total` GB.
 pub fn memory_for(total: f64) -> Memory {
-    let base = (total * 0.2).clamp(0.5, 2.0);
+    let mut base = (total * 0.2).clamp(0.5, 2.0);
     let per = 0.6;
-    let limit = (total * 0.85).max(base + per);
-    let max = (((limit - base) / per).floor() as usize).clamp(1, 8);
-    Memory { total_gb: total.max(limit), base_gb: base, per_session_gb: per, limit_gb: limit, max_sessions: max }
+    // Room for one session at least, but never a limit past the sandbox's
+    // real size (a 1 GB one): there the base estimate gives way instead.
+    let limit = (total * 0.85).max(base + per).min(total);
+    if base + per > limit {
+        base = (limit - per).max(0.0);
+    }
+    let max = (((limit - base) / per + 1e-9).floor() as usize).clamp(1, 8);
+    Memory { total_gb: total, base_gb: base, per_session_gb: per, limit_gb: limit, max_sessions: max }
 }
 
 /// Crow 1's workspace is `<name>`, crow N's `<name>-c<N>`.
@@ -190,6 +195,13 @@ mod tests {
         assert!(m.base_gb + m.per_session_gb <= m.limit_gb && m.limit_gb <= m.total_gb, "{m:?}");
         assert_eq!(m.max_sessions, 4);
         assert!(memory_for(1.0).max_sessions >= 1);
+        // The total is the size that was asked for, at both ends; one session always fits.
+        for gb in [1.0, 2.0, 64.0] {
+            let m = memory_for(gb);
+            assert_eq!(m.total_gb, gb);
+            assert!(m.limit_gb <= m.total_gb && m.base_gb + m.per_session_gb <= m.limit_gb + 1e-9, "{m:?}");
+            assert!(matches!(crate::admission::admit(&m, 0, 0), crate::admission::Admit::Yes { .. }), "{m:?}");
+        }
     }
 
     fn project_folder(prefix: &str, projects: &[&str]) -> tempfile::TempDir {

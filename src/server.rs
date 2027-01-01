@@ -152,7 +152,8 @@ async fn gate(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Response 
         method: req.method().as_str(),
         path: req.uri().path(),
         authorization: header_str(h, header::AUTHORIZATION),
-        actor_header: h.get("x-crowmark-actor").and_then(|v| v.to_str().ok()),
+        // A name that isn't text is a bad name (400), not no name.
+        actor_header: h.get("x-crowmark-actor").map(|v| v.to_str().unwrap_or("\u{fffd}")),
         cookie: cookie_value(h, SESSION_COOKIE),
         origin: header_str(h, header::ORIGIN),
         host: host_header(h),

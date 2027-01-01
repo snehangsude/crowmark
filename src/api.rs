@@ -254,13 +254,15 @@ async fn finish(State(ctx): State<Ctx>, Extension(who): Extension<Principal>, Pa
 struct FeedQuery {
     #[serde(default)]
     since: u64,
-    #[serde(default = "default_limit")]
-    limit: usize,
+    /// Signed, as `/api/events` reads it: 0 and negatives clamp to 1.
+    #[serde(default = "default_feed_limit")]
+    limit: i64,
 }
 fn default_limit() -> usize { 500 }
+fn default_feed_limit() -> i64 { 500 }
 
 async fn feed(State(ctx): State<Ctx>, Query(q): Query<FeedQuery>) -> Json<Value> {
-    let mut entries = ctx.app.journal.since(q.since, q.limit.clamp(1, 1000));
+    let mut entries = ctx.app.journal.since(q.since, q.limit.clamp(1, 1000) as usize);
     // Plans are big; the feed links to them instead.
     for e in &mut entries {
         if let Some(p) = e.data.get_mut("plan") {

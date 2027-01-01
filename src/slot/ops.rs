@@ -225,8 +225,13 @@ pub fn tree_changes(name: &str, base: &str, sh: Shell) -> Result<TreeChanges, St
         return Err("bad base".into());
     }
     let split = "printf '\\n\\001crowmark\\001\\n'";
+    // Files the session made and hasn't added are uncommitted work too: each
+    // as a new file. Read by the sandbox's git, inside the sandbox (never by
+    // this machine's); a link is shown as a link (its target's name), not
+    // followed. Bounded: an unignored build folder can't flood the answer.
+    let new = "{ git ls-files --others --exclude-standard -z | xargs -0 -r -n1 sh -c 'git diff --no-index --no-ext-diff --no-textconv --no-color -- /dev/null \"$0\"; :' | head -c 2000000 || :; }";
     let out = sh(&format!(
-        "cd {t} && git diff --no-ext-diff --no-textconv --no-color {b} -- && {split} && git diff --name-only {b} -- && git ls-files --others --exclude-standard && {split} && git status --porcelain",
+        "cd {t} && git diff --no-ext-diff --no-textconv --no-color {b} -- && {new} && {split} && git diff --name-only {b} -- && git ls-files --others --exclude-standard && {split} && git status --porcelain",
         t = q(&tree_rel(name)), b = q(base)))?;
     let parts: Vec<&str> = out.split("\n\u{1}crowmark\u{1}\n").collect();
     if parts.len() != 3 {
@@ -587,12 +592,24 @@ mod tests {
         assert!(repo(&root, 1, "web").join("c.txt").exists());
         assert!(pull(&root, &cfg, 1, "web", &sh).unwrap().contains("up to date"));
         // What the worktree holds, uncommitted work included.
-        std::fs::write(wt.join("new.txt"), "n").unwrap();
+        std::fs::write(wt.join("new.txt"), "brand new\n").unwrap();
         std::fs::write(wt.join("a.txt"), "changed").unwrap();
         let c = tree_changes("sy-1", &base, &sh).unwrap();
         assert_eq!(c.files, vec!["a.txt", "new.txt"]);
         assert_eq!(c.dirty, 2);
         assert!(c.diff.contains("+changed"));
+        assert!(c.diff.contains("+++ b/new.txt") && c.diff.contains("+brand new"), "a file not added yet is shown too: {}", c.diff);
+        // A new link is shown as a link, never read through.
+        #[cfg(unix)]
+        {
+            let outside = d.path().join("outside-secret.txt");
+            std::fs::write(&outside, "not-in-the-worktree\n").unwrap();
+            std::os::unix::fs::symlink(&outside, wt.join("-link")).unwrap();
+            let c = tree_changes("sy-1", &base, &sh).unwrap();
+            assert!(c.files.contains(&"-link".to_string()) && c.diff.contains("new file mode 120000"), "{}", c.diff);
+            assert!(!c.diff.contains("not-in-the-worktree"), "{}", c.diff);
+            std::fs::remove_file(wt.join("-link")).unwrap();
+        }
         testutil::git(&wt, &["add", "-A"]);
         testutil::git(&wt, &["-c", "user.email=t@e.invalid", "-c", "user.name=t", "commit", "-qm", "work"]);
         assert_eq!(tree_changes("sy-1", &base, &sh).unwrap().dirty, 0);

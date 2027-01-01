@@ -84,7 +84,8 @@ SERVER: subprocess.Popen | None = None
 SERVER_ENV: dict = {}
 CREATED: list[str] = []
 SEQ = [0]
-VERSION = "0.1.6"     # README/CONTRIBUTING: `crowmark --version` comes from Cargo.toml
+# README/CONTRIBUTING: `crowmark --version` comes from Cargo.toml (read there, so a release doesn't edit this file)
+VERSION = re.search(r'^version = "([^"]+)"', (SY / "Cargo.toml").read_text(), re.M).group(1)
 
 
 class Bail(Exception):

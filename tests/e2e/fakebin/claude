@@ -40,7 +40,8 @@ Conversations: like Claude Code, every run writes ${CLAUDE_CONFIG_DIR:-$HOME/.cl
   worktree of this repository that still exists, not in other folders or sandboxes (else
   "No conversation found with session ID: <id>", exit 1) and prints "resumed conversation <id>"; with
   `--fork-session` it copies it to a new id (`--session-id`, or a random one) as "cli"
-  and prints "forked as <new id>".
+  and prints "forked as <new id>". Headless too: `-p --resume <id>` of a conversation that
+  isn't there prints that message (with stream-json also an error result) and exits 1.
   `--session-id <id>` alone starts that conversation. $FAKE_SBX_STATE/claude_exit_now,
   if it exists, holds a line an interactive claude prints before exiting 1 at once.
 Interactive (no -p, in a session terminal): logs to starts.log, echoes stdin lines,
@@ -65,10 +66,6 @@ Command line: like Claude Code, `--version` prints "<version> (Claude Code)", `-
 All of the above is checked against the real `claude` by tests/fakes/claude_contract.py:
   change this file and that script together (see CONTRIBUTING.md).
 Not like Claude Code (known; claude_contract.py lists the ones it checks as "known"):
-  - `-p --resume <id>` of a conversation that isn't there (never existed, another
-    folder, another sandbox) just runs. Claude Code prints "No conversation found with
-    session ID: <id>" (and with stream-json an error result) and exits 1; so does the
-    fake with FAKE_CLAUDE_STRICT=1. Scenarios that fail with it set rely on the leniency.
   - headless conversation ids are `sess-<run>`, not UUIDs
   - without -p it is interactive even when stdout isn't a terminal (Claude Code prints
     and exits then)
@@ -86,8 +83,6 @@ argv = sys.argv[1:]
 scene = json.loads(Path(os.environ["FAKE_SCENE"]).read_text()) if os.environ.get("FAKE_SCENE") else {}
 
 
-# $FAKE_CLAUDE_STRICT=1: no leniency Claude Code doesn't have (see the docstring).
-STRICT = os.environ.get("FAKE_CLAUDE_STRICT") == "1"
 VERSION = "2.1.358"  # the Claude Code this fake was last checked against
 # Every option the fake takes (all real ones), and what follows it.
 OPTIONS = {"-p": "", "--print": "", "--output-format": "<format>", "--verbose": "", "-c": "", "--continue": "",
@@ -153,9 +148,13 @@ def out(o):
 
 
 def run_id():
-    """The pidfile the inner command wrote holds our pid or our parent's (timeout).
-    Old pidfiles stay in /tmp (it's shared by every test run here, unlike a real
-    sandbox's), and pids get reused: of the files that match, ours is the newest."""
+    """The run this is, from the pidfile Crowmark's inner command names in
+    $CROWMARK_PIDFILE (/tmp/crowmark-run-<id>.pid). Without it (started by
+    hand): the pidfile that holds our pid or our parent's (timeout), the
+    newest if several do."""
+    named = os.path.basename(os.environ.get("CROWMARK_PIDFILE", ""))
+    if named.startswith("crowmark-run-") and named.endswith(".pid"):
+        return named[len("crowmark-run-"):-len(".pid")]
     best = None
     for f in glob.glob("/tmp/crowmark-run-*.pid"):
         try:
@@ -373,7 +372,7 @@ if "-p" not in argv:
         time.sleep(120)
     sys.exit(0)
 
-if STRICT and "--resume" in argv[:-1] and find_convo(argv[argv.index("--resume") + 1]) is None:
+if "--resume" in argv[:-1] and find_convo(argv[argv.index("--resume") + 1]) is None:
     gone = argv[argv.index("--resume") + 1]
     if "stream-json" in argv:
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0, "session_id": gone, "total_cost_usd": 0,

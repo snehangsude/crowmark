@@ -507,6 +507,9 @@ impl App {
             let me = self.clone();
             tokio::spawn(async move {
                 let id = t.id.clone();
+                // In the sandbox that was just picked for it (and journaled):
+                // `t` was read before that, and names none, or an older one.
+                let t = Task { sandbox: Some(sandbox.clone()), ..t };
                 if let Err(e) = me.plan_job(&t, &run_id).await {
                     let _ = me.record(Some(&id), "plan.failed", "crowmark", json!({"run_id": run_id, "error": e}));
                 }

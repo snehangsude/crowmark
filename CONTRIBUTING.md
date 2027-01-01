@@ -67,10 +67,9 @@ It runs the same offline checks against both and lists every behaviour where
 they differ; `skipped: no claude` means there is no real `claude` on PATH.
 It isn't part of CI (there's no `claude` there): run it by hand for such a
 change, and after a new Claude Code release. If the real one changed, see
-what Crowmark relies on before you update `EXPECTED` and the fake. The
-differences it reports as "known" are leniencies the suites still lean on
-(`FAKE_CLAUDE_STRICT=1 python3 tests/e2e/modes_e2e.py` shows where): don't
-add to them.
+what Crowmark relies on before you update `EXPECTED` and the fake. The fake
+has no lenient mode: the suites run it as the script checks it. A difference
+it reports as "known" (there are none now) is a debt: don't add one.
 
 ## Releases
 

@@ -105,6 +105,30 @@ pub fn headless_brief(t: &Task, b: &Binding) -> String {
     p
 }
 
+/// The first prompt of a build run that can't resume the card's
+/// conversation (it isn't in this sandbox): the build brief, the plan the
+/// lost conversation held, what happened last, and then what this run was
+/// going to be told (`next`).
+pub fn fresh_brief(t: &Task, b: &Binding, next: &str) -> String {
+    let brief = headless_brief(t, b);
+    let mut p = String::from("Crowmark couldn't find this card's earlier Claude Code conversation in this sandbox, so this is a fresh one. Catch up from the plan below and the worktree (git log, git status) before you change anything.\n\n");
+    p.push_str(&brief);
+    if let Some(plan) = &t.plan {
+        p.push_str("\n# Approved plan\n");
+        p.push_str(&plan.text);
+        p.push('\n');
+    }
+    if let Some(passed) = t.checks.as_ref().and_then(|c| c.get("passed")).and_then(|v| v.as_bool()) {
+        p.push_str(&format!("\nThe last time the checks ran, they {}.\n", if passed { "passed" } else { "failed" }));
+    }
+    if next.trim() != brief.trim() && !next.trim().is_empty() {
+        p.push_str("\n# What to do now\n");
+        p.push_str(next);
+        p.push('\n');
+    }
+    p
+}
+
 /// What a builder is told about checks that failed (each one's command, exit and output).
 fn failed_checks_prompt(failing: &[String]) -> String {
     format!("These checks failed (a check passes only when it exits 0). Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))
@@ -286,10 +310,27 @@ impl App {
     async fn build_run(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, b: &Binding, tree: &str) -> Result<bool, String> {
         let (b, tree) = (b.clone(), tree.to_string());
         let auto = b.mode == "auto";
-        let prompt = t.next_prompt.clone().unwrap_or_else(|| "Continue where you left off and finish the approved plan.".into());
+        let mut prompt = t.next_prompt.clone().unwrap_or_else(|| "Continue where you left off and finish the approved plan.".into());
         let mut args = Vec::new();
-        if let Some(sid) = &t.session_id {
-            args.extend(["--resume".to_string(), sid.clone()]);
+        // `claude -p --resume <id>` of a conversation it can't find exits 1
+        // (another sandbox's, a removed worktree's): look first, as an
+        // interactive session does, and start fresh with a brief if it's gone.
+        if let Some(sid) = t.session_id.as_ref().filter(|s| crate::slot::sessions::plain_id(s)) {
+            let (sb, id, dir) = (sandbox.to_string(), sid.clone(), format!("trees/{}", crate::slot::paths::sanitize_ref(&tree)));
+            let found = tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id, &dir)).await.unwrap_or_else(|e| Err(e.to_string()));
+            match found {
+                Ok(false) => {
+                    let notice = format!("The card's earlier conversation ({sid}) wasn't found in {sandbox}: this build run starts a fresh one, briefed from the card.");
+                    self.record(Some(&t.id), "session.fresh", "crowmark", json!({"session_missing": sid, "sandbox": sandbox, "run_id": run_id, "notice": notice}))?;
+                    prompt = fresh_brief(t, &b, &prompt);
+                }
+                Ok(true) => args.extend(["--resume".to_string(), sid.clone()]),
+                // Can't tell: resume anyway (the run says so if it isn't there).
+                Err(e) => {
+                    self.record(Some(&t.id), "session.check_failed", "crowmark", json!({"session": sid, "error": e}))?;
+                    args.extend(["--resume".to_string(), sid.clone()]);
+                }
+            }
         }
         args.extend(["--model".into(), b.models.build.clone(), "--permission-mode".into(), "acceptEdits".into(),
                      "--allowedTools".into(), BUILD_TOOLS.into()]);

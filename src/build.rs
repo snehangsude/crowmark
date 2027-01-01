@@ -151,15 +151,16 @@ impl App {
             Start::New => (t.plan_session.clone(), true),
             _ => card_conversation(t),
         };
-        let conv = self.conversation(t, &sandbox, source, headless).await;
+        let conv = self.conversation(t, &sandbox, &tree, source, headless).await;
         let mut claude = conv.args();
         claude.extend(["--model".into(), binding.models.build.clone()]);
         // Agents don't push; Crowmark does (Push branch), after a credential scan.
         claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
+        // (After `--`: --disallowedTools takes every argument up to the next option.)
         if start == Start::New {
-            claude.push(build_prompt(t, &binding, conv.resume.is_some()));
+            crate::slot::sessions::push_prompt(&mut claude, build_prompt(t, &binding, conv.resume.is_some()));
         } else if conv.resume.is_none() {
-            claude.push(recovery_prompt(t, conv.missing.is_some()));
+            crate::slot::sessions::push_prompt(&mut claude, recovery_prompt(t, conv.missing.is_some()));
         }
         let notice = conv.notice();
         let (resume, fork, new_id, missing) = (conv.resume.clone(), conv.fork, conv.new_id.clone(), conv.missing.clone());
@@ -201,12 +202,15 @@ impl App {
         Ok(true)
     }
 
-    /// Look for `source` in the sandbox and decide the conversation (see [`Conversation`]).
-    pub(crate) async fn conversation(&self, t: &Task, sandbox: &str, source: Option<String>, fork_it: bool) -> Conversation {
+    /// Look for `source` where a session in the card's worktree `tree` would
+    /// find it, in the sandbox, and decide the conversation (see [`Conversation`]).
+    pub(crate) async fn conversation(&self, t: &Task, sandbox: &str, tree: &str, source: Option<String>, fork_it: bool) -> Conversation {
+        // Only an id is ever resumed (older journals may hold what a run printed).
+        let source = source.filter(|s| crate::slot::sessions::plain_id(s));
         let mut found = None;
         if let Some(s) = &source {
-            let (sb, id) = (sandbox.to_string(), s.clone());
-            match tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            let (sb, id, dir) = (sandbox.to_string(), s.clone(), format!("trees/{}", crate::slot::paths::sanitize_ref(tree)));
+            match tokio::task::spawn_blocking(move || crate::slot::sessions::exists(&sb, &id, &dir)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(f) => found = Some(f),
                 // Can't tell: resume anyway (Claude Code says so if it isn't there).
                 Err(e) => { let _ = self.record(Some(&t.id), "session.check_failed", "crowmark", json!({"session": s, "error": e})); }
@@ -241,7 +245,7 @@ impl App {
         };
         let in_use = t.status == Status::Building;
         let (source, headless) = card_conversation(&t);
-        let conv = self.conversation(&t, &sandbox, source, headless || in_use).await;
+        let conv = self.conversation(&t, &sandbox, &tree, source, headless || in_use).await;
         let mut claude = conv.args();
         if let Some(b) = &t.approval {
             claude.extend(["--model".into(), b.models.build.clone()]);
@@ -249,7 +253,7 @@ impl App {
         // Agents don't push; Crowmark does.
         claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
         if conv.resume.is_none() {
-            claude.push(recovery_prompt(&t, conv.missing.is_some()));
+            crate::slot::sessions::push_prompt(&mut claude, recovery_prompt(&t, conv.missing.is_some()));
         }
         let adopted = conv.new_id.is_some() && !in_use;
         self.record(Some(id), "session.terminal", "you", json!({

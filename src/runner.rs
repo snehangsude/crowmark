@@ -179,7 +179,9 @@ pub async fn run(spec: RunSpec<'_>, mut on_event: impl FnMut(&Value)) -> Result<
         exit_code: r.exit_code.unwrap_or(-1),
         timed_out: r.timed_out,
         cancelled: r.cancelled,
-        session_id: r.session_id,
+        // What the run says its conversation is: kept only if it's an id
+        // (it ends up after `--resume` on a command line).
+        session_id: r.session_id.filter(|s| crate::slot::sessions::plain_id(s)),
         result_text: result.get("result").and_then(Value::as_str).map(str::to_string),
         cost_usd: result.get("total_cost_usd").and_then(Value::as_f64),
         num_turns: result.get("num_turns").and_then(Value::as_u64),

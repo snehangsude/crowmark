@@ -37,11 +37,10 @@ What it checks (EXPECTED holds what Claude Code 2.1.358 did):
   - a prompt after `--disallowedTools` (variadic) is taken as one of its
     values; after `--` or a single-value option it is the prompt
 
-The fake is run with FAKE_CLAUDE_STRICT=1. The suites run it without, and
-there it is knowingly more lenient than Claude Code in the checks named in
-KNOWN: those are run a second time without it and reported as "known", with
-why. A known difference is a debt: something in the product or the tests
-still leans on the leniency.
+The suites run the fake exactly as it is checked here: it has no lenient
+mode. KNOWN (empty now) is for a difference that has to stay for a while:
+it's reported as "known", with why. A known difference is a debt: something
+in the product or the tests leans on the fake being wrong.
 
 Exit status: 0 same (or skipped), 1 the fake differs from the real one or the
 real one from EXPECTED. To add a check: a function decorated with @check that
@@ -139,13 +138,10 @@ EXPECTED = {
 }
 
 
-# Where the fake, as the suites run it (no FAKE_CLAUDE_STRICT), is knowingly
-# not like Claude Code, and why it's still so.
-KNOWN = {
-    "-p --resume <unknown id>": "headless runs resume plans made in another sandbox, and some scenarios resume conversations that "
-                                "aren't on disk: with the real message and exit 1 those builds fail (FAKE_CLAUDE_STRICT=1 shows which)",
-    "-p stream-json --resume <unknown id>": "the same",
-}
+# Where the fake is knowingly not like Claude Code, and why it's still so
+# (check name → why). None: headless `--resume` of a conversation that isn't
+# there used to just run in the fake; Crowmark now looks before it resumes.
+KNOWN = {}
 
 
 class Unchecked(Exception):
@@ -693,7 +689,7 @@ def main():
         print(f"  {'DIFF' if bad else 'same'}  {name}\n          real: {r}" + "".join(f"\n          {x}" for x in bad))
     known = [n for n, _ in CHECKS if n in KNOWN and n not in unchecked]
     if known:
-        print("\nThe fake as the suites run it (without FAKE_CLAUDE_STRICT=1):")
+        print("\nKnown differences:")
     for name, f in observe(Bin(a.fake, True, strict=False), known).items():
         if f == real_got[name]:
             differs.append(name)

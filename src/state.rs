@@ -22,7 +22,7 @@ pub enum Status {
     /// start by themselves; else mark it done or failed, or reopen it.
     Ended,
     /// Stopped for you (a question, failing checks, review notes,
-    /// terraform, or the budget ran out). Doesn't hold a session.
+    /// or the budget ran out). Doesn't hold a session.
     NeedsYou,
     /// Built, checked and reviewed; waiting for your sign-off.
     Ready,
@@ -87,8 +87,10 @@ pub struct Task {
     pub session_run: Option<String>,
     pub build_sessions: u32,
     /// The last thing that built was a session you drove (no headless build
-    /// run since). Terraform is only sent from such a card.
+    /// run since): auto mode starts no fix run on it by itself.
     pub driven: bool,
+    /// Ready, and the branch changes terraform files.
+    pub terraform: bool,
     /// The session you drove ended normally: its checks and review are to
     /// run (once there's room, and new cards aren't paused or held).
     pub check_next: bool,
@@ -258,6 +260,7 @@ impl State {
                     session_run: None,
                     build_sessions: 0,
                     driven: false,
+                    terraform: false,
                     check_next: false,
                     check_run: None,
                     exit_status: None,
@@ -487,7 +490,13 @@ impl State {
                 t.pane = None;
                 t.phase = None;
                 t.current_run = None;
-                t.question = Some(d.clone());
+                let mut q = d.clone();
+                // Before 0.1.8 a build that changed terraform files stopped
+                // here, before its checks: those are next when you carry on.
+                if s(d, "source").as_deref() == Some("terraform") && q.get("then").is_none() {
+                    q["then"] = "checks".into();
+                }
+                t.question = Some(q);
             }
             "budget.extended" => {
                 t.extra_budget.turns += d.get("turns").and_then(Value::as_u64).unwrap_or(0);
@@ -520,6 +529,7 @@ impl State {
             "branch.pushed" => t.pushed = Some(d.clone()),
             "task.ready" => {
                 t.status = Status::Ready;
+                t.terraform = d.get("terraform").and_then(Value::as_bool).unwrap_or(false);
                 t.phase = None;
                 t.question = None;
             }
@@ -528,7 +538,7 @@ impl State {
                 // The dead pane is kept (remain-on-exit) so its last screen can still be read.
                 t.exit_status = d.get("exit_status").and_then(Value::as_i64);
                 t.note = s(d, "reason");
-                // (A journal from before 0.1.9 has no `check_next`: those
+                // (A journal from before 0.1.8 has no `check_next`: those
                 // sessions stay ended.)
                 t.check_next = d.get("check_next").and_then(Value::as_bool).unwrap_or(false);
                 // Taking over ended with the session: the steps after it run on.
@@ -928,6 +938,25 @@ mod tests {
         assert!(t.status == Status::Approved && t.next_is_headless() && t.driven);
         let t = with(&[ended, step, ("question.asked", json!({"source": "checks"})), ("build.continue", json!({"prompt": "fix"})), ("step.started", json!({"phase": "build", "run_id": "b"}))]);
         assert!(!t.driven && t.had_session());
+    }
+
+    /// Journals from before 0.1.8: a build that changed terraform files
+    /// stopped before its checks. Carrying on runs those.
+    #[test]
+    fn old_terraform_stops_have_a_way_on() {
+        let mut es = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})),
+            e(2, Some("a"), "task.approved", json!({"digest": "d", "brief": null, "binding": {}})),
+            e(3, Some("a"), "step.started", json!({"phase": "build", "run_id": "b"})),
+            e(4, Some("a"), "question.asked", json!({"source": "terraform", "kind": "product", "text": "t", "files": ["infra/main.tf"]})),
+        ];
+        let t = State::replay(&es).tasks["a"].clone();
+        assert_eq!((t.status, t.question.as_ref().unwrap()["then"].as_str()), (Status::NeedsYou, Some("checks")));
+        es.push(e(5, Some("a"), "step.resumed", json!({"phase": "checks", "reason": "you carried on"})));
+        let t = State::replay(&es).tasks["a"].clone();
+        assert!(t.status == Status::Approved && t.next_is_headless() && t.resume.as_deref() == Some("checks") && t.question.is_none());
+        es.push(e(6, Some("a"), "task.ready", json!({"head": "h", "terraform": true})));
+        assert!(State::replay(&es).tasks["a"].terraform);
     }
 
     #[test]

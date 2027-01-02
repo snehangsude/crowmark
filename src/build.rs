@@ -561,10 +561,7 @@ impl App {
         // (For the right error to the right request; the same checks are
         // made again in the step that journals it.)
         const FROM: &[Status] = &[Status::Ended, Status::NeedsYou, Status::Ready];
-        let t = self.task_in(id, FROM)?;
-        if let Some(why) = finish_refused(&t, outcome) {
-            return Err(ApiError::Conflict(why.into(), json!({})));
-        }
+        self.task_in(id, FROM)?;
         self.finish_from(id, outcome, note, actor, move_card, Some(FROM)).await
     }
 
@@ -585,9 +582,6 @@ impl App {
             if let Some(from) = from {
                 if !from.contains(&now.status) {
                     return Err(ApiError::Conflict(format!("task is {}: it moved on meanwhile, look again", format!("{:?}", now.status).to_lowercase()), json!({})));
-                }
-                if let Some(why) = finish_refused(&now, outcome) {
-                    return Err(ApiError::Conflict(why.into(), json!({})));
                 }
             }
             t = Some(now);
@@ -645,13 +639,6 @@ impl App {
 /// May a session of yours be opened again from where the card is (nothing running)?
 fn reopens_from(t: &Task) -> bool {
     matches!(t.status, Status::Ended | Status::NeedsYou | Status::Ready) && t.had_session()
-}
-
-/// Why a card can't be marked `outcome` as it is, if so.
-fn finish_refused(t: &Task, outcome: &str) -> Option<&'static str> {
-    let terraform = t.question.as_ref().and_then(|q| q.get("source")).and_then(|v| v.as_str()) == Some("terraform");
-    (outcome == "done" && t.status == Status::NeedsYou && terraform)
-        .then_some("terraform changes need a manual session before they can be marked done: take over first")
 }
 
 /// Why a session couldn't be opened, as an API error: what you can fix

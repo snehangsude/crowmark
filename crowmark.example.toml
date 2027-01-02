@@ -29,7 +29,7 @@ dollars = 0.25                   # cap per look
 id = "personal"
 root = "/home/me/crowmark/personal"   # project folder with crow.toml, or the file itself
 crow = 1                         # which crow (crow-1/, sandboxes crow-<prefix>-1-<n>); default 1
-mode_cap = "auto"                # highest mode allowed; terraform always drops to manual
+mode_cap = "auto"                # highest mode allowed
 # base_ref = "main"              # default: the project's branch in crow.toml, else the clone's
 memory = { total_gb = 4.0, base_gb = 0.8, per_session_gb = 0.6, limit_gb = 3.4, max_sessions = 4 }   # per sandbox
 max_sandboxes = 1                # 1–8: when every agent sandbox is full, make the next one, up to this many

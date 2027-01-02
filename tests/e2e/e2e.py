@@ -480,15 +480,13 @@ def main():
         status_is(tid, "blocked")
 
     @scenario
-    def terraform_forces_manual():
+    def terraform_plans_go_in_any_mode():
         tid = new_card("[tf] Resize the bucket", PROJECT)
         to_todo(tid)
         t = status_is(tid, "awaiting_approval")
         assert t["proposal"]["terraform"] is True
-        assert all(m["effective"] == "manual" for m in t["proposal"]["modes"])
-        assert t["proposal"]["binding"]["mode"] == "manual"
-        code, body = S("POST", f"/api/cm/tasks/{tid}/approve", approve_body(t, mode="assisted"))
-        assert code == 409 and "terraform" in " ".join(body["info"]["why"]), body
+        assert "terraform" not in " ".join(t["proposal"]["why"]), t["proposal"]["why"]
+        assert all(m["effective"] == m["requested"] for m in t["proposal"]["modes"] if m["requested"] != "auto"), t["proposal"]["modes"]
         assert S("POST", f"/api/cm/tasks/{tid}/approve", approve_body(t, mode="manual"))[0] == 200
         t = status_is(tid, "building")
         wait_for(lambda: session_procs(t["tree"]), "session running")

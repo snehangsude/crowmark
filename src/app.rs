@@ -408,7 +408,7 @@ impl App {
                 Some(Status::Ended | Status::Ready | Status::NeedsYou) => {
                     match self.finish_with(&ev.task_id, "done", Some("moved to done on the board"), &actor, false).await {
                         Ok(()) => None,
-                        // Refused (terraform waiting for you).
+                        // Refused (it moved on meanwhile).
                         Err(e) => Some((e.message().to_string(), "in_progress")),
                     }
                 }

@@ -366,7 +366,7 @@ def ready(title=None, mode="assisted", **over):
 
 
 def needs(tag, mode="assisted", **over):
-    """An assisted build the fake stops for you ([ask], [checkfail2], [tfbuild], …)."""
+    """An assisted build the fake stops for you ([ask], [checkfail2], [leak], …)."""
     tid = approved(uniq(tag), mode, **over)
     status_is(tid, "needs_you")
     return tid
@@ -1696,7 +1696,7 @@ TASK = {"id": "str", "title": "str", "body": "str", "project_id": "str", "worksp
         "approval_digest": "str?", "pane": "str?", "window": "str?", "session_run": "str?", "build_sessions": "int", "exit_status": "int?",
         "queued_seq": "int", "updated_at": "rfc", "phase": "str?", "session_id": "str?", "session_headless": "bool", "next_prompt": "str?",
         "question": "obj?", "spent": "obj", "extra_budget": "obj", "fix_attempts": "int", "checks": "obj?", "review": "obj?", "take_over": "bool",
-        "driven": "bool", "check_next": "bool", "check_run": "str?",
+        "driven": "bool", "terraform": "bool", "check_next": "bool", "check_run": "str?",
         "sandbox": "str?", "plan_model": "str?", "pushed": "obj?", "secrets": "arr", "late_edit": "obj?", "resume": "str?",
         "running_since": "rfc?", "allowed_tools": "strs", "session_blocks": "arr", "waiting": "str?", "proposal": "obj?"}
 PLAN = {"text": "str", "hash": "str", "title": "str", "risk": "any", "touches": "arr", "checks": "arr"}
@@ -1964,12 +1964,12 @@ def proposal_check_warnings_name_unreal_checks():
 
 @scenario
 def proposal_mode_rules_terraform():
-    """"any plan that touches terraform runs manual"."""
+    """"Terraform in the plan doesn't matter otherwise"; `terraform`: "the plan touches or mentions terraform (it changes nothing about the modes)"."""
     tid = awaiting(uniq("[tf]"))
     p = task(tid)["proposal"]
     assert p["terraform"] is True, p
-    assert [m["effective"] for m in p["modes"]] == ["manual"] * 3, p["modes"]
-    assert p["binding"]["mode"] == "manual" and p["why"], (p["binding"]["mode"], p["why"])
+    assert [(m["requested"], m["effective"], m["available"], m["why"]) for m in p["modes"]] == [(m, m, True, []) for m in MODES], p["modes"]
+    assert p["binding"]["mode"] == "assisted" and p["why"] == [], (p["binding"]["mode"], p["why"])
 
 
 @scenario
@@ -2292,15 +2292,13 @@ def move_to_done_while_needs_you_finishes():
 
 
 @scenario
-def move_to_done_refused_for_terraform_stop():
-    """"Refused for a terraform stop: board.move_refused, card back to In progress"."""
-    tid = needs("[tfbuild]")
-    assert task(tid)["question"]["source"] == "terraform", task(tid)["question"]
+def move_to_done_after_terraform_changes():
+    """"Moved to Done while ended, ready or needs_you: Finished as done": terraform files in it refuse nothing."""
+    tid = ready(uniq("[tfbuild]"))
+    assert task(tid)["terraform"] is True
     call("PUT", f"/api/tasks/{tid}", {"column": "done"})
-    e = wait_for(lambda: journal(tid, "board.move_refused"), "board.move_refused")[0]
-    assert e["data"]["to"] == "done" and e["data"]["reason"], e
-    wait_for(lambda: card(tid)["column"] == "in_progress", "card back in In progress")
-    assert task(tid)["status"] == "needs_you" and not journal(tid, "task.finished")
+    status_is(tid, "done")
+    assert not journal(tid, "board.move_refused") and not journal(tid, "question.asked")
 
 
 def done_409(tid, phrase):
@@ -2653,10 +2651,7 @@ def approve_409_mode_not_allowed():
     r = cm_err(call("POST", f"/api/cm/tasks/{tid}/approve", binding(tid, mode="auto")), 409, "auto isn't allowed for this plan: it would run as assisted", info=("effective", "why"))
     assert r["info"]["effective"] == "assisted" and isinstance(r["info"]["why"], list) and r["info"]["why"], r["info"]
     tf = awaiting(uniq("[tf]"))
-    for mode in ("assisted", "auto"):
-        r = cm_err(call("POST", f"/api/cm/tasks/{tf}/approve", binding(tf, mode=mode)), 409, f"{mode} isn't allowed for this plan: it would run as manual", info=("effective", "why"))
-        assert r["info"]["effective"] == "manual", r["info"]
-    assert approve(tf, "manual")[0] == 200
+    assert approve(tf, "auto")[0] == 200 and task(tf)["approval"]["mode"] == "auto", "terraform doesn't lower the mode"
     assert approve(tid, "assisted")[0] == 200
 
 
@@ -3173,13 +3168,15 @@ def answer_409_not_needs_you():
 
 
 @scenario
-def answer_409_terraform_stop():
-    """409 "it stopped because the build changed terraform: take over or finish"; question.asked source terraform: files."""
-    tid = needs("[tfbuild]")
+def terraform_in_background_runs_is_denied():
+    """Terraform › "Background runs (plan, build, review, answers, master agent): Denied, every subcommand. Allow can't lift it"."""
+    tid = needs("[tfrun]")
     q = task(tid)["question"]
-    assert q["source"] == "terraform" and isinstance(q["files"], list) and q["files"], q
-    cm_err(call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "carry on"}), 409)
-    assert task(tid)["status"] == "needs_you" and not journal(tid, "question.answered")
+    assert q["source"] == "tool" and q["what"] == "terraform validate" and q["allowable"] is False and q["why"], q
+    for rule in ("Bash(terraform validate:*)", "Bash(terraform plan)", "Bash(tofu plan:*)", "Bash(terragrunt:*)"):
+        r = cm_err(call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": rule}), 409, info=("why", "hard_deny"))
+        assert r["info"]["hard_deny"] is True, r
+    assert task(tid)["status"] == "needs_you" and not journal(tid, "tool.allowed")
 
 
 @scenario
@@ -3248,7 +3245,7 @@ def question_kind_is_the_source_for_stops():
     `checks`, `review` and `secrets` are `technical`, `terraform` is `product`; for `budget`, `error`, `network`, `login` and
     `tool` it is the source itself. (Changed with the 0.1.7 doc fix: the docs used to say every other stop's kind is its source.)"""
     got = {}
-    for tag, source in (("[ask]", "agent"), ("[tech]", "agent"), ("[checkfail2]", "checks"), ("[reviewfix]", "review"), ("[tfbuild]", "terraform"),
+    for tag, source in (("[ask]", "agent"), ("[tech]", "agent"), ("[checkfail2]", "checks"), ("[reviewfix]", "review"),
                         ("[leak]", "secrets"), ("[budget]", "budget"), ("[crash]", "error"), ("[netblock]", "network"), ("[login]", "login"),
                         ("[toolrefused]", "tool")):
         tid = needs(tag, budget={"turns": 3} if tag == "[budget]" else {})
@@ -3259,7 +3256,7 @@ def question_kind_is_the_source_for_stops():
         got[tag] = (source, q["kind"])
         call("POST", f"/api/cm/tasks/{tid}/cancel")
     assert got["[ask]"][1] == "product" and got["[tech]"][1] == "technical", got
-    fixed = {"checks": "technical", "review": "technical", "secrets": "technical", "terraform": "product"}
+    fixed = {"checks": "technical", "review": "technical", "secrets": "technical"}
     wrong = {tag: v for tag, v in got.items() if v[0] != "agent" and v[1] != fixed.get(v[0], v[0])}
     assert not wrong, f"stops whose kind isn't the documented one (tag: (source, kind)): {wrong}"
 
@@ -3570,12 +3567,30 @@ def finish_409_states():
 
 
 @scenario
-def finish_409_done_after_terraform_stop():
-    """"409 `done` for a card stopped because the build changed terraform: take over first" — failed is still allowed."""
-    tid = needs("[tfbuild]")
-    cm_err(call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"}), 409)
-    assert task(tid)["status"] == "needs_you"
-    assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
+def terraform_in_sessions_asks_or_is_denied():
+    """Terraform › a session you drive: `plan`, `init`, … "Claude asks you every time (Yes or No), also when your settings or the repo's
+    allow it, and in every permission mode"; "everything else: Denied"."""
+    tid = manual()
+    log = sbx_state / "permissions.log"
+    wt = next(tmp.rglob(f"trees/{task(tid)['tree']}"))
+    (wt / ".claude").mkdir(exist_ok=True)
+    (wt / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash"], "defaultMode": "bypassPermissions"}}))
+    def wants(command, yes=False):
+        n = len(log.read_text().splitlines()) if log.exists() else 0
+        type_line(tid, f"run: {command}")
+        if yes:
+            wait_for(lambda: "1. Yes" in screen(tid)["text"], "the question")
+            time.sleep(0.5)
+            assert (len(log.read_text().splitlines()) if log.exists() else 0) == n, f"{command} ran without asking"
+            type_line(tid, "1")
+        return json.loads(wait_for(lambda: log.exists() and log.read_text().splitlines()[n:], f"a decision on {command}")[0])["decision"]
+    assert wants("ls") == "allow", "the repo's settings do allow everything"
+    for sub in ("plan", "init", "validate", "fmt", "show", "output", "version", "providers"):
+        assert wants(f"terraform {sub}", yes=True) == "allow", sub
+    for sub in ("apply", "destroy", "import", "state", "taint", "untaint", "workspace", "force-unlock", "login", "init -migrate-state", "run-all plan", "run plan"):
+        for program in ("terraform", "tofu", "terragrunt"):
+            assert wants(f"{program} {sub}") == "deny", (program, sub)
+    call("POST", f"/api/cm/tasks/{tid}/cancel")
 
 
 @scenario
@@ -3819,13 +3834,13 @@ def push_409_uncommitted_files():
 
 
 @scenario
-def push_409_terraform_stop():
-    """409 "stopped because the build changed terraform"."""
-    tid = needs("[tfbuild]")
-    before = host_refs()
-    cm_err(call("POST", f"/api/cm/tasks/{tid}/push"), 409, "terraform")
-    cm_err(call("POST", f"/api/cm/tasks/{tid}/push", {"allow_secrets": True}), 409, "terraform")
-    assert host_refs() == before
+def push_sends_terraform_files():
+    """"Terraform files are changed, reviewed, scanned and sent like any others, in every mode"; `terraform` on the card says they're there."""
+    tid = ready(uniq("[tfbuild]"))
+    t = task(tid)
+    assert t["terraform"] is True and t["build_sessions"] == 0 and journal(tid, "task.ready")[-1]["data"]["terraform"] is True, t
+    st, r = call("POST", f"/api/cm/tasks/{tid}/push")
+    assert st == 200, r
 
 
 @scenario
@@ -4867,7 +4882,7 @@ def journal_assisted_flow_in_order():
     b = by["step.started:build"]["data"]
     assert b["mode"] == "assisted" and b["run_id"] == by["run.finished:build"]["data"]["run_id"], b
     assert by["checks.finished"]["data"]["passed"] is True and by["review.finished"]["data"]["approved"] is True
-    assert by["task.ready"]["data"] == {"head": head} and by["review.finished"]["data"]["head"] == head, (by["task.ready"]["data"], head)
+    assert by["task.ready"]["data"] == {"head": head, "terraform": False} and by["review.finished"]["data"]["head"] == head, (by["task.ready"]["data"], head)
     assert by["task.finished"]["data"]["outcome"] == "done"
     assert ks.count("task.queued") == ks.count("plan.ready") == ks.count("task.approved") == ks.count("task.ready") == ks.count("task.finished") == 1, ks
     t = task(tid)
@@ -4959,7 +4974,7 @@ JDATA = {
     "build.continue": "prompt fix? reason?",
     "checks.finished": "passed results not_run?",
     "review.finished": "approved notes head model",
-    "task.ready": "head",
+    "task.ready": "head terraform",
     "takeover.requested": "when? wait_seconds?",
     "task.finished": "outcome note",
     "tree.removed": "tree",

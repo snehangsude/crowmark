@@ -412,10 +412,6 @@ impl App {
         }
         let ws = t.workspace.as_deref().and_then(|w| self.workspace(w)).ok_or_else(|| conflict("this card has no workspace"))?;
         let (Some(branch), Some(project)) = (t.tree.clone(), t.slot_project.clone()) else { return Err(conflict("nothing to push")) };
-        // Stopped because the build changed terraform: that needs you in a manual session first.
-        if t.status == Status::NeedsYou && t.question.as_ref().and_then(|q| q.get("source")).and_then(|v| v.as_str()) == Some("terraform") {
-            return Err(conflict("the build changed terraform: take over (manual) and finish it there before pushing"));
-        }
         let base = t.diff_base.clone().or(t.base_sha.clone()).ok_or_else(|| conflict("nothing to push"))?;
         // Uncommitted work isn't sent: say so rather than push half of it.
         if runner::tree_path(&ws, &branch).is_dir() {
@@ -442,15 +438,6 @@ impl App {
             Ok(p) => p,
             Err(e) => { ops::drop_staged(&host, &branch); return Err(conflict(format!("push failed: can't read the branch's history: {}", match e { ApiError::Internal(m) => m, e => format!("{e:?}") }))); }
         };
-        // Terraform only goes out after a session you drove (manual, or taken
-        // over), wherever on the branch it is: commits planted on it before
-        // planning or after the build's own checks count too. A background
-        // build since that session means another look by you.
-        let tf: Vec<&String> = files.iter().filter(|f| crate::auto::is_terraform_path(f)).collect();
-        if !tf.is_empty() && !t.driven {
-            ops::drop_staged(&host, &branch);
-            return Err(ApiError::Conflict("the branch changes terraform files: take over (manual) and check them there before pushing".into(), json!({"files": tf})));
-        }
         if patch.trim().is_empty() {
             // Nothing new for your repo: fine if it already has this branch's
             // work (pushing again), else there's nothing to push.

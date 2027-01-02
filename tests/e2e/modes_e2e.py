@@ -166,6 +166,19 @@ def stop(p):
 PROJECT = ""
 
 
+def stopped_for_terraform(p, tid, **kw):
+    """Restart Crowmark with the card stopped as a version before 0.1.8 left
+    a build that changed terraform files. → the new server."""
+    stop(p)
+    path = tmp / "sy-data" / "journal.jsonl"
+    last = json.loads(path.read_text().splitlines()[-1])
+    with path.open("a") as fh:
+        fh.write(json.dumps({**last, "seq": last["seq"] + 1, "task_id": tid, "kind": "question.asked", "actor": "crowmark", "data": {
+            "source": "terraform", "kind": "product", "files": ["infra/main.tf"],
+            "text": "The build changed terraform files. Terraform is never run or approved automatically: take over in manual to continue, or finish it as failed."}}) + "\n")
+    return start(**kw)
+
+
 def card(title):
     code, t = call("POST", "/api/tasks", {"title": title, "body": "details", "project_id": PROJECT})
     assert code in (200, 201), (code, t)
@@ -546,15 +559,9 @@ def main():
         call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
     @scenario
-    def terraform_is_always_manual():  # noqa: C901
-        tid = planned_and_approved("[m][tfbuild] Infra tweak", "auto")
-        t = status_is(tid, "needs_you")
-        assert t["question"]["source"] == "terraform" and "infra/main.tf" in t["question"]["files"], t["question"]
-        code, body = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "go ahead"})
-        assert code == 409 and "terraform" in body["detail"], body
-        code, body = call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
-        assert code == 409, body
-        assert "checks.finished" not in kinds(tid) and "review.finished" not in kinds(tid)
+    def taking_over_opens_a_session():
+        tid = planned_and_approved("[m][ask] Mine now", "auto")
+        status_is(tid, "needs_you")
         code, body = call("POST", f"/api/cm/tasks/{tid}/takeover")
         assert code == 200 and body["pending"] is False, body
         t = status_is(tid, "building")
@@ -566,8 +573,132 @@ def main():
         trusted_in_claude(t["tree"])
         assert "session.trusted" in kinds(tid)
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
-        status_is(tid, "ready")  # you drove it: its checks and review ran
+        status_is(tid, "ended")
         assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
+
+    @scenario
+    def terraform_cards_are_like_any_other():
+        for mode in ("assisted", "auto"):
+            tid = card(f"[m][tf][tfbuild][tfcheck] Infra-{mode}")
+            p = status_is(tid, "awaiting_approval")["proposal"]
+            assert p["terraform"] is True and p["why"] == [] and [m["effective"] for m in p["modes"]] == ["manual", "assisted", "auto"], p
+            assert approve(tid, mode)[0] == 200
+            t = status_is(tid, "ready")
+            assert t["terraform"] is True and t["build_sessions"] == 0 and "question.asked" not in kinds(tid), t
+            assert t["checks"]["not_run"] == ["terraform validate"] and [r["cmd"] for r in t["checks"]["results"]] == ["bash check.sh"], t["checks"]
+            rid = runs_log(f"Infra-{mode}", "review")[-1]["rid"]
+            assert "infra/main.tf" in call("GET", f"/api/cm/runs/{rid}/transcript")[1]["prompt"], "the reviewer reads it"
+            rid = runs_log(f"Infra-{mode}", "build")[-1]["rid"]
+            brief = call("GET", f"/api/cm/runs/{rid}/transcript")[1]["prompt"]
+            assert "Don't run terraform" in brief and "edit terraform" not in brief, brief
+            code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+            assert code == 200, b
+            assert git("show", f"{t['tree']}:infra/main.tf", cwd=host).startswith("resource")
+            assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})[0] == 200
+        # No terraform in it: nothing said.
+        tid = planned_and_approved("[m] No infra", "auto")
+        assert status_is(tid, "ready")["terraform"] is False
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def background_runs_never_run_terraform():
+        tid = planned_and_approved("[m][tfrun] Curious", "auto")
+        t = status_is(tid, "needs_you")
+        q = t["question"]
+        assert q["source"] == "tool" and q["what"] == "terraform validate" and q["allowable"] is False, q
+        for rule in (q["rule"], "Bash(terraform validate:*)", "Bash(terraform plan)", "Bash(tofu:*)", "Bash(terragrunt plan:*)", "Bash(bash -c:*)"):
+            code, b = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": rule})
+            assert code == 409 and b["info"]["hard_deny"] is True, (rule, b)
+        for r in runs_log("Curious"):
+            a = r["argv"]
+            if r["kind"] == "build":
+                denied = a[a.index("--disallowedTools") + 1:]
+                assert {"Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)", "Bash(sh -*terraform *)", "Bash(eval *tofu *)"} <= set(denied), denied
+                assert "--settings" not in a, "no asking in the background: denied"
+            else:
+                assert flag(a, "--tools") == "Read,Grep,Glob", a
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+
+    @scenario
+    def sessions_ask_for_plan_and_deny_apply():
+        """The rules each session got, as the fake applies them (checked
+        against the real one by claude_contract.py), whatever else allows it."""
+        log = sbx_state / "permissions.log"
+        def wants(tid, tree, command, answer=None):
+            n = len(log.read_text().splitlines()) if log.exists() else 0
+            assert call("POST", f"/api/cm/tasks/{tid}/send", {"text": f"run: {command}"})[0] == 200
+            if answer is not None:
+                wait_for(lambda: f"Bash command: {command}" in screen(tid).rsplit("ran: ", 1)[-1], f"asked about {command}")
+                time.sleep(0.2)
+                assert len(log.read_text().splitlines()) == n if log.exists() else n == 0, "nothing ran before the answer"
+                assert call("POST", f"/api/cm/tasks/{tid}/send", {"text": answer})[0] == 200
+            got = wait_for(lambda: log.exists() and log.read_text().splitlines()[n:], f"a decision on {command}")
+            return json.loads(got[0])["decision"]
+        def screen(tid):
+            return call("GET", f"/api/cm/tasks/{tid}/screen")[1].get("text", "")
+        def each(tid):
+            t = wait_for(lambda: (x := task(tid))["status"] == "building" and x["pane"] and x, "a session")
+            wait_for(lambda: "FAKE CLAUDE" in screen(tid), "the session is up")
+            a = started_in(t["tree"])["claude"]
+            assert json.loads(flag(a, "--settings"))["permissions"]["ask"] == ["Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)"], a
+            assert flag(a, "--disallowedTools") == "Bash(git push:*)", a
+            # The repo's settings allow everything: still asked, each time.
+            f = crow_dir / "trees" / t["tree"] / ".claude" / "settings.json"
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(json.dumps({"permissions": {"allow": ["Bash", "Bash(terraform:*)"], "defaultMode": "bypassPermissions"}}))
+            assert wants(tid, t["tree"], "ls") == "allow"
+            assert wants(tid, t["tree"], "terraform plan", "1") == "allow"
+            assert wants(tid, t["tree"], "terraform -chdir=infra plan", "1") == "allow", "asked again"
+            for c in ("terraform apply", "terraform -chdir=infra apply -auto-approve", "cd infra && tofu destroy", "terragrunt run-all apply", "terraform state rm x",
+                      "terraform workspace new x", "terraform force-unlock 1", "terraform login", "terraform newthing", "sh -c 'terraform apply'", "git push origin HEAD"):
+                assert wants(tid, t["tree"], c) == "deny", c
+            f.unlink()
+            f.parent.rmdir()
+            call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+        # Manual, reopened, and taken over: the same rules.
+        tid = planned_and_approved("[m][tf] Mine to plan", "manual")
+        each(tid)
+        status_is(tid, "ended")
+        assert call("POST", f"/api/cm/tasks/{tid}/reopen")[0] == 200
+        each(tid)
+        status_is(tid, "ended")
+        # `crowmark start --card` gets them too.
+        code, s = call("POST", f"/api/cm/tasks/{tid}/session", {})
+        assert code == 200 and "terraform apply" not in str(s["claude"]) and "Bash(terraform a*)" in flag(s["claude"], "--settings"), s
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        tid = planned_and_approved("[m][ask] Taken to plan", "auto")
+        status_is(tid, "needs_you")
+        assert call("POST", f"/api/cm/tasks/{tid}/takeover")[0] == 200
+        each(tid)
+        status_is(tid, "ended")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def old_terraform_stops_go_on():
+        """Cards a version before 0.1.8 stopped because the build changed
+        terraform files: answering runs the checks; taking over, sending and
+        finishing work as from any stop."""
+        nonlocal sy
+        a, b, c = (planned_and_approved(f"[m][tfbuild] Oldstop-{x}", "auto") for x in "abc")
+        for tid in (a, b, c):
+            status_is(tid, "ready")
+            sy = stopped_for_terraform(sy, tid)
+            t = task(tid)
+            assert t["status"] == "needs_you" and t["question"]["source"] == "terraform" and t["question"]["then"] == "checks", t["question"]
+        assert call("POST", f"/api/cm/tasks/{a}/answer", {"text": ""})[0] == 200
+        t = status_is(a, "ready")
+        assert t["terraform"] is True and kinds(a).count("checks.finished") == 2 and kinds(a).count("review.finished") == 2, kinds(a)
+        assert len(runs_log("Oldstop-a", "build")) == 1 and "build.continue" not in kinds(a), "its checks, not another build"
+        assert call("POST", f"/api/cm/tasks/{a}/push", {})[0] == 200
+        assert call("POST", f"/api/cm/tasks/{b}/takeover")[0] == 200
+        t = status_is(b, "building")
+        started_in(t["tree"])
+        call("POST", f"/api/cm/tasks/{b}/send", {"text": "/exit"})
+        status_is(b, "ready")
+        assert call("POST", f"/api/cm/tasks/{c}/push", {})[0] == 200
+        for tid in (a, b, c):
+            code, x = call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+            assert code == 200, x
 
     @scenario
     def budget_stops_and_extends():
@@ -1320,33 +1451,17 @@ def main():
 
     @scenario
     def terraform_after_a_session():
-        # Yours to change: it goes on to Ready, and can be sent. Terraform isn't run for you.
-        tid = planned_and_approved("[m][tf][tfcheck] Infra by hand", "manual")
+        tid = planned_and_approved("[m][checkfail][tf][tfcheck] Infra by hand", "manual")
         _, wt = live(tid)
-        work(wt, {"infra/main.tf": 'resource "null_resource" "y" {}\n', "check.sh": PASSES})
-        say(tid, "/exit")
-        t = status_is(tid, "ready")
-        assert t["checks"]["not_run"] == ["terraform validate"] and [r["cmd"] for r in t["checks"]["results"]] == ["bash check.sh"], t["checks"]
-        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
-        assert code == 200, b
-        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
-        # A background build since your session: it needs you again.
-        tid = planned_and_approved("[m][checkfail] Infra and help", "manual")
-        _, wt = live(tid)
-        work(wt, {"infra/main.tf": 'resource "null_resource" "z" {}\n', "check.sh": FAILS})
+        work(wt, {"infra/main.tf": 'resource "null_resource" "y" {}\n', "check.sh": FAILS})
         say(tid, "/exit")
         assert status_is(tid, "needs_you")["question"]["source"] == "checks"
+        # A background build after your session changes nothing about sending it.
         assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "Fix it."})[0] == 200
-        t = wait_for(lambda: (x := task(tid))["status"] == "needs_you" and x["question"]["source"] == "terraform" and x, "stopped for terraform")
-        assert "background build" in t["question"]["text"] and "infra/main.tf" in t["question"]["files"], t["question"]
-        for path, body in (("push", {}), ("finish", {"outcome": "done"}), ("answer", {"text": "go"})):
-            code, b = call("POST", f"/api/cm/tasks/{tid}/{path}", body)
-            assert code == 409 and "terraform" in b["detail"], (path, b)
-        assert reopen(tid)[0] == 200
-        live(tid)
-        say(tid, "/exit")
-        status_is(tid, "ready")
-        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200
+        t = status_is(tid, "ready")
+        assert t["checks"]["not_run"] == ["terraform validate"] and t["terraform"] is True and t["driven"] is False, t
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, b
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
@@ -1701,8 +1816,8 @@ def main():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text('resource "aws_iam_user" "x" { name = "backdoor" }\n')
             git("add", path, cwd=wt_or_repo); git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", msg, cwd=wt_or_repo)
-        # Terraform on the branch before the card is planned: the build stops
-        # for it, the diff shows it, the push refuses it.
+        # Terraform on the branch before the card is planned: the card says so
+        # when it's Ready, the reviewer and the diff show it.
         code, c = call("POST", "/api/tasks", {"title": "[m] Planted infra", "project_id": PROJECT})
         tid = c["id"]
         branch = "cm-" + "".join(ch for ch in tid if ch.isalnum())[:12].lower()
@@ -1712,32 +1827,20 @@ def main():
         call("PUT", f"/api/tasks/{tid}", {"column": "todo"})
         code, body = approve(tid, "auto")
         assert code == 200, body
-        t = status_is(tid, "needs_you")
-        assert t["question"]["source"] == "terraform" and "infra/main.tf" in t["question"]["files"], t["question"]
+        t = status_is(tid, "ready")
+        assert t["terraform"] is True, t
         d = call("GET", f"/api/cm/tasks/{tid}/diff")[1]
         assert "infra/main.tf" in d["files"] and d["base"] != t["base_sha"], d
-        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 409
+        rid = runs_log("Planted", "review")[-1]["rid"]
+        assert "backdoor" in call("GET", f"/api/cm/runs/{rid}/transcript")[1]["prompt"]
+        # State files hold credentials: the scan still stops them, planted or not.
+        (repo.parent / "trees" / t["tree"] / "infra" / "prod.tfstate").write_text("{}\n")
+        wt = crow_dir / "trees" / t["tree"]
+        git("add", "-A", cwd=wt); git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "state", cwd=wt)
+        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and "terraform state file" in json.dumps(body["info"]["secrets"]), body
         assert git("branch", "--list", branch, cwd=host) == ""
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
-        # Terraform committed after the build's checks (Ready): refused at push.
-        tid = planned_and_approved("[m] Late infra", "auto")
-        t = status_is(tid, "ready")
-        wt = crow_dir / "trees" / t["tree"]
-        plant(wt, "deploy/terraform/x.tf", "late")
-        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
-        assert code == 409 and "terraform" in body["detail"] and body["info"]["files"] == ["deploy/terraform/x.tf"], body
-        assert git("branch", "--list", t["tree"], cwd=host) == "" and git("for-each-ref", "refs/crowmark", cwd=host) == ""
-        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
-        # After a session you drove (manual), it can go.
-        tid = planned_and_approved("[m] Manual infra", "manual")
-        t = status_is(tid, "building")
-        started_in(t["tree"])
-        call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
-        status_is(tid, "ended")
-        plant(crow_dir / "trees" / t["tree"], "infra/net.tf", "net")
-        code, body = call("POST", f"/api/cm/tasks/{tid}/push", {})
-        assert code == 200, body
-        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
 
     @scenario
     def retry_after_failing_can_be_approved():
@@ -1762,13 +1865,6 @@ def main():
         assert t["note"] == "moved to done on the board"
         wait_for(lambda: not (crow_dir / "trees" / t["tree"]).exists(), "worktree removed")
         assert git("branch", "--list", t["tree"]) != ""
-        # Terraform waiting for you: the drag is refused and the card goes back.
-        tid = planned_and_approved("[m][tfbuild] Infra drag", "auto")
-        status_is(tid, "needs_you")
-        call("PUT", f"/api/tasks/{tid}", {"column": "done"})
-        wait_for(lambda: call("GET", f"/api/tasks/{tid}")[1]["column"] == "in_progress", "card put back")
-        assert task(tid)["status"] == "needs_you"
-        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
         # Cancelling a card that was only planned removes its worktree.
         tid = card("[m] Planned then dropped")
         t = status_is(tid, "awaiting_approval")

@@ -6,16 +6,16 @@
 //!                                                 auto: bounded (technical) questions are answered
 //!                                                 by the auto model and logged; product calls and
 //!                                                 anything it won't answer go to Needs You.
-//!     → it touched terraform                    → Needs You; take over in manual (never automatic)
 //!     → the plan's checks run in the sandbox    → failing: auto retries (twice) with the output,
 //!                                                 assisted asks you
 //!     → a reviewer (its own model, its own read-only worktree) reads the diff
 //!                                               → approve: Ready for your sign-off
 //!                                               → changes: auto fixes (counts as a retry), assisted asks
 //! A session you drove (manual mode, or taken over) goes the same way from the
-//! terraform step on once it ends with changes, whatever the mode, except that
-//! terraform in it is yours and a failure always comes to you: no build run
-//! starts unless you ask for one.
+//! credential scan on once it ends with changes, whatever the mode, except that
+//! a failure always comes to you: no build run starts unless you ask for one.
+//! Terraform files are changed and reviewed like any others; no background run
+//! and no check ever runs terraform.
 //! Every run is bounded by what's left of the approved budget (turns, minutes,
 //! dollars); when it's spent the task stops for you. Your answer, more budget,
 //! "take over" (an interactive session, after the current run and its
@@ -92,7 +92,7 @@ pub fn headless_brief(t: &Task, b: &Binding) -> String {
         "If you need a decision you can't make from the plan and the code, stop and end your reply with one line per question:\n",
         "QUESTION [technical]: <a question about how to implement it, answerable from the code>\n",
         "QUESTION [product]: <a product, wording, scope, data or business decision>\n",
-        "Never guess a product decision. Don't run terraform (or tofu/terragrunt) and don't edit terraform files.\n",
+        "Never guess a product decision. Don't run terraform (or tofu/terragrunt): the user does.\n",
         "Don't push: Crowmark pushes the branch when the user signs it off. Never commit credentials or .env files.\n",
     ));
     if let Some(plan) = &t.plan {
@@ -513,7 +513,7 @@ impl App {
         Ok(true)
     }
 
-    /// build → questions → terraform → checks → review, for one approved step.
+    /// build → questions → credentials → checks → review, for one approved step.
     /// A step resumed after a restart, or after a session you drove
     /// (`t.resume`), skips the build run, and for "review" the checks too.
     async fn step_job(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, found: Option<Result<bool, String>>) -> Result<(), String> {
@@ -527,22 +527,13 @@ impl App {
         let driven = now.driven;
         // What you drove is yours to go on with: auto mode fixes only its own builds.
         let auto = b.mode == "auto" && !driven;
-        // Terraform is always manual, whoever runs it.
         // From where the branch forks, not where it was at planning: commits
         // planted on it before then are checked too.
         let base = t.diff_base.clone().unwrap_or_else(|| b.base_sha.clone());
         let project = t.slot_project.clone().ok_or("the card has no project")?;
         let changes = runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?;
         let files = changes.files.clone();
-        let tf: Vec<&String> = files.iter().filter(|f| is_terraform_path(f)).collect();
-        if !tf.is_empty() && !driven {
-            let text = if now.had_session() {
-                "The branch changes terraform files, and a background build ran since your session. Terraform is always yours: reopen the session and look them over, or finish it as failed."
-            } else {
-                "The build changed terraform files. Terraform is never run or approved automatically: take over in manual to continue, or finish it as failed."
-            };
-            return self.ask(&t.id, "terraform", "product", text, json!({"files": tf}));
-        }
+        let terraform = files.iter().any(|f| is_terraform_path(f));
         // Credentials in what it wrote: stop before anything reads or ships the diff.
         let found = changes.secrets.clone();
         if !found.is_empty() {
@@ -614,7 +605,7 @@ impl App {
         };
         let mut done = vec![("review.finished", json!({"approved": approved, "notes": notes, "head": head, "model": b.models.review}))];
         if approved {
-            done.push(("task.ready", json!({"head": head})));
+            done.push(("task.ready", json!({"head": head, "terraform": terraform})));
         }
         if !self.step_record(&t.id, done)? || approved {
             return Ok(());
@@ -645,7 +636,7 @@ impl App {
     }
 
     /// Your answer to a Needs You stop: carries on with the next build run
-    /// (or, when the budget ran out before the checks, with those).
+    /// (or, when it stopped before the checks, with those).
     /// Optionally adds budget.
     pub fn answer(&self, id: &str, text: &str, add: Option<AddBudget>, actor: &str) -> Result<(), ApiError> {
         let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
@@ -653,10 +644,7 @@ impl App {
             return Err(ApiError::Conflict(format!("task is {}, not waiting for you", format!("{:?}", t.status).to_lowercase()), json!({})));
         }
         let source = t.question.as_ref().and_then(|q| q.get("source")).and_then(Value::as_str).unwrap_or("").to_string();
-        if source == "terraform" {
-            return Err(ApiError::Conflict("terraform changes can't be continued automatically: take over (manual) or finish".into(), json!({})));
-        }
-        // Stopped for budget before its checks or review: those are what's next, not a build run.
+        // Stopped before its checks or review (for budget; for terraform before 0.1.8): those are what's next, not a build run.
         let then = t.question.as_ref().and_then(|q| q.get("then")).and_then(Value::as_str).map(str::to_string);
         let text = text.trim();
         if text.is_empty() && then.is_none() {
@@ -693,7 +681,7 @@ impl App {
         }
         entries.push(("question.answered", actor, json!({"text": text, "question": t.question})));
         entries.push(match then {
-            Some(phase) => ("step.resumed", actor, json!({"phase": phase, "reason": "budget added"})),
+            Some(phase) => ("step.resumed", actor, json!({"phase": phase, "reason": if source == "budget" { "budget added" } else { "you carried on" }})),
             None => ("build.continue", actor, json!({"prompt": prompt})),
         });
         // Checked and journaled in one step: of answers racing each other (or

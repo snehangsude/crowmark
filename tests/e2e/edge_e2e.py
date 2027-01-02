@@ -1424,36 +1424,64 @@ def checks_fixed_after_feedback():
 
 
 @scenario
-def terraform_plan_forces_manual():
-    """README: "Anything touching terraform runs in manual"."""
+def terraform_plan_goes_in_any_mode():
+    """api.md › proposal: "Terraform in the plan doesn't matter otherwise"; README: "Terraform files are built and reviewed like any others"."""
     tid = new_task(uniq("[m] [tf] infra"))
     t = status_is(tid, "awaiting_approval")
     assert t["proposal"]["terraform"] is True
     modes = {m["requested"]: m for m in t["proposal"]["modes"]}
-    assert not modes["assisted"]["available"] and not modes["auto"]["available"], modes
-    assert all(m["effective"] == "manual" for m in modes.values()), modes
+    assert all(m["available"] and m["effective"] == m["requested"] for m in modes.values()), modes
     code, b = approve(tid, "assisted")
-    # AMBIGUOUS: refused, or approved as manual; never a headless assisted build.
-    if code == 200:
-        assert task(tid)["approval"]["mode"] == "manual", task(tid)["approval"]
-    else:
-        assert code in (409, 422), (code, b)
+    assert code == 200, (code, b)
+    assert task(tid)["approval"]["mode"] == "assisted", task(tid)["approval"]
+    status_is(tid, "ready", timeout=60)
     call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
 
 @scenario
-def terraform_build_stops_and_blocks_push():
-    """README: "Terraform goes out only after a session you drove; a build that changed it stops and waits on you".
-    troubleshooting: push refused: "the build changed terraform"."""
-    tid = approved(uniq("[m] [tfbuild] sneaky"))
+def terraform_build_goes_out_but_is_never_run():
+    """README: "Terraform files are built and reviewed like any others, but only you apply them. Background runs can't run terraform,
+    tofu or terragrunt at all ... In a session you drive, Claude asks before every `plan`; `apply`, `destroy` and the like are denied"."""
+    tid = approved(uniq("[m] [tfbuild] infra change"))
     t = status_is(tid, "needs_you", "ready", timeout=60)
-    assert t["status"] == "needs_you", ("a build that changed terraform stops and waits", t["status"], t.get("note"))
-    before = host_refs()
+    assert t["status"] == "ready" and t["terraform"] is True, (t["status"], t.get("note"), t.get("terraform"))
+    runs = [json.loads(l) for l in (sbx_state / "runs.log").read_text().splitlines()]
+    mine = [r for r in runs if r["cwd"].split("/trees/")[-1].startswith(t["tree"])]
+    builds = [r["argv"] for r in mine if r["kind"] == "build"]
+    assert builds, runs[-3:]
+    for a in builds:
+        denied = a[a.index("--disallowedTools") + 1:]
+        assert all(f"Bash({p}:*)" in denied for p in ("terraform", "tofu", "terragrunt")), ("background: every subcommand denied", a)
+    for r in mine:
+        if r["kind"] != "build":
+            assert "Bash" not in r["argv"][r["argv"].index("--tools") + 1], ("no shell for the others", r["argv"])
+    code, b = call("POST", f"/api/cm/tasks/{tid}/allow", {"rule": "Bash(terraform plan:*)"})
+    assert code == 409 and b["info"]["hard_deny"] is True, (code, b)
     code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
-    assert code in (409, 422) and "terraform" in detail(b).lower(), (code, b)
-    code, b = call("POST", f"/api/cm/tasks/{tid}/push", {"allow_secrets": True})
-    assert code in (409, 422) and "terraform" in detail(b).lower(), ("allow_secrets doesn't lift the terraform gate", code, b)
-    assert host_refs() == before
+    assert code == 200, (code, b)
+    assert git("show", f"{t['tree']}:infra/main.tf", cwd=host)
+
+
+@scenario
+def terraform_in_a_session_asks_or_is_denied():
+    """api.md › Terraform: plan: "Claude asks you every time"; "everything else ...: Denied"."""
+    tid, tree = manual_card("infra by hand")
+    log = sbx_state / "permissions.log"
+    def wants(command, yes=False):
+        n = len(log.read_text().splitlines()) if log.exists() else 0
+        assert call("POST", f"/api/cm/tasks/{tid}/send", {"text": f"run: {command}"})[0] == 200
+        if yes:
+            time.sleep(0.8)
+            assert (len(log.read_text().splitlines()) if log.exists() else 0) == n, "it ran without asking"
+            assert call("POST", f"/api/cm/tasks/{tid}/send", {"text": "1"})[0] == 200
+        got = wait_for(lambda: log.exists() and log.read_text().splitlines()[n:], f"a decision on {command}")
+        return json.loads(got[0])["decision"]
+    for c in ("terraform plan", "terraform plan", "tofu plan"):
+        assert wants(c, yes=True) == "allow", c
+    for c in ("terraform apply", "terraform destroy", "terraform import a b", "terraform state rm x", "terraform taint x", "terraform untaint x", "terraform workspace new x",
+              "terraform force-unlock 1", "terraform login", "terraform init -migrate-state", "terragrunt run-all plan", "terragrunt run -- plan", "terraform -chdir=x apply"):
+        assert wants(c) == "deny", c
+    call("POST", f"/api/cm/tasks/{tid}/cancel", {})
 
 
 @scenario

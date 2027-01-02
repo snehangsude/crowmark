@@ -92,7 +92,7 @@ impl Plan {
         sha256_hex(self.checks.join("\n").as_bytes())
     }
 
-    /// Anything that looks like terraform forces manual mode.
+    /// Shown with the plan; it changes nothing about the mode.
     pub fn touches_terraform(&self) -> bool {
         let file_hit = self.touches.iter().any(|t| {
             let t = t.to_ascii_lowercase();
@@ -107,7 +107,7 @@ impl Plan {
 /// Terraform (or tofu, terragrunt) is named in it: Crowmark never runs such a check itself.
 pub fn mentions_terraform(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
-    s.contains("terraform") || s.contains("tofu ") || s.contains("terragrunt")
+    s.contains("terraform") || s.contains("tofu") || s.contains("terragrunt")
 }
 
 fn unquote(s: &str) -> String {
@@ -196,13 +196,9 @@ pub fn effective_mode(requested: &str, cap: &str, plan: &Plan) -> (String, Vec<S
         why.push(format!("this workspace allows up to {cap}"));
         mode = cap.to_string();
     }
-    if mode == "auto" && !plan.checks.iter().any(|c| is_real_check(c)) {
+    if mode == "auto" && !plan.checks.iter().any(|c| is_real_check(c) && !mentions_terraform(c)) {
         why.push("auto needs at least one real check in the plan (a command that can fail, e.g. the test suite)".into());
         mode = "assisted".into();
-    }
-    if mode != "manual" && plan.touches_terraform() {
-        why.push("the plan touches terraform, which always runs in manual".into());
-        mode = "manual".into();
     }
     (mode, why)
 }
@@ -239,6 +235,8 @@ pub fn is_real_check(c: &str) -> bool {
 /// function the auto gate uses).
 pub const NOT_REAL: &str = "This check can\u{2019}t fail (it always passes), so it doesn\u{2019}t count as a real check: auto needs one";
 
+pub const NOT_RUN: &str = "Crowmark never runs terraform: run this check yourself. It doesn\u{2019}t count as a real check";
+
 /// One short line when a check isn't a real one (it can't fail), or looks
 /// like it relies on what it prints rather than its exit code (Crowmark only
 /// looks at the exit code). Shown next to the check on the approval card; it
@@ -246,6 +244,9 @@ pub const NOT_REAL: &str = "This check can\u{2019}t fail (it always passes), so 
 pub fn check_warning(c: &str) -> Option<&'static str> {
     if !is_real_check(c) {
         return Some(NOT_REAL);
+    }
+    if mentions_terraform(c) {
+        return Some(NOT_RUN);
     }
     let (cmd, comment) = split_comment(c);
     let comment = comment.map(|s| s.to_ascii_lowercase());
@@ -412,7 +413,7 @@ pub struct Question {
 const PRODUCT_WORDS: &[&str] = &[
     "product", "pricing", "price", "customer", "user-facing", "users see", "copy", "wording", "brand", "design", "ux",
     "legal", "privacy", "consent", "gdpr", "delete data", "drop table", "migration of production", "launch", "release",
-    "scope", "should we", "which feature", "business", "budget", "terraform", "production", "prod ", "secret", "credential",
+    "scope", "should we", "which feature", "business", "budget", "production", "prod ", "secret", "credential",
 ];
 
 pub fn parse_questions(text: &str) -> Vec<Question> {
@@ -554,9 +555,13 @@ mod tests {
         assert_eq!(m, "assisted");
         assert!(why[0].contains("real check"));
         let tf = parse_plan("---\ntouches:\n  - infra/main.tf\nchecks:\n  - make test\n---\nsteps").unwrap();
-        assert_eq!(effective_mode("auto", "auto", &tf).0, "manual");
+        assert!(tf.touches_terraform());
+        assert_eq!(effective_mode("auto", "auto", &tf), ("auto".into(), vec![]), "a mode like any other plan's");
         let tf2 = parse_plan("---\nchecks:\n  - make test\n---\nRun terraform plan first").unwrap();
-        assert_eq!(effective_mode("assisted", "auto", &tf2).0, "manual");
+        assert!(tf2.touches_terraform());
+        assert_eq!(effective_mode("assisted", "auto", &tf2).0, "assisted");
+        let only = parse_plan("---\nchecks:\n  - terraform validate\n---\nsteps").unwrap();
+        assert_eq!(effective_mode("auto", "auto", &only).0, "assisted", "a check that's never run is no check");
     }
 
     #[test]

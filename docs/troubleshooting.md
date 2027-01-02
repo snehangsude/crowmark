@@ -222,9 +222,6 @@ The message says which:
 - **has commits the card's branch doesn't: not overwriting it**: the branch
   in your repo moved on (not a fast-forward). Crowmark never rewrites a
   branch: merge or rename it in your repo, then push again.
-- **the branch changes terraform files** / **the build changed terraform**:
-  terraform only goes out after a session you drove. Continue myself,
-  check it there, then push.
 - **uncommitted file(s) in the worktree**: open a session and commit them.
 - **push once the build has stopped**: wait for Ready (or for the card to
   wait on you, or for the session to end).

@@ -148,7 +148,7 @@ take-over: see the notes per route).
 | `approved` | Approved; waiting for room to build (also between headless steps) |
 | `building` | A build is running: a live session (manual, taken over, reopened; `pane` is set) or a headless step (`phase` is set), the checks and review after a session included |
 | `ended` | The session you drove exited. With `check_next` its checks and review start by themselves ([After a session](#after-a-session)); else finish it, or reopen |
-| `needs_you` | Stopped for you (a question, failing checks, review notes, terraform, credentials, the budget, an error, a network block, a login, a refused tool) |
+| `needs_you` | Stopped for you (a question, failing checks, review notes, credentials, the budget, an error, a network block, a login, a refused tool) |
 | `ready` | Built, checked and reviewed; waiting for your sign-off |
 | `done`, `failed`, `cancelled` | Finished. Only moving the card to To do again (or Retry, for `failed`) brings it back |
 
@@ -277,7 +277,7 @@ moves, actor `crowmark`, are skipped):
 |---|---|
 | Card made in, or moved to, **To do** (not active) | `task.queued`; planning starts when a sandbox has room. If the project has no sandbox: `task.blocked` |
 | Moved **out of To do** while `queued`, `blocked`, `planning` or `awaiting_approval` | Cancelled (`task.cancelled`, reason `card moved out of todo on the board`); its worktree is removed (nothing was built in it) |
-| Moved to **Done** while `ended`, `ready` or `needs_you` | Finished as done, as [Finish](#post-apicmtasksidfinish) does (note `moved to done on the board`). Refused for a terraform stop: `board.move_refused`, card back to In progress |
+| Moved to **Done** while `ended`, `ready` or `needs_you` | Finished as done, as [Finish](#post-apicmtasksidfinish) does (note `moved to done on the board`). If it can't be finished: `board.move_refused`, card back to In progress |
 | Moved to **Done** while `planning`, `approved` or `building` | Refused with 409 by `PUT` (above) |
 | **Deleted** while active | Cancelled; worktree removed |
 
@@ -407,7 +407,8 @@ never picked up. Returns the task (every field below) plus `proposal`,
 | `approval_digest` | string \| null | sha256 of the binding |
 | `pane`, `window`, `session_run` | string \| null | the live session, if any |
 | `build_sessions` | int | live sessions opened for it (manual, take-over, reopen) |
-| `driven` | bool | the last thing that built was a session you drove (no headless build run since) |
+| `driven` | bool | the last thing that built was a session you drove (no headless build run since): auto mode starts no fix run on it by itself |
+| `terraform` | bool | it became `ready` with changes to terraform files (`.tf`, `.tfvars`, `.hcl`, …); set by `task.ready` |
 | `check_next` | bool | its session ended normally: checks and review are next ([After a session](#after-a-session)) |
 | `check_run` | string \| null | the id of the checks running now |
 | `exit_status` | int \| null | how the last session exited |
@@ -446,14 +447,15 @@ What the approval card shows. Null without a plan or a workspace.
 | `why` | string[] | why the default mode was lowered, if it was |
 | `modes` | array | `[{requested, effective, why[], available}]` for `manual`, `assisted`, `auto`; `available` is true only when `effective == requested` |
 | `mode_cap` | string | the workspace's cap |
-| `terraform` | bool | the plan touches terraform (always manual) |
+| `terraform` | bool | the plan touches or mentions terraform (it changes nothing about the modes) |
 | `planned_by` | string \| null | the model that planned it |
 | `secrets` | array | credentials spotted (masked) |
 | `check_warnings` | array | per check: null, or one line of why it doesn't look like a real check. A check that can't fail (`true`, `x \|\| true`, `x &`, `echo ok`: what auto mode doesn't count, decided by the same rule) says so; a check that can fail may still be warned about when it seems to rely on what it prints (a bare `grep`, a comment that expects output) |
 
 The mode rules: a mode above the workspace's `mode_cap` drops to the cap;
-`auto` without at least one real check drops to `assisted`; any plan that
-touches terraform runs `manual`.
+`auto` without at least one real check drops to `assisted` (a check that
+names terraform isn't one: Crowmark never runs it). Terraform in the plan
+doesn't matter otherwise.
 
 ### `GET /api/cm/feed`
 
@@ -628,12 +630,13 @@ drove a session of, the reviewer's notes.
 When the budget was used up before the checks or the review could start,
 the stop's `question.then` names that step: added budget carries on with
 it (`step.resumed` instead of `build.continue`), not with a build run, and
-`text` is only journaled.
+`text` is only journaled. A card that stopped before 0.1.8 because its
+build changed terraform files (`question.source` `terraform`) has `then`
+`checks` too: answering it runs its checks and review.
 
 | Status | When | `info` |
 |---|---|---|
 | 409 | the card isn't `needs_you` | |
-| 409 | it stopped because the build changed terraform: take over or finish | |
 | 422 | text empty or over 20 000 characters; `add_budget` out of range | |
 | 409 | the budget is used up and `add_budget` doesn't cover it | `{"spent"}` |
 | 409 | lost a race: another answer, a cancel or a take-over landed first | |
@@ -701,10 +704,8 @@ the card moves to Backlog.
 - **422** `outcome must be done or failed` (checked before anything else,
   so even for an unknown card).
 - **409** the card isn't `ended`, `needs_you` or `ready`.
-- **409** `done` for a card stopped because the build changed terraform:
-  take over first.
 - **409** `the card was finished or cancelled meanwhile`, or `task is
-  <status>: it moved on meanwhile` (the status, the terraform rule and the
+  <status>: it moved on meanwhile` (the status check and the
   journal entry are one step: a card is finished once, and not under a
   build that an answer started in between).
 
@@ -741,10 +742,8 @@ from). Body optional: `{"allow_secrets": bool}` (default false). Returns
 |---|---|---|
 | 409 | the card isn't `ready`, `ended`, `needs_you` or `done` | |
 | 409 | no workspace; nothing to push (no worktree or base) | |
-| 409 | stopped because the build changed terraform | |
 | 409 | uncommitted files in the worktree | |
 | 409 | `push failed: …` (copying or landing the branch; a clone whose git settings were changed, see [diff](#get-apicmtasksiddiff)) | |
-| 409 | the branch changes terraform files and you haven't driven a session of the card, or a background build ran since (`driven` is false) | `{"files"}` |
 | 409 | no committed changes on the branch | |
 | 409 | the changes look like credentials and `allow_secrets` isn't true | `{"secrets"}` |
 
@@ -752,6 +751,24 @@ from). Body optional: `{"allow_secrets": bool}` (default false). Returns
 
 A live session is Claude Code in a terminal Crowmark holds, in the card's
 worktree inside its sandbox: a manual build, a take-over or a reopen.
+
+### Terraform
+
+Terraform files are changed, reviewed, scanned and sent like any others,
+in every mode. Running terraform, tofu or terragrunt is another matter,
+and goes by Claude Code's permission rules, which Crowmark passes on the
+command line (what they can't catch: [SECURITY.md](../SECURITY.md#terraform)):
+
+| Where | What |
+|---|---|
+| Background runs (plan, build, review, answers, master agent) | Denied, every subcommand. [Allow](#post-apicmtasksidallow) can't lift it |
+| A plan check that names one of them | Never run: listed in `checks.not_run` |
+| A session you drive (manual, taken over, reopened, `crowmark start`): `plan`, `init`, `validate`, `fmt`, `show`, `output`, `version`, `providers` | Claude asks you every time (Yes or No), also when your settings or the repo's allow it, and in every permission mode |
+| The same session: everything else (`apply`, `destroy`, `import`, `state`, `taint`, `untaint`, `workspace`, `force-unlock`, `login`, `init -migrate-state`, `run-all`, `run`, …) | Denied |
+| What you type in a shell yourself | Yours: not restricted |
+
+A session gets these rules with `--settings` (`permissions.ask` and
+`permissions.deny`), a background build with `--disallowedTools`.
 
 ### After a session
 
@@ -782,11 +799,6 @@ themselves, as after an assisted build, whatever the card's mode:
 - Uncommitted work is treated as an assisted build's: the checks run on
   it, the reviewer and the diff show it, and push refuses (409) until it's
   committed.
-- Terraform you changed in the session doesn't stop it. Once a background
-  build has run since your session, it does (`question.source`
-  `terraform`) until you've been in a session again. A plan check that
-  names terraform, tofu or terragrunt is never run: it's listed in
-  `checks.not_run`.
 - The approved budget holds: used up, the card stops with
   `question.source` `budget` and `question.then`.
 
@@ -1069,7 +1081,7 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `run.killed` | `run_id`; `reason`? (`card edited`, `card finished`, `session reopened`, a take-over; left out when the card was cancelled: the `task.cancelled` next to it says why), or `orphaned: true` (after a restart) |
 | `run.finished` | `run_id`, `phase`, `session_id`, `exit_code`, `timed_out`, `cancelled`, `turns`, `seconds`, `dollars`, `is_error`, `block` |
 | `step.started` | `phase` (`build`, `checks`, `review`, `auto_answer`), and per phase `run_id`, `mode`, `resumed`, `after_session` (the first step after a session you drove), `check_run`, `tree`, `head` |
-| `step.resumed` | `phase`, `reason` (Crowmark restarted during checks or review, budget was added for them, or the session they were stopped for couldn't be reopened) |
+| `step.resumed` | `phase`, `reason` (Crowmark restarted during checks or review, budget was added for them, you carried on from a stop before them, or the session they were stopped for couldn't be reopened) |
 | `step.stopped` | `phase`, `reason` (you reopened the session while the step ran or waited; actor `you`) |
 | `checks.skipped` | `reason` (`nothing changed`: a session you drove left nothing to check) |
 | `question.asked` | `source`, `kind`, `text`, and per source below |
@@ -1079,7 +1091,7 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `build.continue` | `prompt`, `fix`? (an automatic fix round), `reason`? |
 | `checks.finished` | `passed`, `results` (`[{cmd, exit_code, passed, seconds, output}]`), `not_run`? (checks that name terraform: yours to run) |
 | `review.finished` | `approved`, `notes`, `head`, `model` |
-| `task.ready` | `head` |
+| `task.ready` | `head`, `terraform` (the branch changes terraform files) |
 | `takeover.requested` | `when`, `wait_seconds` (while a step runs); `{}` otherwise |
 | `task.finished` | `outcome` (`done` or `failed`), `note` |
 | `tree.removed` | `tree` |
@@ -1097,7 +1109,7 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `agent` | `questions` (`[{kind, text, bounded}]`); `escalated_by`, `reply` when the auto-answerer couldn't answer |
 | `checks` | `failing` (each failing check's command, exit and output) |
 | `review` | `notes`, or `reply` if the review didn't finish |
-| `terraform` | `files` |
+| `terraform` | `files` (only in journals from before 0.1.8: a build that changed terraform files stopped there) |
 | `secrets` | `findings` |
 | `budget` | `then`? (`checks` or `review`: the step that was next, which added budget carries on with) |
 | `error` | none |

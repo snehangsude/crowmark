@@ -93,8 +93,7 @@ Read the plan, then choose:
 ![Approving a plan](images/2-approve.png)
 
 Then **Approve & run** in the **Your call** bar at the bottom: it always
-holds the card's next move. Anything that touches terraform always runs in
-manual.
+holds the card's next move.
 
 ## 6. Watch it build
 

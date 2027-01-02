@@ -19,7 +19,7 @@ What enforces that:
 | Boundary | How |
 |---|---|
 | Sandbox ↔ your machine | `sbx` microVMs. The crow's folder (`<project>/crow-N/`: clones, worktrees) is shared with its sandboxes; nothing else of yours is. |
-| Sandbox → your repos | Only **Send to my repo**, which you click. Crowmark notes your repo's branch and tag tips, then your repo fetches the branch's commit into a holding ref (`refs/crowmark/incoming/…`) from the copy of the clone that only this machine writes (next row): the clone never pushes and your repo never opens it, so its config (URL rewrites, remotes) isn't used. No tags are sent; if any other ref changes meanwhile, the push is refused. Everything new to your repo is scanned for credentials: each commit's changes (binary and UTF-16 files as text, merges against their first parent), file names, messages, authors and committers. Terraform files anywhere in it need a session you drove, with no background build since. Then your branch is created or fast-forwarded (never rewritten). |
+| Sandbox → your repos | Only **Send to my repo**, which you click. Crowmark notes your repo's branch and tag tips, then your repo fetches the branch's commit into a holding ref (`refs/crowmark/incoming/…`) from the copy of the clone that only this machine writes (next row): the clone never pushes and your repo never opens it, so its config (URL rewrites, remotes) isn't used. No tags are sent; if any other ref changes meanwhile, the push is refused. Everything new to your repo is scanned for credentials: each commit's changes (binary and UTF-16 files as text, merges against their first parent), file names, messages, authors and committers. Then your branch is created or fast-forwarded (never rewritten). |
 | Shared folder → host git | Agents can write the clones' `.git` (config, hooks, objects, attributes). Three layers keep that from running anything on your machine. **1.** Git on your machine never opens a clone as its repository. A bare copy outside the shared folder (`<project>/mirrors/crow-N/<repo>.git`) fetches the clone's branches; diffs, histories, merge-bases and the push read the copy. On the clone's side only `git upload-pack` runs, which git designs for repositories you don't trust; what arrives is checked (`transfer.fsckObjects`). Checkouts, status and worktree diffs run inside the sandbox. **2.** Every git call carries the hardening: hooks, fsmonitor, external diff, textconv, pagers, editors, proxies, credential helpers, submodules, replace refs and non-file transports off, and lazy fetching off (`GIT_NO_LAZY_FETCH`: a missing object is an error, never a fetch from a remote the clone's config names). **3.** A tripwire: before the copy fetches, the clone's config (and worktree configs) are read as plain files, and any setting outside an allowlist (the basics, plus what ordinary work writes and `git upload-pack` never acts on: husky's `core.hooksPath`, git-lfs, submodules, aliases, editor and other preferences), a `.git` that isn't a plain folder, or borrowed objects (`alternates`) refuse the clone: the card stops with the setting's name and how to reset it. The check and the fetch are two steps, so the tripwire is an alarm, not the lock. Your base branch reaches the clone as a bundle file your repo writes and the sandbox reads: git never fetches in the clone on your machine (the clone's `url.*.insteadOf` could point that fetch at another repo of yours). Clones are made without hard links, so a sandbox can't edit your repo's object files. |
 | Browser/network → Crowmark | Listens on loopback only (inside the Docker image: published on the host's 127.0.0.1). Every `/api` route needs the admin token or a browser session (HMAC-signed, HttpOnly, SameSite=Strict, Origin-checked; cross-site requests refused). WebSocket handshakes (`crowmark attach`, the Session box's terminal) count as state-changing: a browser session needs this host's Origin, so another site can't open one. Every response carries a Content-Security-Policy (scripts, fonts and connections from this server only, no inline script, no framing, forms post only here), `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. |
 | Agent text → the UI | Escaped, or sanitised when it's markdown (DOMPurify): no forms, inputs, buttons, images or styles, and no `data-*`, `id`, `class` or `name`, so nothing an agent writes can pass for one of the page's controls; clicks inside agent text never reach the page's actions. Links are http(s) only, without `user@`, and open in a new tab that can't reach back. A card stopped on a refused tool takes only the rule it stopped on (or a narrower one). |
@@ -34,15 +34,15 @@ What enforces that:
 These are Claude Code settings inside the sandbox. They stop mistakes; an
 agent determined to get round them (or one that rewrites the sandbox's own
 Claude Code) can. Headless builds run with the `Bash` tool allowed as a
-whole: the denies below are prefix rules on the command line, and a command
-that reaches the same program another way (a script, `sh -c`, a full path)
-isn't matched by them. **What an agent can't get round is outside the
+whole: the denies below are rules on the command line, and a command that
+reaches the same program through something the rules can't read (a script,
+another interpreter) isn't matched by them. **What an agent can't get round is outside the
 sandbox:** nothing reaches your repos except Send to my repo, which you
 click, with its scan; and git on your machine never runs with a clone's
 settings (above). Keep push and deploy credentials out of the sandbox.
 
-- `git push` and terraform/tofu/terragrunt are denied by prefix rules
-  (`Bash(git push:*)`).
+- `git push` is denied by a rule (`Bash(git push:*)`), and so are
+  terraform, tofu and terragrunt ([below](#terraform)).
 - A background build that Claude Code refuses a tool stops for you. **Allow
   for this card** (or `crowmark allow <card> '<rule>'`) adds that rule to
   the card's `--allowedTools` for its later headless runs only, and is
@@ -77,6 +77,55 @@ Code config isn't touched. Headless runs (`claude -p`) never ask.
 So: keep credentials that could push or deploy **out of the sandbox** (use
 the sbx network policy to block what agents shouldn't reach), and treat every
 pushed branch as code to review.
+
+### Terraform
+
+Terraform files are code like any other: background builds may change them,
+the review reads them, and Send to my repo sends them. What Crowmark guards
+is running terraform (and tofu, terragrunt), with Claude Code permission
+rules (`src/terraform_rules.json`):
+
+- **Background runs** have a deny for every subcommand, which no allowed
+  rule can lift. Planner, reviewer, auto-answerer and master agent have no
+  `Bash` at all. Plan checks that name one of the three are never run.
+- **Sessions you drive** (manual, Continue myself, Reopen, `crowmark
+  start`) have an ask rule: Claude Code shows the command and waits for your Yes,
+  each time, for `plan`, `init`, `validate`, `fmt`, `show`, `output`,
+  `version` and `providers`. What changes infrastructure or state is denied:
+  `apply`, `destroy`, `import`, `state`, `taint`, `untaint`, `workspace`,
+  `force-unlock`, `login`, `refresh`, `init -migrate-state`, terragrunt's
+  `run` and `run-all`, and more. So is a subcommand nobody has heard of,
+  with the exceptions below.
+
+Checked with Claude Code 2.1.358 (`tests/fakes/claude_contract.py`): deny
+beats ask, and ask beats allow, wherever the allow comes from (your
+settings, the repo's `.claude/settings.json`, a hook's `allow` before the
+tool runs) and in every permission mode, `bypassPermissions` and
+`acceptEdits` included. Options before the subcommand
+(`terraform -chdir=x apply`), paths, quotes, variables set in the same
+line, `cd x && …`, `env`, `sudo`, `timeout`, `xargs`, `$(…)`, `sh -c '…'`,
+`eval` and `find -exec` are all caught.
+
+These are **not** caught:
+
+- terraform started from inside something else: a script or Makefile
+  (`sh deploy.sh`, `make apply`), a heredoc fed to a shell (`bash <<E`),
+  another interpreter (`python3 -c …`), a whole command kept in a variable
+  (`X="terraform apply"; $X`), or a renamed copy of the program. In a
+  session Claude Code then goes by your usual permissions (it asks, unless
+  you or the repo allowed it); in a background build it runs.
+- In a session, a subcommand the rules don't know **asks** instead of being
+  denied if it starts with the same letter as one you can be asked for (f,
+  i, o, p, s, v), or comes after a global option. Rules can't say "all but
+  these".
+- A `PermissionRequest` hook in the repo's `.claude/settings.json` can
+  answer the question in your place, so `plan` runs unasked. Denies hold.
+- `plan` itself runs the configuration's providers and `external` data
+  sources: a Yes runs code from the branch.
+
+So the lock is the credentials: terraform can't change what it can't sign
+in to. Keep cloud credentials that can write out of the sandbox, and apply
+from your own machine or CI after reading the changes.
 
 ## Known limits
 

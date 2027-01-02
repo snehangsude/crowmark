@@ -214,8 +214,8 @@ over.
 *Assisted* (default): it builds alone and stops for every question.
 *Auto*: it also answers bounded technical questions (logged), and needs at
 least one real check in the plan. Product calls always come to you.
-Anything touching terraform runs in manual. In auto, the checks and the
-review run code the build can change, so read the changes before you push.
+In auto, the checks and the review run code the build can change, so read the
+changes before you push.
 
 **Your terminal.** `crowmark attach <card>` puts your terminal on a manual
 card's live session (or a build you took over): the same session the
@@ -249,9 +249,10 @@ The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
   fetches the branch from the clone (the clone never pushes), everything
   new is scanned for credentials, and your branch is created or
   fast-forwarded, never rewritten.
-- Terraform goes out only after a session you drove (and no background build
-  since); a build that changed it stops and waits on you. Plan checks that name
-  terraform are left to you.
+- Terraform files are built and reviewed like any others, but only you apply
+  them. Background runs can't run terraform, tofu or terragrunt at all, and
+  plan checks that name them are left to you. In a session you drive, Claude
+  asks before every `plan`; `apply`, `destroy` and the like are denied.
 - Agents can't run `git push` (denied in Claude Code) and get no Crowmark
   token or URL. A tool you allow for one card (`crowmark allow`) is
   journaled; `git push` and terraform can't be allowed. Crowmark never

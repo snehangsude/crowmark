@@ -205,7 +205,12 @@ and colours work; click it to type, click outside to leave). To copy, select
 text and press Ctrl+C (⌘C); if a drag selects nothing, Claude Code has the
 mouse: hold Shift (Option on a Mac) while you drag. It ends when
 Crowmark stops; **Reopen session** resumes the card's conversation (by id, so
-`/resume` inside Claude Code lists it too).
+`/resume` inside Claude Code lists it too). Only the build is manual: when you
+leave the session (`/exit`) with changes, the plan's checks and the review run by
+themselves and the card becomes Ready, or stops with what's wrong. Then you
+reopen the session, or let a background build fix it; nothing builds unless you
+ask. Reopening while they run stops them. The same goes for a build you took
+over.
 *Assisted* (default): it builds alone and stops for every question.
 *Auto*: it also answers bounded technical questions (logged), and needs at
 least one real check in the plan. Product calls always come to you.
@@ -244,8 +249,9 @@ The short version; what holds and what doesn't is in [SECURITY.md](SECURITY.md).
   fetches the branch from the clone (the clone never pushes), everything
   new is scanned for credentials, and your branch is created or
   fast-forwarded, never rewritten.
-- Terraform goes out only after a session you drove; a build that changed
-  it stops and waits on you.
+- Terraform goes out only after a session you drove (and no background build
+  since); a build that changed it stops and waits on you. Plan checks that name
+  terraform are left to you.
 - Agents can't run `git push` (denied in Claude Code) and get no Crowmark
   token or URL. A tool you allow for one card (`crowmark allow`) is
   journaled; `git push` and terraform can't be allowed. Crowmark never

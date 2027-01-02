@@ -84,7 +84,7 @@ away. The ⓘ next to things explain them. On a phone the three are tabs.
 Open the card: it takes the board's place (**Board** or Esc goes back).
 Read the plan, then choose:
 
-- **Mode**: *manual* (you drive the session), *assisted* (it builds and stops
+- **Mode**: *manual* (you drive the build, then checks and review run by themselves), *assisted* (it builds and stops
   at every question), or *auto* (it also answers small technical questions
   itself; needs at least one real check).
 - **Models & budget** (folded): a model per step (the ⓘ next to each
@@ -115,6 +115,10 @@ manual sessions in my terminal** to have that happen every time. You can
 also **Continue myself** on an assisted or auto build: a run in progress gets up
 to 2 minutes to finish, then it's stopped and your session opens. Running shows one, two or
 four at a time (2×2 widens over the board).
+
+When you're done, commit and leave with `/exit`: the plan's checks and the
+review run by themselves, and the card becomes **Ready** or stops with what's
+wrong. Then **Reopen session** to fix it yourself, or **Let Claude fix it**.
 
 ![A manual session](images/3-session.png)
 

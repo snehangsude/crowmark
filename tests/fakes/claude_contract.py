@@ -34,6 +34,7 @@ What it checks (EXPECTED holds what Claude Code 2.1.358 did):
     what Yes records, and that trusting the main clone covers its worktrees
     and folders
   - CLAUDE_CONFIG_DIR moves .claude.json and projects/
+  - leaving a session with /exit: status 0 (Crowmark runs the checks then)
   - a prompt after `--disallowedTools` (variadic) is taken as one of its
     values; after `--` or a single-value option it is the prompt
 
@@ -134,6 +135,7 @@ EXPECTED = {
     "CLAUDE_CONFIG_DIR: trust read from $CLAUDE_CONFIG_DIR/.claude.json": "no dialog",
     "CLAUDE_CONFIG_DIR: Yes recorded in": "$CLAUDE_CONFIG_DIR/.claude.json only",
     "CLAUDE_CONFIG_DIR: conversations read from $CLAUDE_CONFIG_DIR/projects": OPENS,
+    "session: /exit": "exit 0",
     "prompt alone": "prompt submitted",
     "prompt after --model <model>": "prompt submitted",
     "prompt after --disallowedTools <tool>": "no prompt (taken as a tool)",
@@ -570,6 +572,17 @@ def _(b, w):
 def _(b, w):
     w.trust(w.a)
     return session(b, w, ["--continue"], w.a, w.seed(w.a, "cli"))
+
+
+@check("session: /exit")
+def _(b, w):
+    """What an ended session's status means: Crowmark runs the card's checks
+    after a 0, and nothing after anything else."""
+    w.trust(w.a)
+    code, text = b.term(w, [], w.a, keys=[b"/exit", b"\r"], keys_after="FAKECLAUDE" if b.fake else "❯", until=lambda t: False)
+    if code is None:
+        raise Unchecked(f"still running after /exit: …{squash(text)[-80:]}")
+    return f"exit {code}"
 
 
 def prompt_after(*before):

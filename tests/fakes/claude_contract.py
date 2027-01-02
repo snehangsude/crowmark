@@ -91,6 +91,9 @@ NOT_CLAUDE = {
     "--no-recurse-submodules", "--no-renames", "--no-tags", "--no-textconv", "--no-write-fetch-head", "--now",
     "--pause-at-end", "--quiet", "--silent", "--stdin", "--text", "--token-file", "--url", "--user", "--verify",
     "--version", "--diff-merges", "--property", "--with-token", "--a--",
+    "--allow-empty", "--contains", "--detach", "--file", "--force", "--list", "--no-includes", "--prune", "--tags", "--unset-all",
+    # Claude's, but never passed: a test shows it's refused as a session id.
+    "--dangerously-skip-permissions",
 }
 
 NO_ID = "exit 1: No conversation found with session ID"

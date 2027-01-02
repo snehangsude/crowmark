@@ -13,7 +13,10 @@ use std::time::Duration;
 /// Marks the script, so a fake sbx can recognise it.
 pub const SAMPLE_MARK: &str = ": crowmark-sample";
 
-/// What runs inside a sandbox to sample it. Sections: the `cpu` line of
+/// What runs inside a sandbox to sample it. First it clears pidfiles whose
+/// process is gone (a run removes its own; versions before 0.1.7 and a killed
+/// sandbox left them, and a reused pid would pass for Crowmark's). Only ones
+/// over 10 minutes old: a new one may not hold its pid yet. Sections: the `cpu` line of
 /// /proc/stat twice, a quarter second apart; MemTotal/MemAvailable; the
 /// pids in Crowmark's run pidfiles (its own sessions: the pid is claude's,
 /// or for headless runs `timeout`'s, claude's parent); then every claude
@@ -22,6 +25,7 @@ pub const SAMPLE_SCRIPT: &str = concat!(
     ": crowmark-sample\n",
     "echo @stat; head -n1 /proc/stat; sleep 0.25; head -n1 /proc/stat\n",
     "echo @mem; grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo\n",
+    "find /tmp -maxdepth 1 -name 'crowmark-run-*.pid' -type f -mmin +10 2>/dev/null | while read -r f; do p=$(cat \"$f\" 2>/dev/null); [ -d \"/proc/${p:-none}\" ] || rm -f \"$f\"; done\n",
     "echo @ours; cat /tmp/crowmark-run-*.pid 2>/dev/null\n",
     "echo @procs; for p in $(pgrep -x claude 2>/dev/null); do ",
     "printf '%s\\t%s\\t%s\\n' \"$p\" \"$(cut -d' ' -f4 /proc/$p/stat 2>/dev/null)\" \"$(readlink /proc/$p/cwd 2>/dev/null)\"; done\n",
@@ -264,6 +268,28 @@ mod tests {
         assert_eq!(cpu_pct("cpu 9 9 9 9", "cpu 1 1 1 1"), None, "counters went back (reboot)");
         assert_eq!(cpu_pct("cpu0 1 1 1 1", "cpu0 2 2 2 2"), None, "only the all-CPU line");
         assert_eq!(cpu_pct("cpu 0 0 0 0", "cpu 100 0 0 0"), Some(100.0));
+    }
+
+    /// Old pidfiles of dead processes go; a live one's and a new one stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sampling_clears_dead_pidfiles() {
+        let f = |n: &str| std::path::PathBuf::from(format!("/tmp/crowmark-run-sweeptest-{}-{n}.pid", std::process::id()));
+        let (dead, live, new, empty) = (f("dead"), f("live"), f("new"), f("empty"));
+        let gone = { let mut c = std::process::Command::new("true").spawn().unwrap(); let p = c.id(); c.wait().unwrap(); p };
+        std::fs::write(&dead, format!("{gone}\n")).unwrap();
+        std::fs::write(&live, format!("{}\n", std::process::id())).unwrap();
+        std::fs::write(&new, format!("{gone}\n")).unwrap();
+        std::fs::write(&empty, "").unwrap();
+        for p in [&dead, &live] {
+            assert!(std::process::Command::new("touch").args(["-d", "1 hour ago"]).arg(p).status().unwrap().success());
+        }
+        let o = std::process::Command::new("bash").arg("-c").arg(SAMPLE_SCRIPT).output().unwrap();
+        assert!(o.status.success());
+        let left = (dead.exists(), live.exists(), new.exists(), empty.exists());
+        for p in [&dead, &live, &new, &empty] { let _ = std::fs::remove_file(p); }
+        assert_eq!(left, (false, true, true, true));
+        assert!(parse_sample(&String::from_utf8_lossy(&o.stdout)).ours.contains(&std::process::id()));
     }
 
     #[test]

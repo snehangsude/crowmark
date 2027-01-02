@@ -29,24 +29,35 @@ jobs:
           git config --global user.name "crowmark-ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
-      - run: cargo test --locked
+      # (tests/ci.py shows what failed on the run's page. One failing suite
+      # doesn't stop the others.)
+      - run: python3 tests/ci.py cargo test --locked
       - run: cargo build --locked
+        id: build
+        if: ${{ !cancelled() }}
       - name: End-to-end (fake sbx and claude)
-        run: python3 tests/e2e/e2e.py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/ci.py python3 tests/e2e/e2e.py
       - name: Modes end-to-end
-        run: python3 tests/e2e/modes_e2e.py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/ci.py python3 tests/e2e/modes_e2e.py
       - name: Edge cases end-to-end
-        run: python3 tests/e2e/edge_e2e.py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/ci.py python3 tests/e2e/edge_e2e.py
       - name: Contract of docs/api.md end-to-end
-        run: python3 tests/e2e/contract_e2e.py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/ci.py python3 tests/e2e/contract_e2e.py
       - name: Playwright
+        id: playwright
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
           npm init -y >/dev/null
           npm install playwright@1
           npx playwright install --with-deps chromium
       - name: UI in Chromium
-        run: PW_DIR="$RUNNER_TEMP/pw" python3 tests/ui/run_ui.py
+        if: ${{ !cancelled() && steps.playwright.outcome == 'success' }}
+        run: PW_DIR="$RUNNER_TEMP/pw" python3 tests/ci.py python3 tests/ui/run_ui.py
 
   windows:
     name: windows-2022 · build and unit tests
@@ -61,7 +72,7 @@ jobs:
           git config --global user.name "crowmark-ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
-      - run: cargo test --locked
+      - run: python tests/ci.py cargo test --locked
       - run: cargo build --release --locked
       - name: It starts and answers
         shell: bash

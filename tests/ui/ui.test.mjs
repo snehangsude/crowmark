@@ -530,6 +530,40 @@ await step('session keys', async () => {
   await page.keyboard.press('Enter');
   await termHas('you said: pasted from the clipboard');
   check('Ctrl+V pastes into the session', true);
+  // Copy: drag across the line just printed, then each copy key.
+  const clip = () => page.evaluate(() => navigator.clipboard.readText());
+  const dragLine = async () => {
+    const at = await page.evaluate(([sel, want]) => {
+      const rows = [...document.querySelectorAll(sel + ' .xterm-rows > div')]; const r = rows.find(x => x.textContent.replace(/\u00a0/g, ' ').includes(want));
+      const b = r.getBoundingClientRect(); return { x: b.left, y: b.top + b.height / 2, w: b.width };
+    }, [pane(IDS.manual), 'you said: pasted from the clipboard']);
+    await page.mouse.move(at.x + 2, at.y); await page.mouse.down(); await page.mouse.move(at.x + at.w / 2, at.y, { steps: 5 }); await page.mouse.move(at.x + at.w - 2, at.y, { steps: 5 }); await page.mouse.up();
+  };
+  for (const key of ['Control+C', 'Control+Shift+C']) {
+    await page.evaluate(() => navigator.clipboard.writeText('before'));
+    await dragLine();
+    await page.keyboard.press(key);
+    await page.waitForFunction(async () => (await navigator.clipboard.readText()) !== 'before', null, { timeout: 5000 }).catch(() => {});
+    check(`${key} copies the selected text`, (await clip()).includes('you said: pasted from the clipboard'), JSON.stringify(await clip()));
+  }
+  check('copying didn\'t interrupt the session', (await sy(IDS.manual)).status === 'building');
+  await page.keyboard.type('still here');
+  await page.keyboard.press('Enter');
+  await termHas('you said: still here');
+  check('and typing goes on after a copy', true);
+  // A program that takes the mouse: a plain drag says how to select, and Shift+drag does.
+  const mouse = on => page.evaluate(([id, on]) => new Promise(r => window.CM.term(id).term.write(on ? '\x1b[?1002h\x1b[?1006h' : '\x1b[?1002l\x1b[?1006l', r)), [IDS.manual, on]);
+  await mouse(true);
+  await dragLine();
+  await toastHas(/Hold Shift and drag/);
+  check('when the program has the mouse, a drag says to hold Shift', true);
+  await page.evaluate(() => navigator.clipboard.writeText('before'));
+  await page.keyboard.down('Shift'); await dragLine(); await page.keyboard.up('Shift');
+  await page.keyboard.press('Control+C');
+  await page.waitForFunction(async () => (await navigator.clipboard.readText()) !== 'before', null, { timeout: 5000 }).catch(() => {});
+  check('Shift+drag then Ctrl+C copies there', (await clip()).includes('you said: pasted from the clipboard'), JSON.stringify(await clip()));
+  await mouse(false);
+  await page.keyboard.press('Enter');  // the plain drag was sent to the program: end that line
   await page.screenshot({ path: SHOTS + '/3c-session-keys.png' });
 });
 

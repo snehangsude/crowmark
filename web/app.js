@@ -960,6 +960,15 @@
   const TT = new Map();
   const TERM_THEME = { background: '#0b0b0e', foreground: '#d6d6de', cursor: '#b3a5ff', cursorAccent: '#0b0b0e', selectionBackground: '#3a3550' };
   const enc = new TextEncoder();
+  const IS_MAC = /Mac/.test(navigator.platform || '');
+  // The selected text to the clipboard (then deselected, so the next Ctrl+C interrupts).
+  function termCopy(term) {
+    const text = term.getSelection();
+    const done = () => { term.clearSelection(); toast('Copied'); };
+    // No clipboard API (not https or this machine), or refused: xterm.js answers the page's own copy.
+    const fallback = () => { if (document.execCommand('copy')) done(); else toast('The browser refused the copy'); };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
+  }
   function termGet(id, pane) {
     let T = TT.get(id);
     if (T && T.pane !== pane) { termDrop(id); T = null; }
@@ -969,22 +978,36 @@
     // What the session prints is the agent's: links it marks up (OSC 8) open
     // like the ones in its text (http/https, a new tab, no way back), window
     // operations stay off, and no clipboard addon is loaded (OSC 52 does nothing).
-    const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME, windowOptions: {}, allowProposedApi: false,
+    const term = new window.Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: TERM_THEME, windowOptions: {}, allowProposedApi: false, macOptionClickForcesSelection: true,
       linkHandler: { activate: (e, uri) => { const h = safeUrl(uri); if (h) window.open(h, '_blank', 'noopener,noreferrer'); } },
       fontFamily: 'ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' });
     const fit = new window.FitAddon.FitAddon(); term.loadAddon(fit);
     // Links in the output open in a new tab (http/https only, no way back to this page).
     if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon((e, uri) => { const h = safeUrl(uri); if (h) window.open(h, '_blank', 'noopener,noreferrer'); }));
-    // Ctrl+V (⌘V) pastes, and Ctrl+Shift+C (⌘C) copies a selection, as in a
-    // terminal app: left to the browser (xterm.js then pastes as the
-    // program asked, bracketed or not) instead of sent as control keys.
+    // Ctrl+V (⌘V) pastes: left to the browser (xterm.js then pastes as the
+    // program asked, bracketed or not) instead of sent as a control key.
+    // Ctrl+C, Ctrl+Shift+C and ⌘C copy when text is selected, and only then:
+    // with nothing selected Ctrl+C interrupts, as always. Copied here, not
+    // left to the browser, whose Ctrl+Shift+C opens its developer tools.
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== 'keydown' || e.altKey) return true;
       const k = (e.key || '').toLowerCase();
       if ((e.ctrlKey || e.metaKey) && k === 'v') return false;
-      if (((e.ctrlKey && e.shiftKey) || e.metaKey) && k === 'c' && term.hasSelection()) return false;
+      if ((e.ctrlKey || e.metaKey) && k === 'c') {
+        if (term.hasSelection()) { e.preventDefault(); termCopy(term); return false; }
+        if (e.shiftKey) { e.preventDefault(); return false; }
+      }
       return true;
     });
+    // A program that takes the mouse (Claude Code can) gets a plain drag, so
+    // nothing is selected: say how to, once per terminal.
+    let from = null, told = false;
+    el.addEventListener('mousedown', e => { from = e.button === 0 && !e.shiftKey && !e.altKey ? [e.clientX, e.clientY] : null; }, true);
+    el.addEventListener('mouseup', e => {
+      const moved = from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) > 12; from = null;
+      if (!moved || told || term.modes.mouseTrackingMode === 'none' || term.hasSelection()) return;
+      told = true; toast(`Hold ${IS_MAC ? 'Option' : 'Shift'} and drag to select text`);
+    }, true);
     T = { card: id, pane, el, term, fit, ws: null, opened: false, ready: false, ended: '', failed: '' };
     TT.set(id, T);
     return T;

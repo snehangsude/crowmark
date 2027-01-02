@@ -201,7 +201,9 @@ address) with your admin token. `crowmark <command> --help` for the rest.
 
 **Modes.** *Manual*: you drive an interactive Claude Code session in the
 Running column, a terminal like your own (arrow keys, Esc, Tab, Ctrl+C, paste
-and colours work; click it to type, click outside to leave). It ends when
+and colours work; click it to type, click outside to leave). To copy, select
+text and press Ctrl+C (⌘C); if a drag selects nothing, Claude Code has the
+mouse: hold Shift (Option on a Mac) while you drag. It ends when
 Crowmark stops; **Reopen session** resumes the card's conversation (by id, so
 `/resume` inside Claude Code lists it too).
 *Assisted* (default): it builds alone and stops for every question.

@@ -566,7 +566,7 @@ def main():
         trusted_in_claude(t["tree"])
         assert "session.trusted" in kinds(tid)
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
-        status_is(tid, "ended")
+        status_is(tid, "ready")  # you drove it: its checks and review ran
         assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})[0] == 200
 
     @scenario
@@ -972,6 +972,458 @@ def main():
         assert k.count("checks.finished") == 1 and "build.continue" not in k, k
         assert t["checks"]["passed"] and t["review"]["approved"] and t["fix_attempts"] == 0
         call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    # ── after a session you drove: its checks and review run by themselves ──
+
+    def say(tid, text):
+        code, b = call("POST", f"/api/cm/tasks/{tid}/send", {"text": text})
+        assert code == 200, b
+
+    def live(tid):
+        """The card's session, up and taking input; its worktree."""
+        t = wait_for(lambda: (x := task(tid))["status"] == "building" and x["pane"] and x, f"{tid}: a live session")
+        wait_for(lambda: "FAKE CLAUDE" in call("GET", f"/api/cm/tasks/{tid}/screen")[1].get("text", ""), "the session is up")
+        return t, crow_dir / "trees" / t["tree"]
+
+    def work(wt, files, commit=True):
+        """What a session leaves behind: `files` written, and committed."""
+        for name, text in files.items():
+            (wt / name).parent.mkdir(parents=True, exist_ok=True)
+            (wt / name).write_text(text)
+        if commit:
+            git("add", "-A", cwd=wt)
+            git("commit", "-qm", "by hand", cwd=wt)
+
+    def after_last(tid, kind):
+        """The kinds journaled after the last `kind`."""
+        ks = kinds(tid)
+        return ks[len(ks) - ks[::-1].index(kind):]
+
+    def claudes_in(wt):
+        """Fake claudes (and checks) running with this worktree as their folder."""
+        n = []
+        for p in Path("/proc").iterdir():
+            try:
+                if p.name.isdigit() and os.path.realpath(p / "cwd") == os.path.realpath(wt):
+                    argv = (p / "cmdline").read_bytes().split(b"\0")
+                    if any(a.endswith(b"fakebin/claude") for a in argv[:3]) or b"check.sh" in argv:
+                        n.append((int(p.name), argv[:4]))
+            except OSError:
+                pass
+        return n
+
+    def reopen(tid):
+        return call("POST", f"/api/cm/tasks/{tid}/reopen", timeout=60)
+
+    PASSES, FAILS = "echo checking\nexit 0\n", "echo 'FAILED test_x'\nexit 1\n"
+
+    @scenario
+    def session_end_runs_checks_and_review():
+        tid = planned_and_approved("[m] Handmade", "manual")
+        t, wt = live(tid)
+        pane = t["pane"]
+        work(wt, {"src/hand.txt": "mine\n", "check.sh": "sleep 1\n" + PASSES})
+        say(tid, "/exit")
+        mid = wait_for(lambda: (x := task(tid))["phase"] in ("checks", "review") and x, "its checks started by themselves")
+        assert mid["pane"] is None and mid["status"] == "building", "Crowmark's own run, not your session"
+        t = status_is(tid, "ready")
+        ended = [e for e in journal(tid) if e["kind"] == "build.ended"][-1]["data"]
+        assert ended["exit_status"] == 0 and ended["check_next"] is True, ended
+        assert after_last(tid, "build.ended") == ["step.started", "step.started", "checks.finished", "step.started", "run.finished", "review.finished", "task.ready"], kinds(tid)
+        first = [e["data"] for e in journal(tid) if e["kind"] == "step.started"][0]
+        assert first == {"phase": "checks", "after_session": True, "mode": "manual"}, first
+        assert t["checks"]["passed"] and t["review"]["approved"] and t["pane"] is None and t["driven"] is True, t
+        assert not runs_log("Handmade", "build"), "nothing built but you"
+        assert call("GET", f"/api/cm/tasks/{tid}/screen")[0] == 409, "the session's terminal is gone"
+        assert t["pushed"] is None, "sending stays yours"
+
+        # Reopen from Ready: the same conversation; its end runs them again.
+        sid = t["session_id"]
+        assert reopen(tid)[0] == 200
+        t, _ = live(tid)
+        assert t["session_id"] == sid and t["pane"] != pane and t["build_sessions"] == 2, t
+        say(tid, "/exit")
+        status_is(tid, "ready")
+        assert kinds(tid).count("checks.finished") == 2 and len(runs_log("Handmade", "review")) == 2
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, b
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})[0] == 200
+
+    @scenario
+    def session_that_changed_nothing_stays_ended():
+        nonlocal sy
+        tid = planned_and_approved("[m] Only looked", "manual")
+        live(tid)
+        say(tid, "/exit")
+        wait_for(lambda: "checks.skipped" in kinds(tid), "looked for changes")
+        t = task(tid)
+        assert t["status"] == "ended" and t["check_next"] is False and t["waiting"] is None, t
+        assert "FAKE CLAUDE" in call("GET", f"/api/cm/tasks/{tid}/screen")[1]["text"], "the last screen stays"
+        stop(sy)
+        sy = start()
+        time.sleep(1)
+        assert task(tid)["status"] == "ended" and after_last(tid, "build.ended") == ["checks.skipped"], kinds(tid)
+        assert call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})[0] == 200
+
+    @scenario
+    def failed_cancelled_or_restarted_sessions_run_no_checks():
+        nonlocal sy
+        # Claude failed (here within seconds): its work waits for you.
+        tid = planned_and_approved("[m] Crashed", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": PASSES})
+        say(tid, "/fail")
+        t = status_is(tid, "ended")
+        assert t["exit_status"] == 3 and t["check_next"] is False and t["note"].startswith("Claude exited:"), t
+        # Crowmark restarted under another: the same.
+        other = planned_and_approved("[m] Interrupted", "manual")
+        _, wt2 = live(other)
+        work(wt2, {"check.sh": PASSES})
+        stop(sy)
+        sy = start()
+        t = status_is(other, "ended")
+        assert t["check_next"] is False and "restarted" in t["note"], t
+        # And a cancelled one.
+        gone = planned_and_approved("[m] Dropped", "manual")
+        _, wt3 = live(gone)
+        work(wt3, {"check.sh": PASSES})
+        assert call("POST", f"/api/cm/tasks/{gone}/cancel", {}, timeout=30)[0] == 200
+        time.sleep(1.5)
+        assert task(gone)["status"] == "cancelled"
+        for x in (tid, other, gone):
+            assert not {"step.started", "checks.skipped", "checks.finished"} & set(kinds(x)), kinds(x)
+        # Reopened and left as usual, it goes on.
+        assert reopen(other)[0] == 200
+        live(other)
+        say(other, "/exit")
+        status_is(other, "ready")
+        for x, o in ((tid, "failed"), (other, "done")):
+            assert call("POST", f"/api/cm/tasks/{x}/finish", {"outcome": o})[0] == 200
+
+    @scenario
+    def paused_or_stopped_checks_wait():
+        nonlocal sy
+        tid = planned_and_approved("[m] Patient", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": PASSES})
+        assert call("POST", "/api/cm/dispatch/pause")[0] == 200
+        try:
+            say(tid, "/exit")
+            t = status_is(tid, "ended")
+            time.sleep(1)
+            t = task(tid)
+            assert t["status"] == "ended" and t["check_next"] and "paused" in t["waiting"], t
+            row = [x for x in call("GET", "/api/cm/state")[1]["tasks"] if x["id"] == tid][0]
+            assert row["check_next"] is True and row["waiting"] == t["waiting"] and row["build_sessions"] == 1, row
+            # A restart keeps them waiting; then the sandbox is stopped too.
+            stop(sy)
+            sy = start()
+            assert task(tid)["check_next"] is True
+            code, b = call("POST", "/api/cm/workspaces/builds/stop", timeout=90)
+            assert code == 200, b
+        finally:
+            assert call("POST", "/api/cm/dispatch/resume")[0] == 200
+        time.sleep(1)
+        t = task(tid)
+        assert t["status"] == "ended" and t["check_next"] and "sandbox stopped" in t["waiting"], t
+        boxes = json.loads((sbx_state / "sandboxes.json").read_text())
+        assert boxes["crow-e2e-1-1"]["status"] == "stopped", "waiting doesn't wake it"
+        assert after_last(tid, "build.ended") == [], kinds(tid)
+        assert call("POST", "/api/cm/workspaces/builds/start")[0] == 200
+        status_is(tid, "ready")
+        assert kinds(tid).count("checks.finished") == 1
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def uncommitted_work_is_checked_and_held_back():
+        """As an assisted build's: the checks run on it, the reviewer and you
+        see it in the diff, and Send refuses until it's committed."""
+        tid = planned_and_approved("[m] Loose ends", "manual")
+        _, wt = live(tid)
+        work(wt, {"src/loose.txt": "not committed\n", "check.sh": "grep -q committed src/loose.txt\n"}, commit=False)
+        say(tid, "/exit")
+        t = status_is(tid, "ready")
+        assert t["checks"]["passed"], t["checks"]
+        rid = runs_log("Loose", "review")[-1]["rid"]
+        assert "not committed" in call("GET", f"/api/cm/runs/{rid}/transcript")[1]["prompt"], "the reviewer reads it"
+        assert "src/loose.txt" in call("GET", f"/api/cm/tasks/{tid}/diff")[1]["files"]
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and "2 uncommitted file(s)" in b["detail"], b
+        assert reopen(tid)[0] == 200
+        live(tid)
+        work(wt, {})
+        say(tid, "/exit")
+        status_is(tid, "ready")
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, b
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def no_checks_goes_straight_to_review():
+        tid = planned_and_approved("[m][emptychecks] Words only", "manual")
+        assert task(tid)["plan"]["checks"] == []
+        _, wt = live(tid)
+        work(wt, {"README.md": "better words\n"})
+        say(tid, "/exit")
+        t = status_is(tid, "ready")
+        assert t["checks"] is None and t["review"]["approved"], t
+        assert [e["data"]["phase"] for e in journal(tid) if e["kind"] == "step.started"] == ["review", "review"], journal(tid)
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def failing_checks_stop_and_you_choose():
+        tid = planned_and_approved("[m][checkfail][tech] Wonky", "manual")
+        t, wt = live(tid)
+        work(wt, {"check.sh": FAILS})
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "checks" and "FAILED test_x" in t["question"]["failing"][0], t["question"]
+        time.sleep(1)
+        assert task(tid)["status"] == "needs_you" and not runs_log("Wonky", "build") and not runs_log("Wonky", "review"), "no builder on its own"
+        # Reopen from there; still failing: back to you again.
+        assert reopen(tid)[0] == 200
+        t, _ = live(tid)
+        assert t["question"] is None and t["take_over"] is False, t
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        assert kinds(tid).count("checks.finished") == 2 and not runs_log("Wonky", "build")
+        # You ask for a background build: it's told what failed, and a manual
+        # card's questions all come to you (nothing is answered for you).
+        code, b = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "Fix it."})
+        assert code == 200, b
+        t = status_is(tid, "ready")
+        prompt = [e["data"]["prompt"] for e in journal(tid) if e["kind"] == "build.continue"]
+        assert len(prompt) == 1 and "FAILED test_x" in prompt[0] and "Fix it." in prompt[0], prompt
+        assert len(runs_log("Wonky", "build")) == 1 and not runs_log("Wonky", "auto_answer")
+        assert t["build_sessions"] == 2 and t["driven"] is False and t["approval"]["mode"] == "manual", t
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def review_notes_stop_and_you_choose():
+        tid = planned_and_approved("[m][reviewfix] Nitpicked", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": PASSES})
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "review" and "empty case" in t["question"]["notes"], t["question"]
+        time.sleep(1)
+        assert not runs_log("Nitpicked", "build") and "build.continue" not in kinds(tid)
+        code, b = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "Do that."})
+        assert code == 200, b
+        status_is(tid, "ready")
+        prompt = [e["data"]["prompt"] for e in journal(tid) if e["kind"] == "build.continue"][0]
+        assert "empty case" in prompt and "Do that." in prompt, prompt
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def reopen_stops_running_checks_and_review():
+        tid = planned_and_approved("[m][slowreview] Impatient", "manual")
+        _, wt = live(tid)
+        # A check that ignores a polite stop, and would write in your worktree.
+        work(wt, {"check.sh": "trap '' TERM\necho $$ > ../check-pid\nfor i in $(seq 60); do sleep 1; done\necho late > late.txt\n"})
+        say(tid, "/exit")
+        wait_for(lambda: (wt.parent / "check-pid").exists(), "the check is running")
+        pid = int((wt.parent / "check-pid").read_text())
+        code, m = call("POST", "/api/cm/master", {"question": "how is it going?"}, timeout=30)
+        assert code == 200, m
+        snap = json.loads((sbx_state / "master.log").read_text().splitlines()[-1])["prompt"].split("```json\n", 1)[1].split("\n```", 1)[0]
+        me = [x for x in json.loads(snap)["tasks"] if x["id"] == tid][0]
+        assert me["interactive"] is False and me["phase"] == "checks", "the master agent sees a background run"
+        # Two clicks at once: one session, and only after the check is gone.
+        got = []
+        ts = [threading.Thread(target=lambda: got.append(reopen(tid))) for _ in range(2)]
+        [x.start() for x in ts]
+        [x.join() for x in ts]
+        assert sorted(c for c, _ in got) in ([200, 409], [409, 200]), got
+        assert not os.path.exists(f"/proc/{pid}"), "the check was stopped before the session opened"
+        t, _ = live(tid)
+        assert len(claudes_in(wt)) == 1, claudes_in(wt)
+        assert after_last(tid, "step.stopped").count("build.started") == 1 and "checks.finished" not in kinds(tid) and "question.asked" not in kinds(tid), kinds(tid)
+        assert [e["data"]["phase"] for e in journal(tid) if e["kind"] == "step.stopped"] == ["checks"]
+        # During the review.
+        work(wt, {"check.sh": PASSES})
+        say(tid, "/exit")
+        rid = wait_for(lambda: runs_log("Impatient", "review"), "review started")[-1]["rid"]
+        wait_for(lambda: (sbx_state / f"hanging-{rid}").exists(), "review going")
+        code, b = reopen(tid)
+        assert code == 200, b
+        assert (sbx_state / f"interrupted-{rid}").exists(), "stopped before the session opened"
+        t, _ = live(tid)
+        assert t["review"] is None and "question.asked" not in kinds(tid), t
+        assert not (wt / "late.txt").exists()
+        say(tid, "/exit")
+        status_is(tid, "ready")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def reopen_races_the_start_of_the_checks():
+        tid = planned_and_approved("[m] Racer", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": "sleep 0.3\n" + PASSES})
+        for i in range(6):
+            opened = len([k for k in kinds(tid) if k == "build.started"])
+            say(tid, "/exit")
+            wait_for(lambda: task(tid)["pane"] is None or task(tid)["status"] != "building", "left")
+            time.sleep(0.12 * i)
+            got = []
+            ts = [threading.Thread(target=lambda: got.append(reopen(tid))) for _ in range(3)]
+            [x.start() for x in ts]
+            [x.join() for x in ts]
+            assert [c for c, _ in got].count(200) == 1 and {c for c, _ in got} <= {200, 409}, got
+            live(tid)
+            assert len(claudes_in(wt)) == 1, (i, claudes_in(wt))
+            assert len([k for k in kinds(tid) if k == "build.started"]) == opened + 1
+        # Nothing of the stopped steps lands later.
+        time.sleep(1.5)
+        assert task(tid)["status"] == "building" and task(tid)["pane"], task(tid)
+        say(tid, "/exit")
+        status_is(tid, "ready")
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def cancel_stops_a_running_check():
+        tid = planned_and_approved("[m] Called off", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": "echo $$ > ../cancel-pid\nsleep 60\n"})
+        say(tid, "/exit")
+        wait_for(lambda: (wt.parent / "cancel-pid").exists() and (wt.parent / "cancel-pid").read_text().strip(), "the check is running")
+        pid = int((wt.parent / "cancel-pid").read_text())
+        assert call("POST", f"/api/cm/tasks/{tid}/cancel", {})[0] == 200
+        wait_for(lambda: not os.path.exists(f"/proc/{pid}"), "the check stopped in the sandbox")
+        time.sleep(0.5)
+        assert task(tid)["status"] == "cancelled" and "checks.finished" not in kinds(tid)
+
+    @scenario
+    def restart_mid_checks_after_a_session():
+        nonlocal sy
+        tid = planned_and_approved("[m][slowreview] Comeback", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": "echo $$ >> ../restart-pids\n[ $(wc -l < ../restart-pids) -gt 1 ] || sleep 60\n"})
+        say(tid, "/exit")
+        pids = wt.parent / "restart-pids"
+        wait_for(lambda: pids.exists() and pids.read_text().strip(), "the check is running")
+        sy.kill()
+        sy.wait()
+        sy = start()
+        # The check left behind is stopped, then the checks run again; no session opens.
+        assert not os.path.exists(f"/proc/{pids.read_text().split()[0]}"), "never two checks in the worktree"
+        rid = wait_for(lambda: runs_log("Comeback", "review"), "review started")[-1]["rid"]
+        wait_for(lambda: (sbx_state / f"hanging-{rid}").exists(), "review going")
+        sy.kill()
+        sy.wait()
+        sy = start()
+        t = status_is(tid, "ready")
+        k = kinds(tid)
+        assert k.count("build.started") == 1 and k.count("step.resumed") == 2 and k.count("checks.finished") == 1, k
+        assert "build.continue" not in k and not runs_log("Comeback", "build") and len(pids.read_text().split()) == 2, k
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def terraform_after_a_session():
+        # Yours to change: it goes on to Ready, and can be sent. Terraform isn't run for you.
+        tid = planned_and_approved("[m][tf][tfcheck] Infra by hand", "manual")
+        _, wt = live(tid)
+        work(wt, {"infra/main.tf": 'resource "null_resource" "y" {}\n', "check.sh": PASSES})
+        say(tid, "/exit")
+        t = status_is(tid, "ready")
+        assert t["checks"]["not_run"] == ["terraform validate"] and [r["cmd"] for r in t["checks"]["results"]] == ["bash check.sh"], t["checks"]
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 200, b
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        # A background build since your session: it needs you again.
+        tid = planned_and_approved("[m][checkfail] Infra and help", "manual")
+        _, wt = live(tid)
+        work(wt, {"infra/main.tf": 'resource "null_resource" "z" {}\n', "check.sh": FAILS})
+        say(tid, "/exit")
+        assert status_is(tid, "needs_you")["question"]["source"] == "checks"
+        assert call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "Fix it."})[0] == 200
+        t = wait_for(lambda: (x := task(tid))["status"] == "needs_you" and x["question"]["source"] == "terraform" and x, "stopped for terraform")
+        assert "background build" in t["question"]["text"] and "infra/main.tf" in t["question"]["files"], t["question"]
+        for path, body in (("push", {}), ("finish", {"outcome": "done"}), ("answer", {"text": "go"})):
+            code, b = call("POST", f"/api/cm/tasks/{tid}/{path}", body)
+            assert code == 409 and "terraform" in b["detail"], (path, b)
+        assert reopen(tid)[0] == 200
+        live(tid)
+        say(tid, "/exit")
+        status_is(tid, "ready")
+        assert call("POST", f"/api/cm/tasks/{tid}/push", {})[0] == 200
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def credentials_after_a_session_stop_it():
+        tid = planned_and_approved("[m] Keyed", "manual")
+        _, wt = live(tid)
+        work(wt, {"check.sh": PASSES, "src/conf.py": 'K = "' + "AKIA" + "QQQQ3333RRRR4444" + '"\n'})
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "secrets" and "Reopen the session" in t["question"]["text"], t["question"]
+        assert "checks.finished" not in kinds(tid) and not runs_log("Keyed", "review")
+        code, b = call("POST", f"/api/cm/tasks/{tid}/push", {})
+        assert code == 409 and b["info"]["secrets"], b
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "failed"})
+
+    @scenario
+    def budget_holds_for_checks_after_a_session():
+        # The fake's review takes 3 turns: the first one uses the budget up.
+        tid = planned_and_approved("[m] Frugal", "manual", budget={"turns": 3})
+        _, wt = live(tid)
+        work(wt, {"check.sh": PASSES})
+        say(tid, "/exit")
+        assert status_is(tid, "ready")["spent"]["turns"] == 3
+        assert reopen(tid)[0] == 200
+        live(tid)
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        assert t["question"]["source"] == "budget" and t["question"]["then"] == "checks", t["question"]
+        assert len(runs_log("Frugal", "review")) == 1
+        code, b = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": ""})
+        assert code == 409 and "add budget" in b["detail"], b
+        code, b = call("POST", f"/api/cm/tasks/{tid}/answer", {"text": "", "add_budget": {"turns": 10}})
+        assert code == 200, b
+        status_is(tid, "ready")
+        assert not runs_log("Frugal", "build") and "build.continue" not in kinds(tid), "budget for the checks isn't a build run"
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def taken_over_builds_are_checked_too():
+        # Auto, taken over: what you drove comes to you, even in auto mode.
+        tid = planned_and_approved("[m][ask] Borrowed", "auto")
+        status_is(tid, "needs_you")
+        built = len(runs_log("Borrowed", "build"))
+        assert call("POST", f"/api/cm/tasks/{tid}/takeover")[0] == 200
+        t, wt = live(tid)
+        assert t["take_over"] is True
+        work(wt, {"check.sh": FAILS})
+        say(tid, "/exit")
+        t = status_is(tid, "needs_you")
+        time.sleep(1)
+        t = task(tid)
+        assert t["status"] == "needs_you" and t["question"]["source"] == "checks" and t["fix_attempts"] == 0, t
+        assert len(runs_log("Borrowed", "build")) == built and t["take_over"] is False
+        assert reopen(tid)[0] == 200
+        live(tid)
+        work(wt, {"check.sh": PASSES})
+        say(tid, "/exit")
+        t = status_is(tid, "ready")
+        assert t["build_sessions"] == 2 and len(runs_log("Borrowed", "build")) == built, t
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+        # A build of its own that you never drove isn't reopened.
+        tid = planned_and_approved("[m] Untouched", "assisted")
+        status_is(tid, "ready")
+        code, b = reopen(tid)
+        assert code == 409 and "ready" in b["detail"], b
+        call("POST", f"/api/cm/tasks/{tid}/finish", {"outcome": "done"})
+
+    @scenario
+    def replay_gives_the_same_cards():
+        nonlocal sy
+        wait_for(lambda: all(t["status"] not in ("planning", "building", "approved", "queued") for t in call("GET", "/api/cm/state")[1]["tasks"]), "all quiet")
+        ids = [t["id"] for t in call("GET", "/api/cm/state")[1]["tasks"]]
+        before = {i: task(i) for i in ids}
+        stop(sy)
+        sy = start()
+        for i in ids:
+            assert task(i) == before[i], (before[i], task(i))
 
     @scenario
     def hand_opened_sessions_count():

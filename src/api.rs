@@ -87,7 +87,7 @@ async fn state(State(ctx): State<Ctx>) -> Json<Value> {
         "plan_title": t.plan.as_ref().and_then(|p| p.title.clone()),
         "mode": t.approval.as_ref().map(|b| b.mode.clone()), "phase": t.phase, "question": t.question,
         "spent": t.spent, "take_over": t.take_over, "sandbox": t.sandbox, "plan_model": t.plan_model, "pushed": t.pushed,
-        "secrets": t.secrets.len(),
+        "secrets": t.secrets.len(), "build_sessions": t.build_sessions, "check_next": t.check_next,
     })).collect();
     let workspaces: Vec<Value> = {
         let st = app.state.lock().unwrap();

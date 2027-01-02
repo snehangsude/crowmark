@@ -7,7 +7,8 @@
 //!   → `plan.ready` → user approves the exact binding → `task.approved`, card → in_progress
 //!   → manual mode: `build.started` — a terminal session Crowmark runs, resuming
 //!     the planning session; you drive it (or type into it from the API/UI)
-//!   → `build.ended` when the session exits → you mark it done/failed, or reopen it
+//!   → `build.ended` when the session exits → if it changed anything, its checks and
+//!     review run as below; reopen it at any point to carry on
 //!   → assisted / auto: headless steps in `auto.rs` (questions → Needs You, checks, review → Ready)
 
 use serde_json::{json, Value};
@@ -87,6 +88,10 @@ pub struct App {
     pub(crate) ws_edit: tokio::sync::Mutex<()>,
     /// Cards whose session is being opened right now (see `claim_opening`).
     pub(crate) opening: Mutex<HashSet<String>>,
+    /// Cards a headless step job is working on, until all of it is over (its
+    /// processes in the sandbox included). One job per card at a time, and no
+    /// session is reopened while one is here.
+    pub(crate) steps: Mutex<HashSet<String>>,
     /// workspace/tree → held while a card's worktree is made or removed, so
     /// a killed planning run and the next attempt never race for it.
     tree_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -123,7 +128,7 @@ impl App {
         let app = Arc::new(App {
             cfg, workspaces: RwLock::new(workspaces), agents: Mutex::new(HashMap::new()), live: broadcast::channel(1024).0,
             journal, state: Mutex::new(state), board: BoardLink(board), wake: Notify::new(), ws_edit: tokio::sync::Mutex::new(()),
-            tree_locks: Mutex::new(HashMap::new()), opening: Mutex::new(HashSet::new()),
+            tree_locks: Mutex::new(HashMap::new()), opening: Mutex::new(HashSet::new()), steps: Mutex::new(HashSet::new()),
             cursor: AtomicU64::new(cursor), cursor_path, cancels: Mutex::new(HashMap::new()), external: Mutex::new(HashMap::new()),
             samples: Mutex::new(HashMap::new()), sampling: Mutex::new(HashSet::new()), stopping: Mutex::new(HashSet::new()),
             idle: Mutex::new(HashMap::new()), growing: Mutex::new(HashMap::new()), grow_failed: Mutex::new(HashMap::new()),
@@ -285,16 +290,26 @@ impl App {
     /// process watching it any more: put it back in the queue.
     fn recover(&self) -> Result<(), String> {
         // Headless build steps in flight: stop the orphaned run, then queue the step again.
-        let headless: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
+        struct Step { id: String, run: Option<String>, sb: Option<String>, prompt: Option<String>, phase: Option<String>, check: Option<(String, usize)> }
+        let headless: Vec<Step> = {
             let st = self.state.lock().unwrap();
             st.tasks.values().filter(|t| t.status == Status::Building && t.pane.is_none())
-                .map(|t| (t.id.clone(), t.current_run.clone(), self.sandbox_of(t), t.next_prompt.clone(), t.phase.clone())).collect()
+                .map(|t| Step {
+                    id: t.id.clone(), run: t.current_run.clone(), sb: self.sandbox_of(t), prompt: t.next_prompt.clone(), phase: t.phase.clone(),
+                    check: t.check_run.clone().map(|c| (c, t.plan.as_ref().map(|p| p.checks.len()).unwrap_or(0))),
+                }).collect()
         };
-        for (id, run, sb, prompt, phase) in headless {
-            if let (Some(run), Some(sb)) = (run, sb) {
-                let killed = crate::slot::headless::kill_in_sandbox(&sb, &run);
+        for Step { id, run, sb, prompt, phase, check } in headless {
+            if let (Some(run), Some(sb)) = (run, &sb) {
+                let killed = crate::slot::headless::kill_in_sandbox(sb, &run);
                 if killed {
                     self.record(Some(&id), "run.killed", "crowmark", json!({"run_id": run, "orphaned": true}))?;
+                }
+            }
+            // A check may still be running in the worktree: stop it before it runs again.
+            if let (Some(sb), Some((check, n))) = (&sb, check) {
+                for i in 0..n {
+                    crate::slot::headless::kill_in_sandbox(sb, &format!("{check}-{i}"));
                 }
             }
             // The build was done: run the checks or the review again, not the build.
@@ -526,7 +541,7 @@ impl App {
             if !crate::BUILD_MODES.contains(&mode.as_str()) {
                 return Some(format!("{mode} builds aren't available yet"));
             }
-        } else if t.status != Status::Queued {
+        } else if t.status != Status::Queued && !(t.status == Status::Ended && t.check_next) {
             return None;
         }
         if self.state.lock().unwrap().is_held(t.workspace.as_deref()) {
@@ -536,7 +551,7 @@ impl App {
             return Some("paused: no new cards start".into());
         }
         let ws = self.workspace(t.workspace.as_deref()?)?;
-        if t.status == Status::Approved {
+        if t.status != Status::Queued {
             return self.room_on(&ws, &self.sandbox_of(t)?).err();
         }
         let why = self.pick_sandbox(&ws).err()?;
@@ -664,6 +679,9 @@ impl App {
                 flag.store(true, Ordering::SeqCst);
                 self.record(Some(id), "run.killed", actor, json!({"run_id": run}))?;
             }
+        }
+        if let Some(t) = &before {
+            self.stop_check(t);
         }
         // Its worktree goes when nothing was built in it yet (only a plan) or
         // the card was deleted; the branch stays either way. A cancelled
@@ -1133,7 +1151,7 @@ impl App {
 /// Takes a sandbox's name out of one of the app's "being worked on" sets
 /// (`sampling`, `stopping`) when dropped: on every way out of the task that
 /// put it there, a panic included.
-struct Unmark {
+pub(crate) struct Unmark {
     app: Arc<App>,
     set: fn(&App) -> &Mutex<HashSet<String>>,
     name: String,
@@ -1162,6 +1180,19 @@ impl Drop for Opening {
 }
 
 impl App {
+    /// Claim the one place for a headless step job of this card; None if one
+    /// is still going (or winding down after a cancel).
+    pub(crate) fn claim_step(self: &Arc<Self>, id: &str) -> Option<Unmark> {
+        self.steps.lock().unwrap().insert(id.to_string()).then(|| Unmark { app: self.clone(), set: |a| &a.steps, name: id.to_string() })
+    }
+
+    /// Stop the plan check this card is running, if one is (see `runner::run_check`).
+    pub(crate) fn stop_check(&self, t: &Task) {
+        if let Some(flag) = t.check_run.as_ref().and_then(|c| self.cancels.lock().unwrap().get(c).cloned()) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Claim the one place for opening a session for this card; None if
     /// another open is already under way.
     pub(crate) fn claim_opening(self: &Arc<Self>, id: &str) -> Option<Opening> {

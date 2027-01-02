@@ -22,6 +22,10 @@ pub(crate) const MOVED_ON: &str = "the card moved on meanwhile: look again";
 /// A session that fails sooner than this shows Claude's last words on the card.
 const QUICK_EXIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long Reopen waits for a step it stopped to be out of the worktree.
+const STEP_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+const STILL_STOPPING: &str = "the card's checks are still stopping in the sandbox: try again in a moment";
+
 /// How an interactive session starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Start {
@@ -101,7 +105,7 @@ impl App {
                 return;
             }
             let mut v: Vec<Task> = st.tasks.values()
-                .filter(|t| t.status == Status::Approved && t.approval.as_ref().map(|b| b.mode.as_str()) == Some("manual"))
+                .filter(|t| t.status == Status::Approved && !t.next_is_headless())
                 .filter(|t| !st.is_held(t.workspace.as_deref()))
                 .cloned().collect();
             v.sort_by_key(|t| t.queued_seq);
@@ -126,9 +130,13 @@ impl App {
         let Some(_opening) = self.claim_opening(&t.id) else {
             return if start == Start::New { Ok(false) } else { Err(MOVED_ON.to_string()) };
         };
+        // Never two of them in the worktree: a step that was stopped for this is over first.
+        if start == Start::Reopen {
+            self.step_over(&t.id).await?;
+        }
         let wants = |n: &Task| match start {
             Start::New => n.status == Status::Approved && !n.take_over && n.approval_digest == t.approval_digest,
-            Start::Reopen => n.status == Status::Ended,
+            Start::Reopen => reopens_from(n) && n.status == t.status,
             Start::TakeOver => matches!(n.status, Status::Approved | Status::NeedsYou | Status::Ready | Status::Building) && n.status == t.status,
         };
         let t = &match self.state.lock().unwrap().tasks.get(&t.id).cloned() {
@@ -309,13 +317,20 @@ impl App {
                             tail = Some(lines);
                         }
                     }
-                    json!({"exit_status": status, "reason": reason, "screen_tail": tail})
+                    // Claude left as asked (/exit, Ctrl+C or Ctrl+D twice: all
+                    // exit 0): the checks and the review are next. Not when it
+                    // failed, nor when Crowmark is closing it.
+                    let check = status == Some(0) && !self.term.closing();
+                    json!({"exit_status": status, "reason": reason, "screen_tail": tail, "check_next": check})
                 }
-                Pane::Gone => json!({"exit_status": null, "reason": "the session closed when Crowmark restarted: reopen to continue it"}),
+                Pane::Gone => json!({"exit_status": null, "reason": "the session closed when Crowmark restarted: reopen to continue it", "check_next": false}),
             };
             // Re-check under the journal: a cancel may have landed meanwhile.
-            if self.state.lock().unwrap().tasks.get(&id).map(|t| t.status) == Some(Status::Building) {
-                let _ = self.record(Some(&id), "build.ended", "crowmark", data);
+            let ended = self.record_if(Some(&id), vec![("build.ended", "crowmark", data)], |st| match st.tasks.get(&id) {
+                Some(t) if t.status == Status::Building && t.pane.as_deref() == Some(&pane) => Ok(()),
+                _ => Err(ApiError::Conflict(String::new(), json!({}))),
+            });
+            if ended.is_ok() {
                 self.wake.notify_one();
             }
         }
@@ -441,19 +456,98 @@ impl App {
         Ok(json!({"text": text, "alive": state == Pane::Alive, "status": t.status, "rows": rows, "cols": cols, "attached": self.term.viewers(&pane)}))
     }
 
+    /// Open the card's session again: after it ended, or from where its
+    /// checks and review left the card (stopped for you, or Ready). While a
+    /// step of Crowmark's own runs (or waits to), that step is stopped first
+    /// and the session opens once nothing of it is left in the worktree.
     pub async fn reopen(self: &Arc<Self>, id: &str) -> Result<Value, ApiError> {
-        let t = self.task_in(id, &[Status::Ended])?;
-        if self.state.lock().unwrap().paused {
-            return Err(ApiError::Conflict("paused: no new cards start".into(), json!({})));
+        // (Again when its checks start, or end, under the request.)
+        for _ in 0..5 {
+            let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
+            let stepping = matches!(t.status, Status::Approved | Status::Building) && t.pane.is_none() && t.had_session();
+            if !stepping && !reopens_from(&t) {
+                return Err(ApiError::Conflict(format!("task is {}: only a card whose session ended can be reopened", format!("{:?}", t.status).to_lowercase()), json!({})));
+            }
+            {
+                let st = self.state.lock().unwrap();
+                if st.paused {
+                    return Err(ApiError::Conflict("paused: no new cards start".into(), json!({})));
+                }
+                if st.is_held(t.workspace.as_deref()) {
+                    return Err(ApiError::Conflict(crate::app::HELD.into(), json!({})));
+                }
+            }
+            // (A running step holds the place the session takes.)
+            if t.status != Status::Building {
+                if let Some(why) = self.admission_reason(&t) {
+                    return Err(ApiError::Conflict(why, json!({})));
+                }
+            }
+            let stopped = if stepping {
+                let phase = t.phase.clone().or(t.resume.clone()).unwrap_or_else(|| "build".into());
+                let same = |st: &crate::state::State| match st.tasks.get(id) {
+                    Some(n) if n.status == t.status && n.pane.is_none() => Ok(()),
+                    _ => Err(ApiError::Conflict(String::new(), json!({}))),
+                };
+                let mut now = None;
+                match self.record_if(Some(id), vec![("step.stopped", "you", json!({"phase": phase, "reason": "you reopened the session"}))],
+                    |st| { same(st)?; now = st.tasks.get(id).cloned(); Ok(()) }) {
+                    Ok(_) => {}
+                    Err(ApiError::Conflict(..)) => continue,
+                    Err(e) => return Err(e),
+                }
+                self.stop_step_runs(now.as_ref().unwrap_or(&t));
+                Some(phase)
+            } else {
+                None
+            };
+            if let Some(old) = &t.pane {
+                self.term.stop(old).await;
+            }
+            let Some(now) = self.state.lock().unwrap().tasks.get(id).cloned() else { continue };
+            let opened = self.open_session(&now, Start::Reopen).await;
+            if matches!(opened, Ok(true)) {
+                return Ok(json!({"ok": true}));
+            }
+            // No session after all: the checks that were stopped for it run again.
+            if stopped.as_deref().is_some_and(|p| p == "checks" || p == "review") {
+                let _ = self.record_if(Some(id), vec![("step.resumed", "crowmark", json!({"phase": "checks", "reason": "the session couldn't be reopened"}))], |st| match st.tasks.get(id) {
+                    Some(n) if n.status == Status::Ended && !self.opening.lock().unwrap().contains(id) => Ok(()),
+                    _ => Err(ApiError::Conflict(String::new(), json!({}))),
+                });
+                self.wake.notify_one();
+            }
+            match opened {
+                Err(e) if e == MOVED_ON && stopped.is_none() && self.state.lock().unwrap().tasks.get(id).is_some_and(|n| n.pane.is_none() && n.status != t.status) => continue,
+                Err(e) => return Err(session_error(e)),
+                _ => return Err(ApiError::Conflict(self.admission_reason(&t).unwrap_or("no room".into()), json!({}))),
+            }
         }
-        if let Some(old) = &t.pane {
-            self.term.stop(old).await;
+        Err(ApiError::Conflict(MOVED_ON.into(), json!({})))
+    }
+
+    /// Stop what a card's headless step is running (`t`: the card in that step).
+    fn stop_step_runs(&self, t: &Task) {
+        if let Some(run) = &t.current_run {
+            let flag = self.cancels.lock().unwrap().get(run).cloned();
+            if let Some(flag) = flag {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.record(Some(&t.id), "run.killed", "you", json!({"run_id": run, "reason": "session reopened"}));
+            }
         }
-        match self.open_session(&t, Start::Reopen).await {
-            Ok(true) => Ok(json!({"ok": true})),
-            Ok(false) => Err(ApiError::Conflict(self.admission_reason(&t).unwrap_or("no room".into()), json!({}))),
-            Err(e) => Err(session_error(e)),
+        self.stop_check(t);
+    }
+
+    /// Wait until no step job of the card is left (see `App::steps`).
+    async fn step_over(&self, id: &str) -> Result<(), String> {
+        let end = std::time::Instant::now() + STEP_STOP_LIMIT;
+        while self.steps.lock().unwrap().contains(id) {
+            if std::time::Instant::now() > end {
+                return Err(STILL_STOPPING.into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        Ok(())
     }
 
     pub async fn finish(self: &Arc<Self>, id: &str, outcome: &str, note: Option<&str>, actor: &str) -> Result<(), ApiError> {
@@ -549,6 +643,11 @@ impl App {
     }
 }
 
+/// May a session of yours be opened again from where the card is (nothing running)?
+fn reopens_from(t: &Task) -> bool {
+    matches!(t.status, Status::Ended | Status::NeedsYou | Status::Ready) && t.had_session()
+}
+
 /// Why a card can't be marked `outcome` as it is, if so.
 fn finish_refused(t: &Task, outcome: &str) -> Option<&'static str> {
     let terraform = t.question.as_ref().and_then(|q| q.get("source")).and_then(|v| v.as_str()) == Some("terraform");
@@ -559,7 +658,7 @@ fn finish_refused(t: &Task, outcome: &str) -> Option<&'static str> {
 /// Why a session couldn't be opened, as an API error: what you can fix
 /// (stopped sandboxes, a removed worktree, a removed workspace) is 409.
 pub(crate) fn session_error(e: String) -> ApiError {
-    let yours = e == crate::app::HELD || e == MOVED_ON || e.contains("worktree") || e.contains("workspace was removed");
+    let yours = e == crate::app::HELD || e == MOVED_ON || e == STILL_STOPPING || e.contains("worktree") || e.contains("workspace was removed");
     if yours { ApiError::Conflict(e, json!({})) } else { ApiError::Internal(e) }
 }
 
@@ -582,6 +681,7 @@ pub fn build_prompt(t: &Task, b: &Binding, plan_in_context: bool) -> String {
             }
         }
     }
+    p.push_str("\nWhen the user ends the session, Crowmark runs the checks and a review.\n");
     p.push_str(&format!("\nCommit on this worktree's branch. Approval: {} (budget: {}).\n",
         &b.plan_hash[..12.min(b.plan_hash.len())], b.budget.describe()));
     p

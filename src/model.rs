@@ -104,7 +104,8 @@ impl Plan {
     }
 }
 
-fn mentions_terraform(s: &str) -> bool {
+/// Terraform (or tofu, terragrunt) is named in it: Crowmark never runs such a check itself.
+pub fn mentions_terraform(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
     s.contains("terraform") || s.contains("tofu ") || s.contains("terragrunt")
 }

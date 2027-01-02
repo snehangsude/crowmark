@@ -146,10 +146,10 @@ take-over: see the notes per route).
 | `planning` | A read-only planning run is going |
 | `awaiting_approval` | The plan is ready for you |
 | `approved` | Approved; waiting for room to build (also between headless steps) |
-| `building` | A build is running: a live session (manual, taken over, reopened) or a headless step |
-| `ended` | The manual session exited: finish it, or reopen |
-| `needs_you` | Assisted/auto: stopped for you (a question, failing checks, review notes, terraform, credentials, the budget, an error, a network block, a login, a refused tool) |
-| `ready` | Assisted/auto: built, checked and reviewed; waiting for your sign-off |
+| `building` | A build is running: a live session (manual, taken over, reopened; `pane` is set) or a headless step (`phase` is set), the checks and review after a session included |
+| `ended` | The session you drove exited. With `check_next` its checks and review start by themselves ([After a session](#after-a-session)); else finish it, or reopen |
+| `needs_you` | Stopped for you (a question, failing checks, review notes, terraform, credentials, the budget, an error, a network block, a login, a refused tool) |
+| `ready` | Built, checked and reviewed; waiting for your sign-off |
 | `done`, `failed`, `cancelled` | Finished. Only moving the card to To do again (or Retry, for `failed`) brings it back |
 
 A card that "isn't active" is one with no dispatcher record, or one in
@@ -310,7 +310,7 @@ Everything the board view needs, in one call.
 | `status` | string | a [card status](#card-statuses) |
 | `workspace` | string \| null | null if its project has no sandbox |
 | `note` | string \| null | why it's blocked, failed or cancelled; a session's notice; the finish note |
-| `waiting` | string \| null | why a `queued` or `approved` card hasn't started (paused, no room, sandbox stopped, …) |
+| `waiting` | string \| null | why a `queued` or `approved` card, or the checks of an ended session (`check_next`), haven't started (paused, no room, sandbox stopped, …) |
 | `current_run` | string \| null | the headless run going now |
 | `updated_at` | rfc3339 | |
 | `plan_title` | string \| null | |
@@ -323,6 +323,8 @@ Everything the board view needs, in one call.
 | `plan_model` | string \| null | the model that wrote the plan |
 | `pushed` | object \| null | the last push (see `branch.pushed`) |
 | `secrets` | int | credentials spotted in the plan or the diff |
+| `build_sessions` | int | live sessions opened for it |
+| `check_next` | bool | its session ended normally: checks and review are next |
 
 #### `workspaces[]`
 
@@ -405,6 +407,9 @@ never picked up. Returns the task (every field below) plus `proposal`,
 | `approval_digest` | string \| null | sha256 of the binding |
 | `pane`, `window`, `session_run` | string \| null | the live session, if any |
 | `build_sessions` | int | live sessions opened for it (manual, take-over, reopen) |
+| `driven` | bool | the last thing that built was a session you drove (no headless build run since) |
+| `check_next` | bool | its session ended normally: checks and review are next ([After a session](#after-a-session)) |
+| `check_run` | string \| null | the id of the checks running now |
 | `exit_status` | int \| null | how the last session exited |
 | `queued_seq` | int | the journal seq it was queued at |
 | `updated_at` | rfc3339 | |
@@ -423,7 +428,7 @@ never picked up. Returns the task (every field below) plus `proposal`,
 | `pushed` | object \| null | `{branch, sha, to, at, secrets_overridden}` |
 | `secrets` | array | `[{kind, file?, line?, preview}]` found in the plan or diff |
 | `late_edit` | object \| null | `{title, body}` edited after approval (the build keeps the old text) |
-| `resume` | string \| null | `checks` or `review`: the step to pick up after a restart |
+| `resume` | string \| null | `checks` or `review`: the step to pick up after a restart (or once budget was added for it) |
 | `running_since` | rfc3339 \| null | when the session it holds now started |
 | `allowed_tools` | string[] | tools you allowed for its headless runs |
 | `session_blocks` | array | network blocks seen in its live session |
@@ -605,17 +610,25 @@ Returns `{"ok": true}`. Actor: the caller.
 
 ### `POST /api/cm/tasks/{id}/answer`
 
-Answer a Needs You stop; the build carries on with the next run. Body:
+Answer a Needs You stop; the build carries on with the next run. That is
+a background build run, also on a manual card: it runs because you asked
+for it, and stops for you as an assisted one does. Body:
 
 | Field | Type | |
 |---|---|---|
-| `text` | string | required: 1–20 000 characters after trimming |
+| `text` | string | required: 1–20 000 characters after trimming (may be empty when the stop has `question.then`, below) |
 | `add_budget` | object | optional: `{turns, minutes, dollars}`, each optional (default 0); turns ≤ 500, minutes ≤ 1440, dollars 0–200, at least one above 0 |
 
 Returns `{"ok": true}`. Journaled (actor: the caller): `budget.extended` (if
 budget was added), `question.answered`, `build.continue`. The next build
 run is told your text; after failing checks it also gets each failing
-check's command, exit code and output.
+check's command, exit code and output, and after a review of a card you
+drove a session of, the reviewer's notes.
+
+When the budget was used up before the checks or the review could start,
+the stop's `question.then` names that step: added budget carries on with
+it (`step.resumed` instead of `build.continue`), not with a build run, and
+`text` is only journaled.
 
 | Status | When | `info` |
 |---|---|---|
@@ -731,7 +744,7 @@ from). Body optional: `{"allow_secrets": bool}` (default false). Returns
 | 409 | stopped because the build changed terraform | |
 | 409 | uncommitted files in the worktree | |
 | 409 | `push failed: …` (copying or landing the branch; a clone whose git settings were changed, see [diff](#get-apicmtasksiddiff)) | |
-| 409 | the branch changes terraform files and no live session was ever opened for the card | `{"files"}` |
+| 409 | the branch changes terraform files and you haven't driven a session of the card, or a background build ran since (`driven` is false) | `{"files"}` |
 | 409 | no committed changes on the branch | |
 | 409 | the changes look like credentials and `allow_secrets` isn't true | `{"secrets"}` |
 
@@ -739,6 +752,43 @@ from). Body optional: `{"allow_secrets": bool}` (default false). Returns
 
 A live session is Claude Code in a terminal Crowmark holds, in the card's
 worktree inside its sandbox: a manual build, a take-over or a reopen.
+
+### After a session
+
+Manual mode is about the build only. When a session you drove (manual,
+taken over or reopened) ends because Claude exited normally (status 0:
+`/exit`, Ctrl+C or Ctrl+D twice), the card's checks and review run by
+themselves, as after an assisted build, whatever the card's mode:
+
+1. `build.ended` with `check_next: true`; the card is `ended`.
+2. Nothing changed against `diff_base` (commits and uncommitted work):
+   `checks.skipped`, and the card stays `ended`.
+3. Else `step.started` with `after_session: true` (phase `checks`, or
+   `review` when the plan has no checks), and the card is `building` with
+   no `pane`. Credentials in the changes stop it; then the plan's checks
+   run; then the review. The card ends `ready`, or `needs_you` with what's
+   wrong.
+
+- They don't start when Claude failed (any other status), when the session
+  ended with Crowmark (stopped or restarted), or when the card was
+  cancelled.
+- While new cards are paused, the sandboxes are stopped or there is no
+  room, the card stays `ended` with `check_next: true`, `waiting` says
+  why, and they run once that's lifted. A restart of Crowmark during the
+  checks or the review resumes that step.
+- A failure never starts a build run by itself, in auto mode either:
+  [reopen](#post-apicmtasksidreopen) the session, or
+  [answer](#post-apicmtasksidanswer) to have a background build fix it.
+- Uncommitted work is treated as an assisted build's: the checks run on
+  it, the reviewer and the diff show it, and push refuses (409) until it's
+  committed.
+- Terraform you changed in the session doesn't stop it. Once a background
+  build has run since your session, it does (`question.source`
+  `terraform`) until you've been in a session again. A plan check that
+  names terraform, tofu or terragrunt is never run: it's listed in
+  `checks.not_run`.
+- The approved budget holds: used up, the card stops with
+  `question.source` `budget` and `question.then`.
 
 ### `POST /api/cm/tasks/{id}/send`
 
@@ -808,10 +858,19 @@ where Crowmark can't open one (no desktop, the Docker image): paste
 
 ### `POST /api/cm/tasks/{id}/reopen`
 
-Start a new session for an `ended` build, resuming its conversation.
-No body. Returns `{"ok": true}`.
+Start a new session for a card you drove a session of (`build_sessions`
+above 0), resuming its conversation: when it's `ended`, `needs_you` or
+`ready`, and while a headless step of it runs or waits (its checks, its
+review, a build run you asked for). A step is stopped first
+(`step.stopped`, and `run.killed` for a run), and the session opens once
+nothing of it is left in the worktree, which can take some seconds. If
+the session then can't be opened, stopped checks or a stopped review are
+put back (`step.resumed`). No body. Returns `{"ok": true}`.
 
-- **409** the card isn't `ended`.
+- **409** any other status (a live session, finished, …), or a card you
+  never drove (use [takeover](#post-apicmtasksidtakeover)).
+- **409** `the card's checks are still stopping in the sandbox: try again
+  in a moment`.
 - **409** `paused: no new cards start`.
 - **409** no room in its sandbox (`detail` says why).
 - **409** its worktree was removed, its workspace was removed, or its
@@ -1007,16 +1066,18 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `task.retried` | `title`?, `body`? (the card's text on the board when it was retried: what is planned), `reason`? |
 | `task.approved` | `binding`, `digest`, `brief` (the headless brief; null for manual) |
 | `task.cancelled` | `reason` |
-| `run.killed` | `run_id`; `reason`? (`card edited`, `card finished`, a take-over; left out when the card was cancelled: the `task.cancelled` next to it says why), or `orphaned: true` (after a restart) |
+| `run.killed` | `run_id`; `reason`? (`card edited`, `card finished`, `session reopened`, a take-over; left out when the card was cancelled: the `task.cancelled` next to it says why), or `orphaned: true` (after a restart) |
 | `run.finished` | `run_id`, `phase`, `session_id`, `exit_code`, `timed_out`, `cancelled`, `turns`, `seconds`, `dollars`, `is_error`, `block` |
-| `step.started` | `phase` (`build`, `checks`, `review`, `auto_answer`), and per phase `run_id`, `mode`, `resumed`, `tree`, `head` |
-| `step.resumed` | `phase`, `reason` (Crowmark restarted during checks or review) |
+| `step.started` | `phase` (`build`, `checks`, `review`, `auto_answer`), and per phase `run_id`, `mode`, `resumed`, `after_session` (the first step after a session you drove), `check_run`, `tree`, `head` |
+| `step.resumed` | `phase`, `reason` (Crowmark restarted during checks or review, budget was added for them, or the session they were stopped for couldn't be reopened) |
+| `step.stopped` | `phase`, `reason` (you reopened the session while the step ran or waited; actor `you`) |
+| `checks.skipped` | `reason` (`nothing changed`: a session you drove left nothing to check) |
 | `question.asked` | `source`, `kind`, `text`, and per source below |
 | `question.auto_answered` | `question`, `answer`, `model` |
 | `question.answered` | `text`, `question` |
 | `budget.extended` | `turns`, `minutes`, `dollars` |
 | `build.continue` | `prompt`, `fix`? (an automatic fix round), `reason`? |
-| `checks.finished` | `passed`, `results` (`[{cmd, exit_code, passed, seconds, output}]`) |
+| `checks.finished` | `passed`, `results` (`[{cmd, exit_code, passed, seconds, output}]`), `not_run`? (checks that name terraform: yours to run) |
 | `review.finished` | `approved`, `notes`, `head`, `model` |
 | `task.ready` | `head` |
 | `takeover.requested` | `when`, `wait_seconds` (while a step runs); `{}` otherwise |
@@ -1038,14 +1099,15 @@ Every decision is a journal line first: `{seq, at, task_id?, kind, actor, data}`
 | `review` | `notes`, or `reply` if the review didn't finish |
 | `terraform` | `files` |
 | `secrets` | `findings` |
-| `budget`, `error` | none |
+| `budget` | `then`? (`checks` or `review`: the step that was next, which added budget carries on with) |
+| `error` | none |
 | `network` | `host`, `origin`, `detail`, `approval`, `managed`, `commands` |
 | `login` | `url`, `code`, `login_command`, `attach` |
 | `tool` | `tool`, `what`, `rule`, `allowable`, `why`, `command` |
 
 `kind` says who should answer. For a question the agent asked
 (`source: agent`) it is `product` or `technical`, as labelled. Stops
-Crowmark raises after a build step have a fixed one: `checks`, `review`
+Crowmark raises after a build step or a session have a fixed one: `checks`, `review`
 and `secrets` are `technical`, `terraform` is `product`. For the other
 sources (`budget`, `error`, `network`, `login`, `tool`) `kind` is the
 source itself.
@@ -1056,7 +1118,7 @@ source itself.
 |---|---|
 | `build.started` | `mode`, `pane`, `window`, `session_run`, `reopen`, `take_over`, `resumed_plan_session`, `model`, `sandbox`, `session_id`, `resumed`, `forked`, `session_missing`, `notice` |
 | `build.failed_to_start` | `error` |
-| `build.ended` | `exit_status`, `reason`, `screen_tail`? |
+| `build.ended` | `exit_status`, `reason`, `screen_tail`?, `check_next` (checks and review are next: Claude exited normally) |
 | `build.input` | `text`, `chars` |
 | `session.killed` | `session_run`, `orphaned` |
 | `session.check_failed` | `session`, `error` |

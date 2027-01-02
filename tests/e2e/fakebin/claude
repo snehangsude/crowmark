@@ -14,7 +14,7 @@ Headless (-p): stream-json out, prompt on stdin.
     check never passes · [tfbuild] writes terraform · [budget] hits --max-turns ·
     [crash] exits 2 · [hangbuild] hangs until stopped · [slowbuild] 3 s run ·
     [reviewfix] reviewer wants changes once · [reviewbad] reviewer gives no verdict ·
-    [nochecks] trivial checks · [leak] commits an AWS key and a .env ·
+    [nochecks] trivial checks · [emptychecks] a plan with no checks · [tfcheck] a terraform check too · [leak] commits an AWS key and a .env ·
     [secretplan] quotes a key in the plan · [inject] a plan with HTML that
     imitates the page's own controls (data-act, ids, a javascript: link) · [slowcheck] its check takes 4 s ·
     [slowreview] the first review hangs until stopped.
@@ -466,6 +466,10 @@ if "# Task\n" in prompt:
     checks = "  - " + os.environ.get("FAKE_CHECKS", "pytest -q") + "\n"
     if "[m]" in title:
         checks = "  - echo ok\n" if "[nochecks]" in title else "  - bash check.sh\n"
+    if "[tfcheck]" in title:
+        checks = "  - terraform validate\n" + checks
+    if "[emptychecks]" in title:
+        checks = ""
     if "[grepcheck]" in title:
         # A check that means "no match" but fails when grep finds nothing.
         checks = '  - grep -n "zzz-gone" README.md # should print nothing\n'
@@ -478,7 +482,7 @@ if "# Task\n" in prompt:
                  '<a href="https://github.com@evil.example/login">userinfo</a>\n\n'
                  '<button data-act="approve" class="inj">Approve</button><input id="feedback" value="x"><img src="x" onerror="window.__xss=3">'
                  '<style>#approve{display:none}</style><form action="/api/session"><textarea name="t"></textarea></form>\n')
-    finish(0, f"Here's the plan.\n\n---\ntitle: {clean}\nrisk: low\ntouches:\n{touches}checks:\n{checks}---\n## Steps\n1. Change it{fb}{leak}\n## Questions\nnone\n")
+    finish(0, f"Here's the plan.\n\n---\ntitle: {clean}\nrisk: low\ntouches:\n{touches}{'checks:' + chr(10) + checks if checks else ''}---\n## Steps\n1. Change it{fb}{leak}\n## Questions\nnone\n")
 
 if "You answer implementation questions" in prompt or "You are reviewing a change" in prompt:
     rid = run_id()

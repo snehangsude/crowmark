@@ -242,17 +242,32 @@ impl CheckResult {
     }
 }
 
-/// Runs with `pipefail`, so `pytest | tail` fails when pytest does.
-pub async fn run_check(sandbox: &str, tree: &str, cmd: &str, timeout_s: u64) -> CheckResult {
-    let sb: Result<String, String> = Ok(sandbox.to_string());
+/// Runs with `pipefail`, so `pytest | tail` fails when pytest does. Its
+/// pidfile is named after `id`; setting `cancel` stops it inside the sandbox
+/// (`timeout` passes the signal on to everything the check started, and kills
+/// what ignores it), and it returns once it's over.
+pub async fn run_check(sandbox: &str, tree: &str, cmd: &str, timeout_s: u64, id: &str, cancel: &AtomicBool) -> CheckResult {
+    let sb = sandbox.to_string();
     let (tree, cmd_s) = (paths::sanitize_ref(tree), cmd.to_string());
+    let pidfile = headless::pidfile_command(&headless::pidfile_path(id));
     let started = std::time::Instant::now();
-    let res = tokio::task::spawn_blocking(move || {
-        let sb = sb?;
+    let mut job = tokio::task::spawn_blocking(move || {
         let q = crate::slot::sbx::shell_quote;
-        let script = format!("cd {} && timeout --signal=TERM --kill-after=10 {timeout_s} bash -o pipefail -c {} 2>&1", q(&format!("trees/{tree}")), q(&cmd_s));
-        crate::slot::sbx::exec_capped(&sb, &script, 64 * 1024, true).map(|(o, _)| o)
-    }).await.map_err(|e| e.to_string()).and_then(|r| r);
+        let script = format!("cd {} && {pidfile} && exec timeout --signal=TERM --kill-after=5 {timeout_s} bash -o pipefail -c {} 2>&1", q(&format!("trees/{tree}")), q(&cmd_s));
+        // (Longer than the check's own limit: that one ends it in the sandbox.)
+        crate::slot::sbx::exec_capped_for(&sb, &script, 64 * 1024, true, std::time::Duration::from_secs(timeout_s + 60)).map(|(o, _)| o)
+    });
+    let res = loop {
+        tokio::select! {
+            r = &mut job => break r,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    // (Again until it's over: it may not have written its pidfile yet.)
+                    kill_orphan(sandbox, id).await;
+                }
+            }
+        }
+    }.map_err(|e| e.to_string()).and_then(|r| r);
     let seconds = started.elapsed().as_secs();
     match res {
         Ok(o) => {

@@ -12,6 +12,10 @@
 //!     → a reviewer (its own model, its own read-only worktree) reads the diff
 //!                                               → approve: Ready for your sign-off
 //!                                               → changes: auto fixes (counts as a retry), assisted asks
+//! A session you drove (manual mode, or taken over) goes the same way from the
+//! terraform step on once it ends with changes, whatever the mode, except that
+//! terraform in it is yours and a failure always comes to you: no build run
+//! starts unless you ask for one.
 //! Every run is bounded by what's left of the approved budget (turns, minutes,
 //! dollars); when it's spent the task stops for you. Your answer, more budget,
 //! "take over" (an interactive session, after the current run and its
@@ -23,7 +27,7 @@ use std::sync::Arc;
 
 use crate::app::{ApiError, App};
 use crate::config::Workspace;
-use crate::model::{parse_auto_answer, parse_questions, parse_verdict, Binding, Plan};
+use crate::model::{mentions_terraform, parse_auto_answer, parse_questions, parse_verdict, Binding, Plan};
 use crate::runner::{self, Outcome};
 use crate::slot::headless;
 use crate::state::{Spent, Status, Task};
@@ -134,6 +138,25 @@ fn failed_checks_prompt(failing: &[String]) -> String {
     format!("These checks failed (a check passes only when it exits 0). Fix the code (not the checks) and commit:\n\n{}", failing.join("\n\n"))
 }
 
+fn review_notes_prompt(notes: &str) -> String {
+    format!("A reviewer asked for changes. Address them and commit:\n\n{notes}")
+}
+
+/// The stop of a card whose budget is used up. `then`: the step that was to
+/// run (`checks` or `review`), which added budget carries on with.
+fn budget_stop(t: &Task, what: &str, then: Option<&str>) -> Value {
+    let spent = format!("The approved budget's {what} are used up ({} turns, {} min, ${:.2} spent).", t.spent.turns, t.spent.seconds / 60, t.spent.dollars);
+    match then {
+        Some(phase) => json!({"source": "budget", "kind": "budget", "then": phase, "text": format!("{spent} Add budget to run the {phase}, or finish.")}),
+        None => json!({"source": "budget", "kind": "budget", "text": format!("{spent} Add budget to continue, take over, or finish.")}),
+    }
+}
+
+/// Is the card in a headless step (and not in a live session)?
+fn in_step(st: &crate::state::State, id: &str) -> bool {
+    st.tasks.get(id).is_some_and(|t| t.status == Status::Building && t.pane.is_none())
+}
+
 /// The failing checks a card stopped on: from its question, else its last checks.
 fn failing_checks(t: &Task) -> Vec<String> {
     let from_question: Vec<String> = t.question.as_ref().and_then(|q| q.get("failing")).and_then(Value::as_array)
@@ -173,7 +196,11 @@ fn review_prompt(t: &Task, diff: &str, checks: Option<&Value>) -> String {
         p.push_str("\n\n");
     }
     if let Some(c) = checks {
-        p.push_str(&format!("# Checks\nAll passed: {}\n\n", c.get("passed").and_then(Value::as_bool).unwrap_or(false)));
+        p.push_str(&format!("# Checks\nAll passed: {}\n", c.get("passed").and_then(Value::as_bool).unwrap_or(false)));
+        for cmd in c.get("not_run").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            p.push_str(&format!("Not run (terraform is the user's to run): {cmd}\n"));
+        }
+        p.push('\n');
     }
     p.push_str("# Diff against the base the plan was approved on\n```diff\n");
     p.push_str(diff);
@@ -184,7 +211,8 @@ fn review_prompt(t: &Task, diff: &str, checks: Option<&Value>) -> String {
 }
 
 impl App {
-    /// Start the next step for approved assisted/auto tasks, as admission allows.
+    /// Start the next step for approved assisted/auto tasks, and the checks
+    /// of sessions you ended, as admission allows.
     pub async fn schedule_headless(self: &Arc<Self>) {
         let ready: Vec<Task> = {
             let st = self.state.lock().unwrap();
@@ -192,7 +220,7 @@ impl App {
                 return;
             }
             let mut v: Vec<Task> = st.tasks.values()
-                .filter(|t| t.status == Status::Approved && t.approval.as_ref().map(|b| b.mode != "manual").unwrap_or(false))
+                .filter(|t| (t.status == Status::Approved && t.next_is_headless()) || (t.status == Status::Ended && t.check_next))
                 .filter(|t| !st.is_held(t.workspace.as_deref()))
                 .cloned().collect();
             v.sort_by_key(|t| t.queued_seq);
@@ -210,6 +238,17 @@ impl App {
             if self.room_on(&ws, &sandbox).is_err() {
                 continue;
             }
+            // One job per card: an earlier one (cancelled, stopped) ends first.
+            let Some(claim) = self.claim_step(&t.id) else { continue };
+            if t.status == Status::Ended {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    me.after_session(&t, &ws, &sandbox).await;
+                    drop(claim);
+                    me.wake.notify_one();
+                });
+                continue;
+            }
             let b = t.approval.clone().unwrap();
             let left = budget_left(&b, &t.spent, &t.extra_budget);
             // Whatever is journaled for it from here is checked against the
@@ -221,11 +260,7 @@ impl App {
                 _ => Err(ApiError::Conflict(String::new(), json!({}))),
             };
             if let Some(what) = left.exhausted() {
-                let _ = self.record_if(Some(&t.id), vec![("question.asked", "crowmark", json!({
-                    "source": "budget", "kind": "budget",
-                    "text": format!("The approved budget's {what} are used up ({} turns, {} min, ${:.2} spent). Add budget to continue, take over, or finish.",
-                        t.spent.turns, t.spent.seconds / 60, t.spent.dollars),
-                }))], still_ready);
+                let _ = self.record_if(Some(&t.id), vec![("question.asked", "crowmark", budget_stop(&t, what, t.resume.as_deref()))], still_ready);
                 continue;
             }
             let run_id = runner::new_run_id("build");
@@ -250,25 +285,84 @@ impl App {
             }
             let me = self.clone();
             tokio::spawn(async move {
-                let id = t.id.clone();
-                if let Err(e) = me.step_job(&t, &ws, &sandbox, &run_id, left, found).await {
-                    if me.active_phase(&id) {
-                        let _ = me.record(Some(&id), "question.asked", "crowmark", json!({"source": "error", "kind": "error", "text": e}));
-                    }
-                }
-                // You asked to take over while the step ran: open the session now that it stopped.
-                if let Some(now) = me.fresh(&id) {
-                    if now.take_over && matches!(now.status, Status::NeedsYou | Status::Ready) {
-                        let _ = me.take_over_now(&now).await;
-                    }
-                }
+                me.run_step(&t, &ws, &sandbox, &run_id, left, found).await;
+                drop(claim);
                 me.wake.notify_one();
             });
         }
     }
 
+    /// One started step to its end, and what follows an error or a take-over.
+    async fn run_step(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, found: Option<Result<bool, String>>) {
+        if let Err(e) = self.step_job(t, ws, sandbox, run_id, left, found).await {
+            let _ = self.ask(&t.id, "error", "error", &e, json!({}));
+        }
+        // You asked to take over while the step ran: open the session now that it stopped.
+        if let Some(now) = self.fresh(&t.id) {
+            if now.take_over && matches!(now.status, Status::NeedsYou | Status::Ready) {
+                let _ = self.take_over_now(&now).await;
+            }
+        }
+    }
+
+    /// A session you drove ended (`check_next`): if the card has changes, its
+    /// checks and review run as after a build run; if not, it stays ended.
+    async fn after_session(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str) {
+        let (Some(b), Some(tree), Some(project)) = (t.approval.clone(), t.tree.clone(), t.slot_project.clone()) else { return };
+        let base = t.diff_base.clone().unwrap_or_else(|| b.base_sha.clone());
+        let changes = runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await;
+        // Journaled only if the card still waits for it: a reopen, a cancel,
+        // Mark done, a pause or Stop sandbox since then wins, and so does
+        // another card that took the room.
+        let still = |st: &crate::state::State| match st.tasks.get(&t.id) {
+            Some(n) if n.status == Status::Ended && n.check_next && n.pane == t.pane && !st.paused && !st.is_held(n.workspace.as_deref())
+                && matches!(crate::admission::admit(&ws.memory, st.running_on(sandbox), self.external_cached(sandbox)), crate::admission::Admit::Yes { .. })
+                && !self.opening.lock().unwrap().contains(&t.id) => Ok(()),
+            _ => Err(ApiError::Conflict(String::new(), json!({}))),
+        };
+        let left = budget_left(&b, &t.spent, &t.extra_budget);
+        let error = |e: String| ("question.asked", json!({"source": "error", "kind": "error", "text": e}));
+        let (kind, data) = match changes {
+            Err(e) => error(e),
+            // (`dirty` is None when the sandbox couldn't be asked.)
+            Ok(c) if c.files.is_empty() && c.dirty.is_none() => error("Couldn't read the worktree in the sandbox to see what the session changed.".into()),
+            Ok(c) if c.files.is_empty() => ("checks.skipped", json!({"reason": "nothing changed"})),
+            Ok(_) => match left.exhausted() {
+                Some(what) => ("question.asked", budget_stop(t, what, Some("checks"))),
+                None => {
+                    let any = t.plan.as_ref().is_some_and(|p| !p.checks.is_empty());
+                    ("step.started", json!({"phase": if any { "checks" } else { "review" }, "after_session": true, "mode": b.mode}))
+                }
+            },
+        };
+        if self.record_if(Some(&t.id), vec![(kind, "crowmark", data)], still).is_err() || kind == "checks.skipped" {
+            return;
+        }
+        // The session's terminal goes, and with it anything of it still in the worktree.
+        if let Some(pane) = &t.pane {
+            self.term.stop(pane).await;
+        }
+        if kind == "step.started" {
+            // As a step picked up at its checks: no build run.
+            let t = Task { resume: Some("checks".into()), ..t.clone() };
+            self.run_step(&t, ws, sandbox, "", left, None).await;
+        }
+    }
+
+    /// Is the card still in its headless step (not cancelled, stopped, or in a session)?
     fn active_phase(&self, id: &str) -> bool {
-        self.state.lock().unwrap().tasks.get(id).map(|t| t.status == Status::Building).unwrap_or(false)
+        in_step(&self.state.lock().unwrap(), id)
+    }
+
+    /// Journal what a step did, if the card is still in it: false if not (a
+    /// cancel or a reopen landed first), and then the step is over.
+    fn step_record(&self, id: &str, entries: Vec<(&str, Value)>) -> Result<bool, String> {
+        let entries = entries.into_iter().map(|(k, d)| (k, "crowmark", d)).collect();
+        match self.record_if(Some(id), entries, |st| if in_step(st, id) { Ok(()) } else { Err(ApiError::Conflict(String::new(), json!({}))) }) {
+            Ok(_) => Ok(true),
+            Err(ApiError::Conflict(..)) => Ok(false),
+            Err(e) => Err(e.message().to_string()),
+        }
     }
 
     /// One headless run in the task's worktree (build, auto-answer or review), with budget and cancel.
@@ -310,7 +404,7 @@ impl App {
         if let (Value::Object(m), Value::Object(x)) = (&mut d, extra) {
             m.extend(x);
         }
-        self.record(Some(id), "question.asked", "crowmark", d).map(|_| ())
+        self.step_record(id, vec![("question.asked", d)]).map(|_| ())
     }
 
     fn fresh(&self, id: &str) -> Option<Task> {
@@ -390,7 +484,9 @@ impl App {
                 let mut answers = Vec::new();
                 for q in &qs {
                     let rid = runner::new_run_id("answer");
-                    self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "auto_answer", "run_id": rid}))?;
+                    if !self.step_record(&t.id, vec![("step.started", json!({"phase": "auto_answer", "run_id": rid}))])? {
+                        return Ok(false);
+                    }
                     let args = vec!["--model".into(), b.models.auto.clone(), "--tools".into(), "Read,Grep,Glob".into(),
                                     "--max-turns".into(), "8".into(), "--max-budget-usd".into(), format!("{AUTO_ANSWER_DOLLARS:.2}")];
                     let a = self.headless_run(t, ws, sandbox, &rid, "auto_answer", &tree, &auto_answer_prompt(t.plan.as_ref(), &q.text), args, 300).await?;
@@ -407,9 +503,9 @@ impl App {
                         }
                     }
                 }
-                self.record(Some(&t.id), "build.continue", "crowmark", json!({
+                self.step_record(&t.id, vec![("build.continue", json!({
                     "prompt": format!("Answers to your questions (from the plan and the code):\n\n{}\n\nCarry on.", answers.join("\n\n")),
-                }))?;
+                }))])?;
                 return Ok(false);
             }
             let kind = if qs.iter().any(|q| q.kind == "product") { "product" } else { "technical" };
@@ -420,15 +516,19 @@ impl App {
     }
 
     /// build → questions → terraform → checks → review, for one approved step.
-    /// A step resumed after a restart (`t.resume`) skips the build run, and
-    /// for "review" the checks too.
+    /// A step resumed after a restart, or after a session you drove
+    /// (`t.resume`), skips the build run, and for "review" the checks too.
     async fn step_job(self: &Arc<Self>, t: &Task, ws: &Workspace, sandbox: &str, run_id: &str, left: Left, found: Option<Result<bool, String>>) -> Result<(), String> {
         let b = t.approval.clone().ok_or("approved without a binding")?;
         let tree = t.tree.clone().ok_or("no worktree")?;
-        let auto = b.mode == "auto";
         if t.resume.is_none() && !self.build_run(t, ws, sandbox, run_id, left, &b, &tree, found).await? {
             return Ok(());
         }
+        // The last work was done in a session you drove (no build run since).
+        let Some(now) = self.fresh(&t.id).filter(|_| self.active_phase(&t.id)) else { return Ok(()) };
+        let driven = now.driven;
+        // What you drove is yours to go on with: auto mode fixes only its own builds.
+        let auto = b.mode == "auto" && !driven;
         // Terraform is always manual, whoever runs it.
         // From where the branch forks, not where it was at planning: commits
         // planted on it before then are checked too.
@@ -437,36 +537,47 @@ impl App {
         let changes = runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?;
         let files = changes.files.clone();
         let tf: Vec<&String> = files.iter().filter(|f| is_terraform_path(f)).collect();
-        if !tf.is_empty() {
-            return self.ask(&t.id, "terraform", "product", "The build changed terraform files. Terraform is never run or approved automatically: take over in manual to continue, or finish it as failed.",
-                json!({"files": tf}));
+        if !tf.is_empty() && !driven {
+            let text = if now.had_session() {
+                "The branch changes terraform files, and a background build ran since your session. Terraform is always yours: reopen the session and look them over, or finish it as failed."
+            } else {
+                "The build changed terraform files. Terraform is never run or approved automatically: take over in manual to continue, or finish it as failed."
+            };
+            return self.ask(&t.id, "terraform", "product", text, json!({"files": tf}));
         }
         // Credentials in what it wrote: stop before anything reads or ships the diff.
         let found = changes.secrets.clone();
         if !found.is_empty() {
-            self.record(Some(&t.id), "secrets.found", "crowmark", json!({"where": "diff", "findings": found}))?;
+            if !self.step_record(&t.id, vec![("secrets.found", json!({"where": "diff", "findings": found}))])? {
+                return Ok(());
+            }
             let list: Vec<String> = found.iter().map(|f| format!("{} in {}:{}", f.kind, f.file.as_deref().unwrap_or("?"), f.line.unwrap_or(0))).collect();
-            return self.ask(&t.id, "secrets", "technical", &format!("The build added what looks like credentials: {}. Tell it to remove them (and use environment variables), or take over.", list.join("; ")),
-                json!({"findings": found}));
+            let text = if driven {
+                format!("The changes have what looks like credentials: {}. Reopen the session and take them out (use environment variables).", list.join("; "))
+            } else {
+                format!("The build added what looks like credentials: {}. Tell it to remove them (and use environment variables), or take over.", list.join("; "))
+            };
+            return self.ask(&t.id, "secrets", "technical", &text, json!({"findings": found}));
         }
         // The plan's checks, inside the sandbox.
         let resume_review = t.resume.as_deref() == Some("review");
         let checks: Vec<String> = if resume_review { vec![] } else { t.plan.as_ref().map(|p| p.checks.clone()).unwrap_or_default() };
         let mut check_summary = if resume_review { t.checks.clone() } else { None };
-        if !checks.is_empty() {
-            self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "checks"}))?;
-            let mut results = Vec::new();
-            for c in &checks {
-                if !self.active_phase(&t.id) {
-                    return Ok(());
-                }
-                results.push(runner::run_check(sandbox, &tree, c, CHECK_TIMEOUT_S).await);
-            }
-            let passed = results.iter().all(|r| r.passed);
-            let summary = json!({"passed": passed, "results": results});
-            self.record(Some(&t.id), "checks.finished", "crowmark", summary.clone())?;
-            if !self.active_phase(&t.id) {
+        // Terraform is never run for you, not even as a check: those are listed as not run.
+        let (not_run, checks): (Vec<String>, Vec<String>) = checks.into_iter().partition(|c| mentions_terraform(c));
+        if !checks.is_empty() || !not_run.is_empty() {
+            let check_run = runner::new_run_id("check");
+            if !self.step_record(&t.id, vec![("step.started", json!({"phase": "checks", "check_run": check_run}))])? {
                 return Ok(());
+            }
+            let results = self.run_checks(&t.id, sandbox, &tree, &checks, &check_run).await;
+            let passed = results.iter().all(|r| r.passed);
+            let mut summary = json!({"passed": passed, "results": results});
+            if !not_run.is_empty() {
+                summary["not_run"] = json!(not_run);
+            }
+            if !self.step_record(&t.id, vec![("checks.finished", summary.clone())])? {
+                return Ok(()); // cancelled, or you reopened the session
             }
             if !passed {
                 let failing: Vec<String> = results.iter().filter(|r| !r.passed)
@@ -474,7 +585,7 @@ impl App {
                 let now = self.fresh(&t.id).ok_or("task vanished")?;
                 let left = budget_left(&b, &now.spent, &now.extra_budget);
                 if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
-                    self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true, "prompt": failed_checks_prompt(&failing)}))?;
+                    self.step_record(&t.id, vec![("build.continue", json!({"fix": true, "prompt": failed_checks_prompt(&failing)}))])?;
                     return Ok(());
                 }
                 return self.ask(&t.id, "checks", "technical", &format!("{} of {} checks failed.", failing.len(), results.len()), json!({"failing": failing}));
@@ -489,7 +600,9 @@ impl App {
         let (rtree, head) = runner::review_tree(ws, &project, &tree, sandbox).await?;
         let diff = runner::cap_text(runner::changes(ws, &project, &tree, &base, Some(sandbox.to_string())).await?.diff, 60_000);
         let rid = runner::new_run_id("review");
-        self.record(Some(&t.id), "step.started", "crowmark", json!({"phase": "review", "run_id": rid, "tree": rtree, "head": head}))?;
+        if !self.step_record(&t.id, vec![("step.started", json!({"phase": "review", "run_id": rid, "tree": rtree, "head": head}))])? {
+            return Ok(());
+        }
         let args = vec!["--model".into(), b.models.review.clone(), "--tools".into(), "Read,Grep,Glob".into(),
                         "--max-budget-usd".into(), format!("{REVIEW_DOLLARS:.2}")];
         let r = self.headless_run(t, ws, sandbox, &rid, "review", &rtree, &review_prompt(t, &diff, check_summary.as_ref()), args, REVIEW_MINUTES * 60).await?;
@@ -501,22 +614,41 @@ impl App {
             Ok(v) => v,
             Err(e) => return self.ask(&t.id, "review", "technical", &format!("The review didn't finish properly: {e}"), json!({"reply": r.result_text})),
         };
-        self.record(Some(&t.id), "review.finished", "crowmark", json!({"approved": approved, "notes": notes, "head": head, "model": b.models.review}))?;
+        let mut done = vec![("review.finished", json!({"approved": approved, "notes": notes, "head": head, "model": b.models.review}))];
         if approved {
-            self.record(Some(&t.id), "task.ready", "crowmark", json!({"head": head}))?;
+            done.push(("task.ready", json!({"head": head})));
+        }
+        if !self.step_record(&t.id, done)? || approved {
             return Ok(());
         }
         let now = self.fresh(&t.id).ok_or("task vanished")?;
         let left = budget_left(&b, &now.spent, &now.extra_budget);
         if auto && now.fix_attempts < MAX_FIX_ATTEMPTS && left.exhausted().is_none() {
-            self.record(Some(&t.id), "build.continue", "crowmark", json!({"fix": true,
-                "prompt": format!("A reviewer asked for changes. Address them and commit:\n\n{notes}")}))?;
+            self.step_record(&t.id, vec![("build.continue", json!({"fix": true, "prompt": review_notes_prompt(&notes)}))])?;
             return Ok(());
         }
         self.ask(&t.id, "review", "technical", "The reviewer asked for changes.", json!({"notes": notes}))
     }
 
-    /// Your answer to a Needs You stop: carries on with the next build run. Optionally adds budget.
+    /// The plan's checks, one after another; stops early (killing the one
+    /// running) when the card leaves the step.
+    async fn run_checks(&self, id: &str, sandbox: &str, tree: &str, checks: &[String], check_run: &str) -> Vec<runner::CheckResult> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancels.lock().unwrap().insert(check_run.to_string(), cancel.clone());
+        let mut results = Vec::new();
+        for (i, c) in checks.iter().enumerate() {
+            if !self.active_phase(id) {
+                break;
+            }
+            results.push(runner::run_check(sandbox, tree, c, CHECK_TIMEOUT_S, &format!("{check_run}-{i}"), &cancel).await);
+        }
+        self.cancels.lock().unwrap().remove(check_run);
+        results
+    }
+
+    /// Your answer to a Needs You stop: carries on with the next build run
+    /// (or, when the budget ran out before the checks, with those).
+    /// Optionally adds budget.
     pub fn answer(&self, id: &str, text: &str, add: Option<AddBudget>, actor: &str) -> Result<(), ApiError> {
         let t = self.state.lock().unwrap().tasks.get(id).cloned().ok_or_else(|| ApiError::NotFound(format!("no task {id}")))?;
         if t.status != Status::NeedsYou {
@@ -526,8 +658,10 @@ impl App {
         if source == "terraform" {
             return Err(ApiError::Conflict("terraform changes can't be continued automatically: take over (manual) or finish".into(), json!({})));
         }
+        // Stopped for budget before its checks or review: those are what's next, not a build run.
+        let then = t.question.as_ref().and_then(|q| q.get("then")).and_then(Value::as_str).map(str::to_string);
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && then.is_none() {
             return Err(ApiError::Bad("write an answer (or what to do next)".into()));
         }
         if text.chars().count() > crate::build::MAX_INPUT {
@@ -548,6 +682,11 @@ impl App {
             "agent" => format!("The user answered your questions:\n\n{text}\n\nCarry on."),
             // The checks ran outside the builder's conversation: it hasn't seen what failed.
             "checks" => format!("{}\n\nNote from the user:\n\n{text}\n\nCarry on.", failed_checks_prompt(&failing_checks(&t))),
+            // Nor the reviewer's notes, when you drove a session of it.
+            "review" if t.had_session() => match t.question.as_ref().and_then(|q| q.get("notes")).and_then(Value::as_str) {
+                Some(notes) => format!("{}\n\nNote from the user:\n\n{text}\n\nCarry on.", review_notes_prompt(notes)),
+                None => format!("Note from the user:\n\n{text}\n\nCarry on."),
+            },
             _ => format!("Note from the user:\n\n{text}\n\nCarry on."),
         };
         let mut entries = Vec::new();
@@ -555,7 +694,10 @@ impl App {
             entries.push(("budget.extended", actor, json!({"turns": a.turns, "minutes": a.minutes, "dollars": a.dollars})));
         }
         entries.push(("question.answered", actor, json!({"text": text, "question": t.question})));
-        entries.push(("build.continue", actor, json!({"prompt": prompt})));
+        entries.push(match then {
+            Some(phase) => ("step.resumed", actor, json!({"phase": phase, "reason": "budget added"})),
+            None => ("build.continue", actor, json!({"prompt": prompt})),
+        });
         // Checked and journaled in one step: of answers racing each other (or
         // a cancel, a take-over), one is taken; the others are told so.
         let asked = t.question.clone();

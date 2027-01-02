@@ -444,9 +444,10 @@ impl App {
         };
         // Terraform only goes out after a session you drove (manual, or taken
         // over), wherever on the branch it is: commits planted on it before
-        // planning or after the build's own checks count too.
+        // planning or after the build's own checks count too. A background
+        // build since that session means another look by you.
         let tf: Vec<&String> = files.iter().filter(|f| crate::auto::is_terraform_path(f)).collect();
-        if !tf.is_empty() && t.build_sessions == 0 {
+        if !tf.is_empty() && !t.driven {
             ops::drop_staged(&host, &branch);
             return Err(ApiError::Conflict("the branch changes terraform files: take over (manual) and check them there before pushing".into(), json!({"files": tf})));
         }
@@ -528,11 +529,14 @@ impl App {
 
     /// Headless runs (plans, builds, reviews) of this workspace that haven't
     /// returned yet, cancelled ones included: a run is registered until it
-    /// has finished, including stopping its process inside the sandbox.
+    /// has finished, including stopping its process inside the sandbox. So
+    /// are step jobs (they use the sandbox between runs too: checks, git).
     fn runs_in_flight(&self, ws_id: &str) -> usize {
+        let steps: Vec<String> = self.steps.lock().unwrap().iter().cloned().collect();
         let runs: Vec<String> = self.cancels.lock().unwrap().keys().cloned().collect();
         let st = self.state.lock().unwrap();
-        runs.iter().filter(|r| st.tasks.values().any(|t| t.workspace.as_deref() == Some(ws_id) && t.runs.iter().any(|x| x == *r))).count()
+        steps.iter().filter(|id| st.tasks.get(*id).is_some_and(|t| t.workspace.as_deref() == Some(ws_id))).count()
+            + runs.iter().filter(|r| st.tasks.values().any(|t| t.workspace.as_deref() == Some(ws_id) && t.runs.iter().any(|x| x == *r))).count()
     }
 
     /// Lift the hold `stop_sandboxes` put on a workspace. The sandboxes start

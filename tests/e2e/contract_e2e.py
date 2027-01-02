@@ -1681,7 +1681,8 @@ MODES = ("manual", "assisted", "auto")
 STATE = {"paused": "bool", "board_cursor": "int", "journal_seq": "int", "dispatch_error": "str?", "sbx_error": "str?", "workspaces": "arr", "tasks": "arr"}
 STATE_TASK = {"id": "str", "title": "str", "project_id": "str", "status": "str", "workspace": "str?", "note": "str?", "waiting": "str?",
               "current_run": "str?", "updated_at": "rfc", "plan_title": "str?", "mode": "str?", "phase": "str?", "question": "obj?", "spent": "obj",
-              "take_over": "bool", "sandbox": "str?", "plan_model": "str?", "pushed": "obj?", "secrets": "int"}
+              "take_over": "bool", "sandbox": "str?", "plan_model": "str?", "pushed": "obj?", "secrets": "int",
+              "build_sessions": "int", "check_next": "bool"}
 WORKSPACE = {"id": "str", "crow": "int", "mode_cap": "str", "running": "int", "max_sessions": "int", "limit_gb": "num", "held": "bool",
              "projects": "obj", "max_sandboxes": "int", "growing": "bool", "from_config": "bool", "agents": "arr"}
 AGENT = {"n": "int", "sandbox": "str", "status": "str", "running": "int", "external": "int", "est_gb": "num", "cpu_pct": "num?",
@@ -1695,6 +1696,7 @@ TASK = {"id": "str", "title": "str", "body": "str", "project_id": "str", "worksp
         "approval_digest": "str?", "pane": "str?", "window": "str?", "session_run": "str?", "build_sessions": "int", "exit_status": "int?",
         "queued_seq": "int", "updated_at": "rfc", "phase": "str?", "session_id": "str?", "session_headless": "bool", "next_prompt": "str?",
         "question": "obj?", "spent": "obj", "extra_budget": "obj", "fix_attempts": "int", "checks": "obj?", "review": "obj?", "take_over": "bool",
+        "driven": "bool", "check_next": "bool", "check_run": "str?",
         "sandbox": "str?", "plan_model": "str?", "pushed": "obj?", "secrets": "arr", "late_edit": "obj?", "resume": "str?",
         "running_since": "rfc?", "allowed_tools": "strs", "session_blocks": "arr", "waiting": "str?", "proposal": "obj?"}
 PLAN = {"text": "str", "hash": "str", "title": "str", "risk": "any", "touches": "arr", "checks": "arr"}
@@ -4128,7 +4130,7 @@ def terminal_without_a_desktop():
 
 @scenario
 def reopen_resumes_an_ended_build():
-    """reopen: "Start a new session for an ended build, resuming its conversation … Returns {"ok": true}"; build_sessions counts them."""
+    """reopen: "Start a new session for a card you drove a session of …, resuming its conversation … Returns {"ok": true}"; build_sessions counts them."""
     tid = ended()
     t0 = task(tid)
     assert t0["build_sessions"] == 1 and t0["exit_status"] == 0, (t0["build_sessions"], t0["exit_status"])
@@ -4151,7 +4153,7 @@ def reopen_resumes_an_ended_build():
 
 @scenario
 def reopen_409s():
-    """"409 the card isn't ended. 409 `paused: no new cards start`. 409 … its sandboxes are stopped (`sandbox stopped: start it to continue`)"."""
+    """"409 any other status …, or a card you never drove. 409 `paused: no new cards start`. 409 … its sandboxes are stopped (`sandbox stopped: start it to continue`)"."""
     for tid in (awaiting(), ready(), needs("[ask]")):
         cm_err(call("POST", f"/api/cm/tasks/{tid}/reopen"), 409)
     tid = ended()
@@ -4945,15 +4947,17 @@ JDATA = {
     "task.cancelled": "reason",
     "run.killed": "run_id reason? orphaned?",
     "run.finished": "run_id phase session_id exit_code timed_out cancelled turns seconds dollars is_error block",
-    "step.started": "phase run_id? mode? resumed? tree? head?",
+    "step.started": "phase run_id? mode? resumed? after_session? check_run? tree? head?",
     "step.resumed": "phase reason",
+    "step.stopped": "phase reason",
+    "checks.skipped": "reason",
     "question.asked": "source kind text questions? escalated_by? reply? failing? notes? files? findings? host? origin? detail? approval? managed? commands? "
-                      "url? code? login_command? attach? tool? what? rule? allowable? why? command?",
+                      "url? code? login_command? attach? tool? what? rule? allowable? why? command? then?",
     "question.auto_answered": "question answer model",
     "question.answered": "text question",
     "budget.extended": "turns minutes dollars",
     "build.continue": "prompt fix? reason?",
-    "checks.finished": "passed results",
+    "checks.finished": "passed results not_run?",
     "review.finished": "approved notes head model",
     "task.ready": "head",
     "takeover.requested": "when? wait_seconds?",
@@ -4967,7 +4971,7 @@ JDATA = {
     "board.update_failed": "error",
     "build.started": "mode pane window session_run reopen take_over resumed_plan_session model sandbox session_id resumed forked session_missing notice",
     "build.failed_to_start": "error",
-    "build.ended": "exit_status reason screen_tail?",
+    "build.ended": "exit_status reason screen_tail? check_next",
     "build.input": "text chars",
     "session.killed": "session_run orphaned",
     "session.check_failed": "session error",

@@ -18,12 +18,13 @@ pub enum Status {
     AwaitingApproval,
     Approved,
     Building,
-    /// The build session exited; mark it done or failed, or reopen it.
+    /// The session you drove exited. With `check_next` its checks and review
+    /// start by themselves; else mark it done or failed, or reopen it.
     Ended,
-    /// Assisted/auto: stopped for you (a question, failing checks, review
-    /// notes, terraform, or the budget ran out). Doesn't hold a session.
+    /// Stopped for you (a question, failing checks, review notes,
+    /// terraform, or the budget ran out). Doesn't hold a session.
     NeedsYou,
-    /// Assisted/auto: built, checked and reviewed; waiting for your sign-off.
+    /// Built, checked and reviewed; waiting for your sign-off.
     Ready,
     Done,
     Failed,
@@ -85,6 +86,14 @@ pub struct Task {
     /// The live build session's id inside the sandbox (its pidfile, see `build`).
     pub session_run: Option<String>,
     pub build_sessions: u32,
+    /// The last thing that built was a session you drove (no headless build
+    /// run since). Terraform is only sent from such a card.
+    pub driven: bool,
+    /// The session you drove ended normally: its checks and review are to
+    /// run (once there's room, and new cards aren't paused or held).
+    pub check_next: bool,
+    /// The plan checks running now: what their pidfiles are named after.
+    pub check_run: Option<String>,
     pub exit_status: Option<i64>,
     pub queued_seq: u64,
     pub updated_at: String,
@@ -248,6 +257,9 @@ impl State {
                     window: None,
                     session_run: None,
                     build_sessions: 0,
+                    driven: false,
+                    check_next: false,
+                    check_run: None,
                     exit_status: None,
                     queued_seq: e.seq,
                     updated_at: e.at.clone(),
@@ -284,7 +296,7 @@ impl State {
         // revive it.
         const MOVES: &[&str] = &["task.blocked", "tree.ready", "plan.started", "plan.ready", "plan.failed", "task.rejected",
             "task.approved", "build.started", "step.started", "build.continue", "question.asked", "task.ready",
-            "build.ended", "task.finished", "task.cancelled"];
+            "build.ended", "step.resumed", "task.finished", "task.cancelled"];
         if t.status.is_terminal() && MOVES.contains(&e.kind.as_str()) {
             return;
         }
@@ -300,6 +312,14 @@ impl State {
         // that was queued, planned or ended meanwhile (a late or doubled
         // request must not put it back in the build queue).
         if e.kind == "build.continue" && !matches!(t.status, Status::Building | Status::NeedsYou | Status::Ready | Status::Approved) {
+            return;
+        }
+        // Your session's checks start, or are called off, only from where the
+        // card waited for them (or ran them).
+        if e.kind == "checks.skipped" && !(t.status == Status::Ended && t.check_next) {
+            return;
+        }
+        if e.kind == "step.stopped" && !(t.status == Status::Approved || (t.status == Status::Building && t.pane.is_none())) {
             return;
         }
         // An approval binds one plan: it doesn't apply to another.
@@ -403,6 +423,7 @@ impl State {
                 t.window = s(d, "window");
                 t.session_run = s(d, "session_run");
                 if t.pane.is_some() {
+                    t.driven = true;
                     t.build_sessions += 1;
                     t.session_blocks.clear();
                     t.phase = None;
@@ -421,6 +442,12 @@ impl State {
             "step.started" => {
                 t.status = Status::Building;
                 t.phase = s(d, "phase");
+                t.check_run = s(d, "check_run");
+                // No live session in the worktree while a step runs.
+                t.pane = None;
+                if t.phase.as_deref() == Some("build") {
+                    t.driven = false;
+                }
                 t.note = None;
                 if let Some(r) = s(d, "run_id") {
                     t.runs.push(r.clone());
@@ -457,6 +484,7 @@ impl State {
             }
             "question.asked" => {
                 t.status = Status::NeedsYou;
+                t.pane = None;
                 t.phase = None;
                 t.current_run = None;
                 t.question = Some(d.clone());
@@ -500,6 +528,22 @@ impl State {
                 // The dead pane is kept (remain-on-exit) so its last screen can still be read.
                 t.exit_status = d.get("exit_status").and_then(Value::as_i64);
                 t.note = s(d, "reason");
+                // (A journal from before 0.1.9 has no `check_next`: those
+                // sessions stay ended.)
+                t.check_next = d.get("check_next").and_then(Value::as_bool).unwrap_or(false);
+                // Taking over ended with the session: the steps after it run on.
+                t.take_over = false;
+            }
+            "checks.skipped" => {} // stays ended; `check_next` is cleared below
+            "step.stopped" => {
+                // You reopened the session: the step is over, nothing follows it.
+                t.status = Status::Ended;
+                t.phase = None;
+                t.current_run = None;
+                t.question = None;
+                t.next_prompt = None;
+                t.take_over = false;
+                t.note = s(d, "reason");
             }
             "task.finished" => {
                 t.status = if s(d, "outcome").as_deref() == Some("done") { Status::Done } else { Status::Failed };
@@ -525,19 +569,39 @@ impl State {
             "step.resumed" => {
                 t.status = Status::Approved;
                 t.phase = None;
+                t.question = None;
                 t.current_run = None;
                 t.resume = s(d, "phase");
             }
             _ => {}
         }
+        if matches!(e.kind.as_str(), "checks.skipped" | "step.started" | "step.resumed" | "step.stopped" | "question.asked" | "build.started" | "task.finished" | "task.cancelled") {
+            t.check_next = false;
+        }
+        if t.status != Status::Building {
+            t.check_run = None;
+        }
         // Whatever comes next replaces a pending resume.
-        if t.resume.is_some() && matches!(e.kind.as_str(), "step.started" | "build.continue" | "question.asked" | "task.approved" | "task.ready" | "task.finished" | "task.cancelled") {
+        if t.resume.is_some() && matches!(e.kind.as_str(), "step.started" | "step.stopped" | "build.started" | "build.continue" | "question.asked" | "task.approved" | "task.ready" | "task.finished" | "task.cancelled") {
             t.resume = None;
         }
     }
 }
 
 impl Task {
+    /// You drove a session of this card: Reopen session is how you go back to it.
+    pub fn had_session(&self) -> bool {
+        self.build_sessions > 0
+    }
+
+    /// Approved, and what's next runs by itself: a step of an assisted or
+    /// auto build, or (whatever the mode) checks or a review to pick up
+    /// again, or a build run you asked for with an answer. Else it's a
+    /// manual card whose session is to be opened.
+    pub fn next_is_headless(&self) -> bool {
+        self.resume.is_some() || self.next_prompt.is_some() || self.approval.as_ref().is_some_and(|b| b.mode != "manual")
+    }
+
     /// The card's title or body changed on the board. Before approval the
     /// new text counts: a plan being written or waiting is dropped and the
     /// card plans again. After approval the build keeps the earlier text.
@@ -823,6 +887,47 @@ mod tests {
         es.push(e(6, Some("a"), "task.finished", json!({"outcome": "done"})));
         let st = State::replay(&es);
         assert_eq!((st.tasks["a"].status, st.tasks["a"].build_sessions), (Status::Done, 2));
+    }
+
+    /// A session you drove: its checks wait, run, and leave the card where
+    /// the journal says, on every replay.
+    #[test]
+    fn checks_after_a_session() {
+        let base = vec![
+            e(1, Some("a"), "task.queued", json!({"title": "A", "workspace": "w"})),
+            e(2, Some("a"), "task.approved", json!({"digest": "d", "brief": null, "binding": {}})),
+            e(3, Some("a"), "build.started", json!({"pane": "%1", "session_run": "s", "take_over": true})),
+        ];
+        let with = |more: &[(&str, Value)]| {
+            let mut es = base.clone();
+            es.extend(more.iter().enumerate().map(|(i, (k, d))| e(4 + i as u64, Some("a"), k, d.clone())));
+            State::replay(&es).tasks["a"].clone()
+        };
+        let ended = ("build.ended", json!({"exit_status": 0, "check_next": true}));
+        let t = with(&[ended.clone()]);
+        assert!(t.status == Status::Ended && t.check_next && t.driven && !t.take_over && t.pane.is_some(), "its last screen stays");
+        // An older journal, and a session that failed: nothing follows.
+        assert!(!with(&[("build.ended", json!({"exit_status": 0}))]).check_next);
+        assert!(!with(&[("build.ended", json!({"exit_status": 1, "check_next": false}))]).check_next);
+        let t = with(&[ended.clone(), ("checks.skipped", json!({"reason": "nothing changed"}))]);
+        assert!(t.status == Status::Ended && !t.check_next && t.pane.is_some());
+        // Running: no pane (Crowmark's own run), and it survives a restart.
+        let step = ("step.started", json!({"phase": "checks", "check_run": "c1"}));
+        let t = with(&[ended.clone(), step.clone()]);
+        assert!(t.status == Status::Building && t.pane.is_none() && !t.check_next && t.driven && t.check_run.as_deref() == Some("c1"));
+        let t = with(&[ended.clone(), step.clone(), ("step.resumed", json!({"phase": "checks"}))]);
+        assert!(t.status == Status::Approved && t.next_is_headless() && t.check_run.is_none(), "not a new session");
+        // Reopened while they ran: what the step says afterwards changes nothing.
+        let stop = ("step.stopped", json!({"phase": "checks", "reason": "x"}));
+        let t = with(&[ended.clone(), step.clone(), stop.clone()]);
+        assert!(t.status == Status::Ended && !t.check_next && t.phase.is_none() && !t.next_is_headless());
+        let t = with(&[ended.clone(), step.clone(), stop.clone(), ("build.started", json!({"pane": "%2", "reopen": true})), stop.clone(), ("checks.skipped", json!({}))]);
+        assert!(t.status == Status::Building && t.pane.as_deref() == Some("%2"), "a live session isn't a step to stop");
+        // An answer asks for a build run: from then on it isn't yours alone.
+        let t = with(&[ended.clone(), step.clone(), ("question.asked", json!({"source": "checks"})), ("build.continue", json!({"prompt": "fix"}))]);
+        assert!(t.status == Status::Approved && t.next_is_headless() && t.driven);
+        let t = with(&[ended, step, ("question.asked", json!({"source": "checks"})), ("build.continue", json!({"prompt": "fix"})), ("step.started", json!({"phase": "build", "run_id": "b"}))]);
+        assert!(!t.driven && t.had_session());
     }
 
     #[test]

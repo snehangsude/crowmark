@@ -22,6 +22,10 @@ use super::paths::{hooks_dir, HOOK_PHASES};
 use super::ui;
 
 const SAFE_PASSTHROUGH: &[&str] = &["HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR"];
+/// What a program needs to start at all on Windows (none of it secret). Its
+/// PATH is yours, as there's no standard one: Git's bash, which runs the
+/// hooks, is found through it (without it Windows finds WSL's bash).
+const SAFE_PASSTHROUGH_WINDOWS: &[&str] = &["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "USERNAME"];
 pub const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Hook files for a phase, sorted. Names starting with `.` or `_` are disabled.
@@ -74,7 +78,12 @@ pub fn crowmark_secret(name: &str) -> bool {
 pub fn build_env(safe: bool, extra: &BTreeMap<String, String>, file_values: &BTreeMap<String, String>, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if safe {
-        env.insert("PATH".to_string(), SAFE_PATH.to_string());
+        if cfg!(windows) {
+            // (Names there are case-insensitive: it's usually `Path`.)
+            env.extend(base.iter().filter(|(k, _)| SAFE_PASSTHROUGH_WINDOWS.iter().any(|w| k.eq_ignore_ascii_case(w))).map(|(k, v)| (k.clone(), v.clone())));
+        } else {
+            env.insert("PATH".to_string(), SAFE_PATH.to_string());
+        }
         for k in SAFE_PASSTHROUGH {
             if let Some(v) = base.get(*k) {
                 env.insert(k.to_string(), v.clone());
@@ -173,7 +182,8 @@ mod tests {
         let extra = m(&[("CROW_NUM", "1")]);
         let file = m(&[("API_KEY", "redacted"), ("CROW_NUM", "99")]);
         let safe = build_env(true, &extra, &file, &base);
-        assert_eq!(safe, m(&[("PATH", SAFE_PATH), ("HOME", "/h"), ("API_KEY", "redacted"), ("CROW_NUM", "1")]));
+        let path = if cfg!(windows) { "/home/me/bin" } else { SAFE_PATH };
+        assert_eq!(safe, m(&[("PATH", path), ("HOME", "/h"), ("API_KEY", "redacted"), ("CROW_NUM", "1")]));
         let open = build_env(false, &extra, &file, &base);
         assert_eq!(open["GITHUB_TOKEN"], "g");
         assert_eq!(open["CROW_NUM"], "1");

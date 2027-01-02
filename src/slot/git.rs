@@ -788,7 +788,7 @@ mod tests {
         clone_local(&real, &slot, Some("main")).unwrap();
         let mirror = d.path().join("mirrors/slot.git");
         let mark = d.path().join("ran");
-        let cmd = format!("touch {}", mark.display());
+        let cmd = format!("touch {}", sh_path(&mark));
         // A hooks folder with every hook git knows, as husky's `.husky/_`.
         let hooks = slot.join(".husky/_");
         std::fs::create_dir_all(&hooks).unwrap();
@@ -847,6 +847,12 @@ mod tests {
         }
     }
 
+    /// A path inside a shell command: with `/` on Windows too (the shell git
+    /// runs commands with there takes `\\` as an escape).
+    fn sh_path(p: &Path) -> String {
+        p.display().to_string().replace('\\', "/")
+    }
+
     fn set_config(repo: &Path, k: &str, v: &str) {
         let f = repo.join(".git/config");
         assert!(Command::new("git").args(["config", "--file"]).arg(&f).args([k, v]).status().unwrap().success(), "{k}");
@@ -889,7 +895,7 @@ mod tests {
         let pwned = d.path().join("pwned");
         set_config(&slot, "extensions.partialClone", "origin");
         set_config(&slot, "remote.origin.promisor", "true");
-        set_config(&slot, "remote.origin.uploadpack", &format!("touch {}; git-upload-pack", pwned.display()));
+        set_config(&slot, "remote.origin.uploadpack", &format!("touch {}; git-upload-pack", sh_path(&pwned)));
         // (Without the hardening it does run: this is the exploit. On a
         // copy, because that fetch brings the object back.)
         let twin = d.path().join("twin");
@@ -926,7 +932,7 @@ mod tests {
         let slot = d.path().join("slot");
         clone_local(&real, &slot, None).unwrap();
         let pwned = d.path().join("pwned");
-        let cmd = format!("touch {}", pwned.display());
+        let cmd = format!("touch {}", sh_path(&pwned));
         // What an agent could write into the clone's .git: every setting at
         // once (but the ones that stop git reading the repo at all), an
         // included file with more, hooks in the usual place and in hooksPath.

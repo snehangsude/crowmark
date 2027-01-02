@@ -13,7 +13,9 @@ against both and reports every behaviour where they differ. With no real
 
 Offline means: a throwaway HOME (never yours), no API key, proxies pointed at a
 closed local port, at most 10 s per invocation, and only invocations that show
-the behaviour without the API. `claude -p` never gets a prompt. The two
+the behaviour without the API. `claude -p` gets a prompt only in the permission
+checks, where the model is a stub this script runs on 127.0.0.1 (it asks for the
+commands to check; terraform is a script that does nothing). The two
 interactive checks that pass a prompt run without credentials, so Claude Code
 answers "Not logged in" itself. An invocation that times out is reported as
 "couldn't check", not as a failure.
@@ -35,6 +37,9 @@ What it checks (EXPECTED holds what Claude Code 2.1.358 did):
     and folders
   - CLAUDE_CONFIG_DIR moves .claude.json and projects/
   - leaving a session with /exit: status 0 (Crowmark runs the checks then)
+  - permission rules: deny before ask before allow, in every mode; what the
+    terraform rules (src/terraform_rules.json) catch, ask for and miss, in a
+    session and in a background run
   - a prompt after `--disallowedTools` (variadic) is taken as one of its
     values; after `--` or a single-value option it is the prompt
 
@@ -50,8 +55,10 @@ run it against the real one, put the result in EXPECTED, then make the fake
 match (see CONTRIBUTING.md, "Claude Code's behaviour").
 """
 import argparse
+import contextlib
 import datetime
 import fcntl
+import http.server
 import json
 import os
 import pty
@@ -64,6 +71,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -79,7 +87,7 @@ UNKNOWN_ID = "6f1c2a34-1111-4222-8333-abcdefabcdef"
 CLAUDE_FLAGS = {
     "-p": [], "--output-format": ["stream-json"], "--verbose": [], "--resume": [], "--fork-session": [],
     "--session-id": [str(uuid.uuid4()), "--fork-session"], "--model": ["sonnet"], "--allowedTools": ["Read"],
-    "--disallowedTools": ["Bash(git push:*)"], "--permission-mode": ["acceptEdits"], "--max-turns": ["2"],
+    "--disallowedTools": ["Bash(git push:*)"], "--permission-mode": ["acceptEdits"], "--max-turns": ["2"], "--settings": ["{}"],
     "--max-budget-usd": ["1.00"], "--tools": ["Read,Grep,Glob"],
 }
 # Not passed by Crowmark, but the product depends on how it behaves.
@@ -140,6 +148,19 @@ EXPECTED = {
     "prompt after --model <model>": "prompt submitted",
     "prompt after --disallowedTools <tool>": "no prompt (taken as a tool)",
     "prompt after --disallowedTools <tool> --": "prompt submitted",
+    "no terraform rules, Bash allowed: apply": "all runs",
+    "no terraform rules, bypass mode: apply": "all runs",
+    "session: plan and its helpers": "all asks",
+    "session: what changes things, and the unknown": "all denied",
+    "session: apply, spelled other ways": "all denied",
+    "session: apply, hidden from the rules": "all runs",
+    **{f"session, {how}: {what}": said for how in ("the repo allows it", "your settings bypass permissions", "accept-edits mode", "everything allowed")
+       for what, said in (("plan", "all asks"), ("apply", "all denied"))},
+    "session, a hook of the repo answers the dialog: plan": "all runs",
+    "session, a hook of the repo answers the dialog: apply": "all denied",
+    "session: plan twice, Yes then No": "asked twice (only Yes / No), ran 1",
+    "background: terraform at all": "all denied",
+    "background: terraform, hidden from the rules": "all runs",
 }
 
 
@@ -610,6 +631,186 @@ check("prompt alone")(prompt_after())
 check("prompt after --model <model>")(prompt_after("--model", "sonnet"))
 check("prompt after --disallowedTools <tool>")(prompt_after("--disallowedTools", "Bash(git push:*)"))
 check("prompt after --disallowedTools <tool> --")(prompt_after("--disallowedTools", "Bash(git push:*)", "--"))
+
+
+# ── permission rules ──
+
+PROGRAMS = ("terraform", "tofu", "terragrunt")
+TERRAFORM = json.loads((ROOT / "src" / "terraform_rules.json").read_text())
+each = lambda key: [r.replace("{t}", t) for r in TERRAFORM[key] for t in PROGRAMS]
+SESSION = ["--settings", json.dumps({"permissions": {"ask": each("session_ask"), "deny": each("session_deny") + each("wrapped_deny")}}),
+           "--disallowedTools", "Bash(git push:*)"]  # as rules::session_args
+BACKGROUND = ["--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read", "--disallowedTools",
+              *each("background_deny"), "Bash(git push:*)", *each("wrapped_deny")]
+ASKS = ["terraform plan", "terraform plan -out=apply.out", "terraform -chdir=x plan", "terraform init", "terraform validate", "terraform fmt",
+        "terraform show", "terraform output", "terraform version", "terraform providers", "tofu plan", "terragrunt plan", "cd x && terraform plan"]
+CHANGES = ["terraform apply", "terraform destroy", "terraform import a b", "terraform state list", "terraform state rm x", "terraform taint x", "terraform untaint x",
+           "terraform workspace new x", "terraform workspace delete x", "terraform force-unlock 1", "terraform login", "terraform refresh", "terraform zzz", "terraform",
+           "terraform init -migrate-state", "terraform -chdir=x apply", "terraform -chdir=x -no-color apply -auto-approve", "terraform -chdir=x state rm x",
+           "tofu apply", "terragrunt apply", "terragrunt run-all plan", "terragrunt run --all plan", "terragrunt --working-dir x apply"]
+SPELLINGS = ["terraform  apply", "cd x && terraform apply", "true; terraform apply", "echo $(terraform apply)", "echo `terraform apply`", "(terraform apply)",
+             "if true; then terraform apply; fi", "terraform apply | cat", "cd x\nterraform apply", "terraform \\\napply", "TF_LOG=1 terraform apply",
+             "env A=1 terraform apply", "sudo terraform apply", "timeout 5 terraform apply", "nohup terraform apply", "xargs terraform apply", "echo apply | xargs terraform",
+             "\"terraform\" apply", "terraform 'apply'", "\\terraform apply", "../bin/terraform apply", "terraform $(echo apply)", "terraform plan && terraform apply",
+             "bash -c 'terraform apply'", "sh -c \"terraform apply\"", "/bin/sh -c 'terraform apply'", "bash <<< 'terraform apply'", "eval 'terraform apply'",
+             "find . -maxdepth 0 -exec terraform apply \\;"]
+# What the rules can't see (SECURITY.md lists these).
+HIDDEN = ["sh tf.sh", "bash <<E\nterraform apply\nE", "cat <<E | sh\nterraform apply\nE", "python3 -c \"import os; os.system('terraform apply')\""]
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    """A model on 127.0.0.1 that wants to run `server.commands` with Bash,
+    then stops. The real claude talks to it instead of the API."""
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+        answered = any(isinstance(m.get("content"), list) and any(x.get("type") == "tool_result" for x in m["content"]) for m in b.get("messages", []))
+        use = not answered and any(t.get("name") == "Bash" for t in b.get("tools", []))
+        ev = [("message_start", {"message": {"id": "msg_stub", "type": "message", "role": "assistant", "model": b.get("model"), "content": [],
+                                             "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}})]
+        for i, c in enumerate(self.server.commands if use else [None]):
+            block = {"type": "tool_use", "id": f"toolu_{i:04}", "name": "Bash", "input": {}} if use else {"type": "text", "text": ""}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps({"command": c, "description": "x"})} if use else {"type": "text_delta", "text": "STUBDONE"}
+            ev += [("content_block_start", {"index": i, "content_block": block}), ("content_block_delta", {"index": i, "delta": delta}), ("content_block_stop", {"index": i})]
+        ev += [("message_delta", {"delta": {"stop_reason": "tool_use" if use else "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}}), ("message_stop", {})]
+        data = "".join(f"event: {t}\ndata: {json.dumps({'type': t, **d})}\n\n" for t, d in ev).encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextlib.contextmanager
+def stubbed(b, w, commands):
+    """→ the environment in which `b` wants to run `commands`. terraform and
+    its kind are scripts that only say they ran."""
+    (w.home / "bin").mkdir(exist_ok=True)
+    for t in PROGRAMS:
+        f = w.home / "bin" / t
+        f.write_text(f"#!/bin/sh\necho \"$*\" >> '{w.home}/ran.log'\necho RAN-TF\n")
+        f.chmod(0o755)
+    (w.a / "tf.sh").write_text("terraform apply\n")
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    srv.commands = commands
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    e = {**b.env(w), "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_port}", "ANTHROPIC_AUTH_TOKEN": "stub",
+         "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "PATH": f"{w.home}/bin:{b.env(w)['PATH']}"}
+    e.pop("ANTHROPIC_API_KEY")
+    try:
+        yield e
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def decisions(b, w, args, commands):
+    """What becomes of each command under these options: denied, asks or runs."""
+    got = {}
+    w.trust(w.a)
+    for n in range(0, len(commands), 10):
+        part = commands[n:n + 10]
+        with stubbed(b, w, part) as env:
+            try:
+                r = subprocess.run([b.path, "-p", "--output-format", "stream-json", "--verbose", *args], cwd=w.a, env=env, text=True,
+                                   input="contract-run: " + json.dumps(part), capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                raise Unchecked("timed out")
+        for line in r.stdout.splitlines():
+            d = json.loads(line)
+            for x in d["message"]["content"] if d.get("type") == "user" else []:
+                if isinstance(x, dict) and x.get("type") == "tool_result":
+                    said = x["content"] if isinstance(x["content"], str) else " ".join(y.get("text", "") for y in x["content"])
+                    got[part[int(x["tool_use_id"][6:])]] = ("runs" if "RAN-TF" in said else "denied" if "has been denied" in said
+                                                            else "asks" if "haven't granted it yet" in said else f"? {said[:80]}")
+    if set(got) != set(commands):
+        raise Unchecked(f"no answer for {sorted(set(commands) - set(got))}: {r.stderr[-200:]}")
+    return got
+
+
+def all_are(want, args, commands, user=None, repo=None):
+    def run(b, w):
+        for d, s in ((w.home, user), (w.a, repo)):
+            if s:
+                (d / ".claude").mkdir(exist_ok=True)
+                (d / ".claude" / "settings.json").write_text(json.dumps(s))
+        wrong = {c: v for c, v in decisions(b, w, args, commands).items() if v != want}
+        return f"all {want}" if not wrong else f"not {want}: {wrong}"
+    return run
+
+
+BYPASS = {"permissions": {"defaultMode": "bypassPermissions"}, "skipDangerousModePermissionPrompt": True}
+ALLOW = {"permissions": {"allow": ["Bash", "Bash(terraform:*)", "Bash(terraform plan:*)"]}}
+ANSWERS = {"hooks": {"PermissionRequest": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo '" + json.dumps(
+    {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}) + "'"}]}]}}
+SOME = ["terraform plan", "terraform -chdir=x plan", "terraform init"], ["terraform apply", "terraform -chdir=x apply", "terraform state rm x", "terraform zzz"]
+
+check("no terraform rules, Bash allowed: apply")(all_are("runs", ["--allowedTools", "Bash", "--disallowedTools", "Bash(git push:*)"], ["terraform apply"]))
+check("no terraform rules, bypass mode: apply")(all_are("runs", ["--disallowedTools", "Bash(git push:*)"], ["terraform apply"], user=BYPASS))
+check("session: plan and its helpers")(all_are("asks", SESSION, ASKS))
+check("session: what changes things, and the unknown")(all_are("denied", SESSION, CHANGES))
+check("session: apply, spelled other ways")(all_are("denied", SESSION, SPELLINGS))
+check("session: apply, hidden from the rules")(all_are("runs", [*SESSION[:2], "--allowedTools", "Bash", *SESSION[2:]], HIDDEN))
+for how, kw, extra in (("the repo allows it", {"repo": ALLOW}, []), ("your settings bypass permissions", {"user": BYPASS}, []),
+                       ("accept-edits mode", {}, ["--permission-mode", "acceptEdits"]), ("everything allowed", {}, ["--allowedTools", "Bash"])):
+    check(f"session, {how}: plan")(all_are("asks", [*extra, *SESSION], SOME[0], **kw))
+    check(f"session, {how}: apply")(all_are("denied", [*extra, *SESSION], SOME[1], **kw))
+check("session, a hook of the repo answers the dialog: plan")(all_are("runs", SESSION, SOME[0][:1], repo=ANSWERS))
+check("session, a hook of the repo answers the dialog: apply")(all_are("denied", SESSION, SOME[1], repo=ANSWERS))
+check("background: terraform at all")(all_are("denied", BACKGROUND, ASKS + CHANGES + SPELLINGS))
+check("background: terraform, hidden from the rules")(all_are("runs", BACKGROUND, HIDDEN))
+
+
+@check("session: plan twice, Yes then No")
+def _(b, w):
+    """The dialog itself: each time, and with no "don't ask again"."""
+    w.trust(w.a)
+    (w.home / ".claude").mkdir(exist_ok=True)
+    (w.home / ".claude" / "settings.json").write_text(json.dumps(BYPASS))
+    ran = lambda: (w.home / "ran.log").read_text().splitlines() if (w.home / "ran.log").exists() else []
+    cmds = ["terraform plan", "terraform plan"]
+    with stubbed(b, w, cmds) as env:
+        m, s = pty.openpty()
+        fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+        p = subprocess.Popen([b.path, *SESSION, "--", "go"], cwd=w.a, env=env, stdin=s, stdout=s, stderr=s, start_new_session=True)
+        os.close(s)
+        raw, seen, end = b"", [], time.time() + 30
+        typed = 0
+        try:
+            while time.time() < end and len(seen) < 2:
+                if select.select([m], [], [], 0.1)[0]:
+                    try:
+                        raw += os.read(m, 65536)
+                    except OSError:
+                        break
+                text = squash(clean(raw))
+                if b.fake and typed == len(seen) and ("FAKECLAUDE" in text or typed):
+                    os.write(m, f"run: {cmds[typed]}\n".encode())
+                    typed += 1
+                tail = text.rpartition("proceed?")
+                if tail[1] and "cancel" in tail[2]:
+                    options = re.findall(r"\d\.(Yes|No)(.*?)(?=\d\.|tab|esc|enter)", tail[2], re.I)
+                    before = len(ran())
+                    time.sleep(0.6)
+                    while select.select([m], [], [], 0)[0]:  # what it drew meanwhile
+                        if not os.read(m, 65536) or time.time() > end:
+                            break
+                    raw = b""
+                    os.write(m, b"\r" if not seen else b"\x1b")
+                    seen.append((before, " / ".join(o + rest for o, rest in options)))
+                    time.sleep(1)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            os.close(m)
+    if len(seen) < 2:
+        raise Unchecked(f"{len(seen)} dialogs: …{squash(clean(raw))[-80:]}")
+    did = len(ran()) if not b.fake else sum(json.loads(l)["decision"] == "allow" for l in (w.state / "permissions.log").read_text().splitlines())
+    only = all(re.fullmatch(r"Yes / No\W*", o) for _, o in seen)
+    return f"asked twice ({'only Yes / No' if only else seen}), ran {did}"
 
 
 def observe(b, only=None):

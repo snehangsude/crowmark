@@ -20,6 +20,7 @@ pub mod private;
 pub mod model;
 pub mod opener;
 pub mod projects;
+pub mod rules;
 pub mod runner;
 pub mod secrets;
 pub mod server;

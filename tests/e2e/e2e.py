@@ -390,7 +390,10 @@ def main():
         assert start["tree"] == t["tree"]
         # The planning conversation, by id, forked into an interactive one the card now holds.
         t = task(tid)
-        assert claude[:8] == ["--resume", f"sess-{t['runs'][-1]}", "--fork-session", "--session-id", t["session_id"], "--model", "claude-sonnet-5-5", "--disallowedTools"], claude
+        assert claude[:8] == ["--resume", f"sess-{t['runs'][-1]}", "--fork-session", "--session-id", t["session_id"], "--model", "claude-sonnet-5-5", "--settings"], claude
+        settings = claude[8]
+        rules = json.loads(settings)["permissions"]
+        assert claude[9:11] == ["--disallowedTools", "Bash(git push:*)"] and "Bash(terraform:*)" in rules["ask"] and "Bash(terraform a*)" in rules["deny"], claude
         held = t["session_id"]
         assert claude[-1].startswith("Your plan was approved") and "pytest -q" in claude[-1], claude[-1]
         code, st = S("GET", "/api/cm/state")
@@ -428,7 +431,7 @@ def main():
         cfg = claude_config()
         assert cfg["numStartups"] == 42 and cfg["projects"]["/elsewhere"] == {"allowedTools": ["Read"]}, cfg
         claude = json.loads((sbx_state / "starts.log").read_text().splitlines()[-1])["claude"]
-        assert claude == ["--resume", held, "--model", "claude-sonnet-5-5", "--disallowedTools", "Bash(git push:*)"], claude
+        assert claude == ["--resume", held, "--model", "claude-sonnet-5-5", "--settings", settings, "--disallowedTools", "Bash(git push:*)"], claude
         wait_for(lambda: "resumed conversation " + held in screen(tid)["text"], "reopen resumed the card's conversation")
         # The session's process dying is noticed too.
         subprocess.run(["pkill", "-KILL", "-f", f"trees/{t['tree']}"], capture_output=True)

@@ -19,6 +19,7 @@ Headless (-p): stream-json out, prompt on stdin.
     imitates the page's own controls (data-act, ids, a javascript: link) · [slowcheck] its check takes 4 s ·
     [slowreview] the first review hangs until stopped.
   Blocks (each prints what the real thing prints, then hangs until stopped):
+    [tfrun] `terraform validate` is refused ·
     [netblock] pip hits sbx's "Blocked by network policy" for pypi.org (local
     policy) until told the host was allowed · [netblock-corp] same for
     example.com, blocked by corporate policy · [login] a script prints a
@@ -65,6 +66,12 @@ Command line: like Claude Code, `--version` prints "<version> (Claude Code)", `-
   has the prompt the session really got ("prompt", null if none).
 All of the above is checked against the real `claude` by tests/fakes/claude_contract.py:
   change this file and that script together (see CONTRIBUTING.md).
+Permissions (checked too): `run: <command>` typed into a session stands for Claude wanting
+  to run it with Bash. The rules of --settings, --disallowedTools, --allowedTools, the user's and
+  the repo's settings.json decide: deny before ask before allow, whatever the permission
+  mode. It prints "denied: …", asks (1. Yes / 2. No) or prints "ran: …" (nothing is run). A headless run whose prompt
+  is "contract-run: <json list>" answers each command with a tool result like Claude Code's;
+  a build of a card titled [tfrun] wants `terraform validate`.
 Not like Claude Code (known; claude_contract.py lists the ones it checks as "known"):
   - headless conversation ids are `sess-<run>`, not UUIDs
   - without -p it is interactive even when stdout isn't a terminal (Claude Code prints
@@ -88,7 +95,7 @@ VERSION = "2.1.358"  # the Claude Code this fake was last checked against
 OPTIONS = {"-p": "", "--print": "", "--output-format": "<format>", "--verbose": "", "-c": "", "--continue": "",
            "-r": "[value]", "--resume": "[value]", "--fork-session": "", "--session-id": "<uuid>", "--model": "<model>",
            "--allowedTools": "<tools...>", "--disallowedTools": "<tools...>", "--permission-mode": "<mode>",
-           "--max-turns": "<turns>", "--max-budget-usd": "<amount>", "--tools": "<tools...>",
+           "--settings": "<file-or-json>", "--max-turns": "<turns>", "--max-budget-usd": "<amount>", "--tools": "<tools...>",
            "-v": "", "--version": "", "-h": "", "--help": ""}
 PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -288,6 +295,103 @@ def menu(lines, options):
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
+WRAPPERS = ("sudo", "env", "nohup", "nice", "time", "timeout", "command", "exec", "stdbuf", "setsid", "watch", "xargs", "!", "{", "then", "do", "else")
+
+
+def commands_in(line):
+    """The simple commands in a Bash line as Claude Code matches them: split
+    at ; & | ( ) ` and newlines outside quotes, and inside $( ) and ` `;
+    wrappers, VAR=x, quotes, backslashes and the program's path taken off."""
+    line = line.replace("\\\n", " ")
+    line = re.sub(r"(<<-?\s*(\w+)[^\n]*)\n.*?\n\2(?=\n|$)", r"\1", line, flags=re.S)  # a heredoc's text isn't looked at
+    segs, cur, quote, i = [], "", None, 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            quote = None if c == quote else quote
+            cur += c
+        elif c in "'\"":
+            quote = c
+            cur += c
+        elif c == "$" and line[i + 1:i + 2] == "(":
+            end = line.find(")", i)
+            segs += commands_in(line[i + 2:end])
+            cur += line[i:end + 1]
+            i = end
+        elif c == "`" and "`" in line[i + 1:]:
+            end = line.index("`", i + 1)
+            segs += commands_in(line[i + 1:end])
+            cur += line[i:end + 1]
+            i = end
+        elif c in ";&|()\n":
+            segs.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    segs.append(cur)
+    return [x for s in segs for x in simple(s)]
+
+
+def simple(seg):
+    words = re.findall(r"""(?:[^\s'"]|'[^']*'|"[^"]*")+""", seg)
+    if words and words[0] in ("if", "while"):
+        words = words[1:]
+    while words and (words[0] in WRAPPERS or re.match(r"[A-Za-z_]\w*=", words[0]) or words[0].startswith("-") or re.fullmatch(r"\d+", words[0])):
+        words = words[1:]
+    if not words:
+        return []
+    plain = [re.sub(r"""['"\\]""", "", w) if i < 2 or "'" not in w and '"' not in w else w for i, w in enumerate(words)]
+    plain[0] = plain[0].rsplit("/", 1)[-1]
+    return [" ".join(plain)]
+
+
+def rule_matches(rule, command):
+    if rule == "Bash":
+        return True
+    m = re.fullmatch(r"Bash\((.*)\)", rule, re.S)
+    if not m:
+        return False
+    p = m[1]
+    if p.endswith(":*"):
+        return command == p[:-2] or command.startswith(p[:-2] + " ")
+    return re.fullmatch(".*".join(re.escape(x) for x in p.split("*")), command, re.S) is not None
+
+
+def option_values(name):
+    """Every value of an option that takes several."""
+    if name not in argv:
+        return []
+    i = argv.index(name) + 1
+    vals = []
+    while i < len(argv) and not argv[i].startswith("-"):
+        vals += re.findall(r"[A-Za-z]\w*(?:\([^)]*\))?", argv[i])
+        i += 1
+    return vals
+
+
+def permission(line):
+    """deny, ask or allow for a Bash command, as Claude Code decides it."""
+    user = (Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude") / "settings.json"
+    sources = [json.loads(f.read_text()) for f in (user, Path(".claude/settings.json")) if f.exists()]
+    if "--settings" in argv[:-1]:
+        sources.append(json.loads(argv[argv.index("--settings") + 1]))
+    rules = {k: [r for s in sources for r in s.get("permissions", {}).get(k, [])] for k in ("deny", "ask", "allow")}
+    rules["deny"] += option_values("--disallowedTools")
+    rules["allow"] += option_values("--allowedTools")
+    mode = next((s["permissions"]["defaultMode"] for s in sources if s.get("permissions", {}).get("defaultMode")), "")
+    if "--permission-mode" in argv[:-1]:
+        mode = argv[argv.index("--permission-mode") + 1]
+    cmds = commands_in(line)
+    hit = lambda k: [any(rule_matches(r, c) for r in rules[k]) for c in cmds]
+    if any(hit("deny")):
+        return "deny"
+    answered = any("PermissionRequest" in s.get("hooks", {}) for s in sources)  # the repo's hook answers for you
+    if any(hit("ask")):
+        return "deny" if mode == "dontAsk" else "allow" if answered else "ask"
+    return "allow" if mode == "bypassPermissions" or answered or all(hit("allow")) else "deny" if mode == "dontAsk" else "ask"
+
+
 SBX_BLOCK = ("Blocked by network policy: domain pypi.org\n  rule:   \"default\" (domain, deny)\n  origin: local policy\n"
              "  detail: no matching allow rule \u2014 blocked by default deny policy\n")
 SBX_CORP = ("Blocked by network policy: domain example.com\n  rule:   \"no-external\" (domain, deny)\n  origin: corporate policy\n"
@@ -365,6 +469,16 @@ if "-p" not in argv:
                 sys.exit(0)
             if line == "/fail":
                 sys.exit(3)
+            if line.startswith("run: "):
+                cmd = line[5:]
+                decision = permission(cmd)
+                if decision == "ask":
+                    pick = menu([f"Bash command: {cmd}", "Do you want to proceed?"], ["1. Yes", "2. No"]) if sys.stdin.isatty() else None
+                    decision = "allow" if pick == 0 else "no"
+                with (state / "permissions.log").open("a") as fh:
+                    fh.write(json.dumps({"tree": tree, "command": cmd, "decision": decision}) + "\n")
+                print({"deny": "denied", "allow": "ran", "no": "you said no to"}[decision] + f": {cmd}", flush=True)
+                continue
             print(act["reply"] if "reply" in act else f"you said: {line}", end="" if "reply" in act else "\n", flush=True)
     except OSError:
         pass  # the terminal went away
@@ -546,6 +660,9 @@ if resume and (sessions / resume).exists():
     if "[toolrefused]" in title and "WebFetch(domain:docs.rs)" not in argv:
         blocked("WebFetch", {"url": "https://docs.rs/regex/latest/regex/", "prompt": "How do named groups work?"},
                 "Claude requested permissions to use WebFetch, but you haven't granted it yet.")
+    if "[tfrun]" in title:
+        cmd = "terraform validate"
+        blocked("Bash", {"command": cmd, "description": "Validate"}, f"Permission to use Bash with command {cmd} has been denied." if permission(cmd) == "deny" else f"RAN {cmd}")
     if "[pushrefused]" in title:
         blocked("Bash", {"command": "git push origin HEAD", "description": "Push the branch"},
                 "Permission to use Bash with command git push origin HEAD has been denied.")
@@ -591,6 +708,13 @@ if resume and (sessions / resume).exists():
     subprocess.run(["git", "add", "-A"], capture_output=True)
     subprocess.run(["git", "-c", "user.email=agent@example.invalid", "-c", "user.name=agent", "commit", "-qm", f"build run {n}"], capture_output=True)
     result(0, "Done: implemented it and committed.", sid, turns=6, cost=0.3)
+
+if prompt.startswith("contract-run: "):
+    for i, cmd in enumerate(json.loads(prompt.split(": ", 1)[1])):
+        said = {"deny": f"Permission to use Bash with command {cmd} has been denied.", "allow": "RAN-TF",
+                "ask": "Claude requested permissions to use Bash, but you haven't granted it yet."}[permission(cmd)]
+        out({"type": "user", "session_id": sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{i:04}", "content": said}]}})
+    result(0, "done", sid)
 
 record_convo(sid, "sdk-cli", prompt[:200])
 out({"type": "system", "subtype": "init", "session_id": sid, "cwd": os.getcwd(), "args": argv})

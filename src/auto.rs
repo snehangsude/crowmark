@@ -38,10 +38,8 @@ pub const REVIEW_MINUTES: u64 = 15;
 pub const REVIEW_DOLLARS: f64 = 1.0;
 pub const AUTO_ANSWER_DOLLARS: f64 = 0.25;
 
-/// Tools for build runs. Terraform is denied outright (plans that touch it never
-/// get here), and agents can't push: only Crowmark pushes, after a credential scan.
+/// Tools for build runs (what's denied in them: `rules::background_denied`).
 pub const BUILD_TOOLS: &str = "Bash,Read,Edit,MultiEdit,Write,Grep,Glob,Task,TodoWrite";
-pub const DENIED: &[&str] = &["Bash(terraform:*)", "Bash(tofu:*)", "Bash(terragrunt:*)", "Bash(git push:*)"];
 
 /// What's left of the budget; `None` = that part has no limit.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -450,7 +448,7 @@ impl App {
             args.extend(["--max-budget-usd".into(), format!("{d:.2}")]);
         }
         args.push("--disallowedTools".into());
-        args.extend(DENIED.iter().map(|s| s.to_string()));
+        args.extend(crate::rules::background_denied());
         let out = self.headless_run(t, ws, sandbox, run_id, "build", &tree, &prompt, args, left.run_seconds()).await?;
         let Some(now) = self.fresh(&t.id) else { return Ok(false) };
         if now.status != Status::Building {

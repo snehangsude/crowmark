@@ -1,0 +1,38 @@
+{
+  "programs": [
+    "terraform", "tofu", "terragrunt"
+  ],
+  "background_deny": [
+    "Bash({t}:*)"
+  ],
+  "wrapped_deny": [
+    "Bash(sh -*{t} *)", "Bash(sh <<<*{t} *)", "Bash(bash -*{t} *)", "Bash(bash <<<*{t} *)", "Bash(zsh -*{t} *)", "Bash(zsh <<<*{t} *)",
+    "Bash(dash -*{t} *)", "Bash(dash <<<*{t} *)", "Bash(eval *{t} *)", "Bash(find * -exec* {t} *)"
+  ],
+  "session_ask": [
+    "Bash({t}:*)"
+  ],
+  "session_deny": [
+    "Bash({t})", "Bash({t} a*)", "Bash({t} b*)", "Bash({t} c*)", "Bash({t} d*)", "Bash({t} e*)", "Bash({t} g*)", "Bash({t} h*)",
+    "Bash({t} j*)", "Bash({t} k*)", "Bash({t} l*)", "Bash({t} m*)", "Bash({t} n*)", "Bash({t} q*)", "Bash({t} r*)", "Bash({t} t*)",
+    "Bash({t} u*)", "Bash({t} w*)", "Bash({t} x*)", "Bash({t} y*)", "Bash({t} z*)", "Bash({t} 0*)", "Bash({t} $*)", "Bash({t} `*)",
+    "Bash({t} import)", "Bash({t} import *)", "Bash({t} state)", "Bash({t} state *)", "Bash({t} stack)", "Bash({t} stack *)",
+    "Bash({t} stacks)", "Bash({t} stacks *)", "Bash({t} push)", "Bash({t} push *)", "Bash({t} force-unlock)", "Bash({t} force-unlock *)",
+    "Bash({t} plan-all)", "Bash({t} plan-all *)", "Bash({t} output-all)", "Bash({t} output-all *)", "Bash({t} output-module-groups)",
+    "Bash({t} output-module-groups *)", "Bash({t} validate-all)", "Bash({t} validate-all *)", "Bash({t} validate-inputs)",
+    "Bash({t} validate-inputs *)", "Bash({t} scaffold)", "Bash({t} scaffold *)", "Bash({t} find)", "Bash({t} find *)", "Bash({t} -* apply)",
+    "Bash({t} -* apply *)", "Bash({t} -* destroy)", "Bash({t} -* destroy *)", "Bash({t} -* import)", "Bash({t} -* import *)",
+    "Bash({t} -* state)", "Bash({t} -* state *)", "Bash({t} -* taint)", "Bash({t} -* taint *)", "Bash({t} -* untaint)",
+    "Bash({t} -* untaint *)", "Bash({t} -* workspace)", "Bash({t} -* workspace *)", "Bash({t} -* env)", "Bash({t} -* env *)",
+    "Bash({t} -* force-unlock)", "Bash({t} -* force-unlock *)", "Bash({t} -* login)", "Bash({t} -* login *)", "Bash({t} -* logout)",
+    "Bash({t} -* logout *)", "Bash({t} -* refresh)", "Bash({t} -* refresh *)", "Bash({t} -* console)", "Bash({t} -* console *)",
+    "Bash({t} -* get)", "Bash({t} -* get *)", "Bash({t} -* graph)", "Bash({t} -* graph *)", "Bash({t} -* test)", "Bash({t} -* test *)",
+    "Bash({t} -* push)", "Bash({t} -* push *)", "Bash({t} -* query)", "Bash({t} -* query *)", "Bash({t} -* modules)",
+    "Bash({t} -* modules *)", "Bash({t} -* stack)", "Bash({t} -* stack *)", "Bash({t} -* stacks)", "Bash({t} -* stacks *)",
+    "Bash({t} -* run)", "Bash({t} -* run *)", "Bash({t} -* run-all)", "Bash({t} -* run-all *)", "Bash({t} -* exec)", "Bash({t} -* exec *)",
+    "Bash({t} -* backend)", "Bash({t} -* backend *)", "Bash({t} -* apply-all)", "Bash({t} -* apply-all *)", "Bash({t} -* destroy-all)",
+    "Bash({t} -* destroy-all *)", "Bash({t} -* plan-all)", "Bash({t} -* plan-all *)", "Bash({t} -* output-all)",
+    "Bash({t} -* output-all *)", "Bash({t} -* validate-all)", "Bash({t} -* validate-all *)", "Bash({t} -* scaffold)",
+    "Bash({t} -* scaffold *)", "Bash({t} -* catalog)", "Bash({t} -* catalog *)", "Bash({t} *-migrate-state*)", "Bash({t} *-force-copy*)"
+  ]
+}

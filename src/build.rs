@@ -162,9 +162,8 @@ impl App {
         let conv = self.conversation(t, &sandbox, &tree, source, headless).await;
         let mut claude = conv.args();
         claude.extend(["--model".into(), binding.models.build.clone()]);
-        // Agents don't push; Crowmark does (Push branch), after a credential scan.
-        claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
-        // (After `--`: --disallowedTools takes every argument up to the next option.)
+        // Agents don't push, and terraform asks or is denied (see `rules`).
+        claude.extend(crate::rules::session_args());
         if start == Start::New {
             crate::slot::sessions::push_prompt(&mut claude, build_prompt(t, &binding, conv.resume.is_some()));
         } else if conv.resume.is_none() {
@@ -259,7 +258,7 @@ impl App {
             claude.extend(["--model".into(), b.models.build.clone()]);
         }
         // Agents don't push; Crowmark does.
-        claude.extend(["--disallowedTools".into(), "Bash(git push:*)".into()]);
+        claude.extend(crate::rules::session_args());
         if conv.resume.is_none() {
             crate::slot::sessions::push_prompt(&mut claude, recovery_prompt(&t, conv.missing.is_some()));
         }

@@ -54,6 +54,8 @@ exit code, a message):
 
 1. **Starts by checking the real binary, offline.** A throwaway `HOME`, no
    API key, nothing that needs the API. Don't go by the docs, or by memory.
+   What only shows once the model wants a tool (permission rules) is checked
+   with a stub model on 127.0.0.1, as the contract script does.
 2. **Records the evidence in the commit message**: the command, what it
    printed, its exit code, and the Claude Code version.
 3. **Extends `tests/fakes/claude_contract.py` and the fake together**: a

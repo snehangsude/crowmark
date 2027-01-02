@@ -74,7 +74,7 @@ const RUNNERS: &[&str] = &["env", "sudo", "doas", "su", "exec", "command", "nohu
 /// The commands the hard denies stand for (a rule covering any of them is refused).
 const HARD_CMDS: &[&str] = &["git push", "terraform", "tofu", "terragrunt"];
 pub const WHY_PUSH: &str = "Agents never push: Crowmark sends the branch when you click Send to my repo, after a credential scan.";
-pub const WHY_TF: &str = "Terraform (and tofu/terragrunt) is never run by an agent: infrastructure changes are yours to make.";
+pub const WHY_TF: &str = "Terraform (and tofu/terragrunt) never runs in the background: run it yourself, or let Claude ask you for it in a session.";
 pub const WHY_BROAD: &str = "That would also allow git push or terraform, which stay denied. Allow something narrower, like Bash(npm install:*).";
 
 #[derive(Debug, Clone, PartialEq)]

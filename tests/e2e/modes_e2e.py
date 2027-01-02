@@ -886,7 +886,7 @@ def main():
         t = status_is(tid, "building")
         wait_for(lambda: len((sbx_state / "starts.log").read_text().splitlines()) > n, "reopened")
         start = started_in(t["tree"])
-        assert start["claude"] == ["--resume", held, "--model", start["claude"][3], "--disallowedTools", "Bash(git push:*)"], start
+        assert start["claude"] == ["--resume", held, "--model", start["claude"][3], "--settings", flag(start["claude"], "--settings"), "--disallowedTools", "Bash(git push:*)"], start
         assert t["session_id"] == held and t["note"] is None, t
         wait_for(lambda: f"resumed conversation {held}" in screen(), "reopen resumed it")
         call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
@@ -2359,7 +2359,7 @@ def main():
         t2 = task(tid)
         held = t2["session_id"]
         assert held != src and t2["session_headless"] is False, t2
-        assert st["claude"] == ["--resume", src, "--fork-session", "--session-id", held, "--model", flag(st["claude"], "--model"), "--disallowedTools", "Bash(git push:*)"], st
+        assert st["claude"] == ["--resume", src, "--fork-session", "--session-id", held, "--model", flag(st["claude"], "--model"), "--settings", flag(st["claude"], "--settings"), "--disallowedTools", "Bash(git push:*)"], st
         assert f"resumed conversation {src}" in r.stdout and f"forked as {held}" in r.stdout, r.stdout
         assert f"conversation {held}" in r.stderr, r.stderr
         ev = [e for e in journal(tid) if e["kind"] == "session.terminal"]

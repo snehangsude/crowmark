@@ -461,7 +461,7 @@ fn start(c: &Client, workspace: Option<String>, card: Option<String>, crow: Opti
     let Some(id) = card else {
         epln!("crowmark: opening {sandbox}");
         // Agents don't push; Crowmark does.
-        std::process::exit(slot::sbx::run_interactive(&sandbox, &["--disallowedTools".to_string(), "Bash(git push:*)".to_string()]));
+        std::process::exit(slot::sbx::run_interactive(&sandbox, &crowmark::rules::session_args()));
     };
     let t = tree.unwrap_or_default();
     // The card's conversation, chosen as Reopen chooses it (resumed by id,

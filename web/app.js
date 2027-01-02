@@ -253,7 +253,7 @@
       case 'ended':
         if (t.check_next) return { i: 3, tone: 'idle', label: 'Checks next', ball: ['idle', 'Waiting'] };
         return { i: 2, tone: 'you', label: 'Session ended', ball: ['you', 'You'] };
-      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: (q.source === 'terraform' && drove(t) ? 'Reopen session' : ASK[q.source]) || 'Waiting on you', ball: ['you', 'You'] };
+      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: ASK[q.source] || 'Waiting on you', ball: ['you', 'You'] };
       case 'ready': return t.pushed ? { i: 6, tone: 'ok', label: 'Sent', ball: ['you', 'You'] } : { i: 5, tone: 'you', label: 'Ready to send', ball: ['you', 'You'] };
       case 'done': return { i: 7, tone: 'ok', label: 'Done', ball: ['done', 'Done'] };
       case 'failed': return { i: 2, tone: 'bad', label: 'Failed', ball: ['bad', 'Failed'] };
@@ -263,7 +263,7 @@
   const TONE = { run: 'c', you: 'cy', bad: 'cb', ok: 'd', idle: '' };
   const trackHTML = s => `<div class="track" aria-label="Stage: ${s.i >= 0 && s.i < 7 ? STAGES[s.i] : s.i >= 7 ? 'done' : 'not started'}">${STAGES.map((_, i) => `<i class="${i < s.i ? 'd' : i === s.i ? TONE[s.tone] : ''}"></i>`).join('')}</div>`;
   // What a stopped card wants from you, on its chip.
-  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Continue myself', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
+  const ASK = { agent: 'Question for you', checks: 'Checks failed', review: 'Changes wanted', terraform: 'Checks are next', budget: 'Budget used up', secrets: 'Credentials?', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
   // Stops only you can clear (see blocks.rs): what to run, open or allow.
   const BLOCKS = new Set(['network', 'login', 'tool']);
   const isBlock = t => !!(t && t.status === 'needs_you' && t.question && BLOCKS.has(t.question.source));
@@ -528,7 +528,7 @@
     return parts.length ? `<div class="mu">Budget left: ${parts.join(' \u00b7 ')}</div>` : '';
   }
   const hasBudget = t => { const b = t.approval && t.approval.budget; return !!(b && (b.turns != null || b.minutes != null || b.dollars != null)); };
-  const SRC = { agent: 'Question', checks: 'Checks failed', review: 'Review: changes wanted', terraform: 'Terraform: manual only', budget: 'Budget used up', secrets: 'Possible credentials', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
+  const SRC = { agent: 'Question', checks: 'Checks failed', review: 'Review: changes wanted', terraform: 'Stopped before its checks', budget: 'Budget used up', secrets: 'Possible credentials', error: 'Error', network: 'Network blocked', login: 'Login needed', tool: 'Tool not allowed' };
   const ownTab = t => !t ? 'details' : t.status === 'awaiting_approval' ? 'plan' : t.status === 'ready' ? 'changes' : 'activity';
   function cardDrawer() {
     const c = S.cards.find(x => x.id === S.sel), lt = syTask(S.sel), t = S.task && S.task.id === S.sel ? { ...lt, ...S.task } : lt;
@@ -595,11 +595,13 @@
         return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
         if (isBlock(t)) return blockCall(t, lb);
-        const src = t.question && t.question.source, tf = src === 'terraform';
+        const src = t.question && t.question.source;
+        // A stop from before 0.1.8 (a build that changed terraform files): its checks are next.
+        if (src === 'terraform') return `${lb('Your call')}<span class="txt">Run its checks and review.</span>${failed}${mineBtn(t)}<button class="btn pri" type="button" data-act="answer" id="answer-btn">Run the checks</button>`;
         if (t.question && t.question.then) return `${lb('Your call')}<span class="txt">Add budget to run the ${E(t.question.then)}.</span>${failed}${mineBtn(t)}<button class="btn pri" type="button" data-act="answer" id="answer-btn">Add budget</button>`;
         // After a session of yours: back into it first; a background build only if you ask for one.
-        if (drove(t) && (tf || fixable(t))) return `${lb('Your call')}<span class="txt">${tf ? 'Look over the terraform yourself.' : 'Reopen the session to fix it, or let Claude fix it.'}</span>${failed}${tf ? '' : '<button class="btn" type="button" data-act="answer" id="answer-btn">Let Claude fix it</button>'}${mineBtn(t, true)}`;
-        return `${lb('Your call')}<span class="txt">${tf ? 'Infrastructure changes are yours to make: continue it yourself.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>${mineBtn(t, tf)}${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
+        if (fixable(t)) return `${lb('Your call')}<span class="txt">Reopen the session to fix it, or let Claude fix it.</span>${failed}<button class="btn" type="button" data-act="answer" id="answer-btn">Let Claude fix it</button>${mineBtn(t, true)}`;
+        return `${lb('Your call')}<span class="txt">Answer to let it continue.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>${mineBtn(t)}<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>`;
       }
       case 'ready':
         if (t.pushed) return `${lb('Your call')}<span class="txt">Sent to your repo. Mark done to clean up.</span>${drove(t) ? mineBtn(t) : ''}<button class="btn" type="button" data-act="push">Send again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
@@ -832,10 +834,9 @@
     const extra = q.failing ? q.failing.map(f => `<pre class="pre">${E(f)}</pre>`).join('') : q.notes ? `<div class="md">${MD(q.notes)}</div>` : q.files ? `<pre class="pre">${E(q.files.join('\n'))}</pre>` : '';
     const tf = q.source === 'terraform';
     return `<div class="box you" id="question"><div class="row"><span class="chip you">${E(SRC[q.source] || 'Stopped')}</span>${q.kind ? `<span class="chip idle">${E(q.kind === 'product' ? 'Product call' : q.kind)}</span>` : ''}<span class="mu">\u00b7 waiting ${E(rel(t.updated_at))}</span></div>
-      <div class="question">${E(q.text || '')}</div>${extra}${budgetLeft(t)}
-      ${tf ? '' : `
+      <div class="question">${E(tf ? 'The build changed terraform files.' : q.text || '')}</div>${extra}${budgetLeft(t)}
       ${q.then ? '' : `<label class="f" for="answer">${fixable(t) ? 'Note for Claude (optional)' : 'Your answer'}</label><textarea class="ta" id="answer" data-draft="answer" rows="3" placeholder="${fixable(t) ? 'What to do differently' : 'Answer or next step'}">${E(draft('answer'))}</textarea>`}
-      ${hasBudget(t) ? `<div class="budget"><span class="mu">Add budget:</span><label>turns <input class="in num" id="add-turns" data-draft="add-turns" type="number" min="0" value="${A(dv('add-turns', 0))}"></label><label>min <input class="in num" id="add-min" data-draft="add-min" type="number" min="0" value="${A(dv('add-min', 0))}"></label><label>$ <input class="in num" id="add-usd" data-draft="add-usd" type="number" min="0" step="0.5" value="${A(dv('add-usd', 0))}"></label></div>` : ''}`}</div>`;
+      ${hasBudget(t) ? `<div class="budget"><span class="mu">Add budget:</span><label>turns <input class="in num" id="add-turns" data-draft="add-turns" type="number" min="0" value="${A(dv('add-turns', 0))}"></label><label>min <input class="in num" id="add-min" data-draft="add-min" type="number" min="0" value="${A(dv('add-min', 0))}"></label><label>$ <input class="in num" id="add-usd" data-draft="add-usd" type="number" min="0" step="0.5" value="${A(dv('add-usd', 0))}"></label></div>` : ''}</div>`;
   }
   function endedBox(t) {
     const sc = S.screen[t.id];
@@ -880,7 +881,7 @@
     const rows = STEPS.map(s => `<span class="row" style="gap:4px">${E(s.name)} ${tipT(s.name, s.help)}</span>${s.k === 'plan'
       ? `<span class="mono">${E(t.plan_model || b.models.plan)}</span>` : `<select class="sel" id="m-${s.k}" data-act="est" data-draft="m-${s.k}" aria-label="${A(s.name)} model">${MODELS.map(x => `<option ${x === dv('m-' + s.k, b.models[s.k]) ? 'selected' : ''}>${x}</option>`).join('')}</select>`}`).join('');
     return `<div id="approval" style="display:flex;flex-direction:column;gap:12px">
-      <div class="box you"><h3>Plan ${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}${p.terraform ? '<span class="chip bad">terraform \u2192 manual only</span>' : ''}</h3>
+      <div class="box you"><h3>Plan ${plan.risk ? `<span class="chip idle">risk ${E(plan.risk)}</span>` : ''}</h3>
         ${secretsWarn(p.secrets)}${planFacts(plan, p.check_warnings)}<div class="md">${MD(planBody(plan.text))}</div></div>
       <div class="box" id="approve-box"><div class="lead">Choose how much it may decide alone.</div><div class="row"><h3>Mode ${tip('modes')}</h3>
         <span class="seg modes" role="radiogroup" aria-label="Mode">${(p.modes || []).map(x => `<button class="mode" type="button" role="radio" aria-checked="${cur === x.requested}" data-act="mode" data-v="${A(x.requested)}" ${x.available ? '' : 'disabled'} ${x.available ? (x.effective !== x.requested ? `title="Runs as ${A(x.effective)}"` : '') : 'title="Not available here"'}>${E(cap1(x.requested))}${x.available && x.effective !== x.requested ? ` \u2192 ${E(x.effective)}` : ''}</button>`).join('')}</span></div>
@@ -910,7 +911,7 @@
       const r = t.review || {}, c = t.checks;
       top = `<div class="box okb" id="ready"><h3>Checks &amp; review</h3>
         ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') + notRun(c) || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks</div>'}
-        <div class="krow"><span class="${r.approved === false ? 'bad' : 'ok'}">${r.approved === false ? '\u2717' : '\u2713'}</span><span class="grow"><b>Review</b></span></div><div class="md">${MD(r.notes || '(no notes)')}</div></div>`;
+        <div class="krow"><span class="${r.approved === false ? 'bad' : 'ok'}">${r.approved === false ? '\u2717' : '\u2713'}</span><span class="grow"><b>Review</b></span></div><div class="md">${MD(r.notes || '(no notes)')}</div>${t.terraform ? '<p class="blockline" id="tf-note">Changes terraform: run plan yourself before you apply.</p>' : ''}</div>`;
     }
     const push = pushBox(t);
     if (['queued', 'blocked', 'planning', 'awaiting_approval', 'approved'].includes(t.status) && !t.tree) return top + '<div class="box"><p class="t2">No changes yet.</p></div>';

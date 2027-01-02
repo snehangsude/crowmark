@@ -354,11 +354,25 @@ await step('question, drafts per card', async () => {
 
 await step('terraform', async () => {
   await open(IDS.tf);
+  await page.waitForSelector('#ready');
+  const line = 'Changes terraform: run plan yourself before you apply.';
+  check('a build that changed terraform is Ready like any other, with one line about it', (await page.textContent('#ready #tf-note')) === line && await page.locator('#push-bar').count() === 1);
+  await open(IDS.ready);
+  await page.waitForSelector('#ready');
+  check('no such line on a card without terraform', await page.locator('#tf-note').count() === 0);
+  // Stopped by an older Crowmark for changing terraform: the checks are one click away.
+  await open(IDS.oldtf);
   await page.waitForSelector('#question');
-  check('terraform: no answer box, only continue myself or fail', await page.locator('#answer').count() === 0 && await page.locator('#takeover').count() === 1 && /Continue myself/.test(await page.textContent('#takeover')));
+  check('an old terraform stop offers its checks, and no answer box', /Run the checks/.test(await page.textContent('#yourcall .btn.pri')) && await page.locator('#answer').count() === 0 && !/manual/i.test(await page.textContent('#question')), await page.textContent('#question'));
   check('no Send to my repo on a question card', await page.locator('#push-btn, #push-bar').count() === 0);
   await sub('changes');
   check('nor on its Changes tab', await page.locator('#push-btn, #push-bar').count() === 0);
+  await page.click('#answer-btn');
+  await waitStatus(IDS.oldtf, ['ready']);
+  check('and it goes on to Ready without building again', (await sy(IDS.oldtf)).terraform === true);
+  await open(IDS.tfplan);
+  await page.waitForSelector('#approval');
+  check('a terraform plan offers every mode and says nothing about manual only', await page.locator('#approval .mode[disabled], #approval .mode[aria-disabled=true]').count() === 0 && !/manual only|terraform \u2192/i.test(await page.textContent('#approval')));
 });
 
 // Stops only you can clear: one line, the command in a Copy box, the one button that fits.

@@ -61,6 +61,7 @@ def functional_fixture(ids):
     ids["question"] = M.planned_and_approved("[m][ask] UI question", "assisted")
     ids["ready"] = M.planned_and_approved("[m] UI ready one", "auto")
     ids["tf"] = M.planned_and_approved("[m][tfbuild] UI infra", "auto")
+    ids["tfplan"] = M.card("[m][tf] UI infra plan")
     ids["budget"] = M.planned_and_approved("[m][budget] UI budget", "assisted", budget={"turns": 12, "minutes": 25, "dollars": 2})
     ids["manual"] = M.planned_and_approved("[m] UI manual", "manual")
     # A session you drove, whose checks fail until the test creates 'after-ok'.
@@ -88,9 +89,11 @@ def functional_fixture(ids):
     ids["slot"] = str(uislot)
     for k in ("approve", "nochecks", "cancel", "reject", "inject"):
         M.status_is(ids[k], "awaiting_approval")
-    for k in ("question", "tf", "budget", "xss", "leak", "netblock", "corp", "login", "toolrefused", "pushrefused"):
+    for k in ("question", "budget", "xss", "leak", "netblock", "corp", "login", "toolrefused", "pushrefused"):
         M.status_is(ids[k], "needs_you")
     M.status_is(ids["ready"], "ready")
+    M.status_is(ids["tf"], "ready")
+    M.status_is(ids["tfplan"], "awaiting_approval")
     M.status_is(ids["manual"], "building")
 
 
@@ -111,6 +114,7 @@ def visual_fixture(ids):
     ids["v_approve"] = M.card("[m] Rate-limit the login form")
     ids["v_question"] = M.planned_and_approved("[m][ask] Show unread counts in the sidebar", "assisted")
     ids["v_ready"] = M.planned_and_approved("[m] Add a health check endpoint", "auto")
+    ids["v_tf"] = M.planned_and_approved("[m][tfbuild] Move the bucket to the new region", "auto")
     ids["v_pushed"] = M.planned_and_approved("[m] Fix the date picker on Safari", "auto")
     ids["v_done"] = M.planned_and_approved("[m] Bump the logger to 0.9", "auto")
     ids["v_leak"] = M.planned_and_approved("[m][leak] Wire up the payments sandbox", "assisted")
@@ -126,7 +130,7 @@ def visual_fixture(ids):
     ids["v_backlog"] = c["id"]
     M.call("POST", "/api/tasks", {"project_id": pid["docs"], "title": "Docs: rewrite the install page", "body": "Shorter."})
     M.PROJECT = keep
-    for k in ("v_ready", "v_pushed", "v_done"):
+    for k in ("v_ready", "v_tf", "v_pushed", "v_done"):
         M.status_is(ids[k], "ready")
     assert M.call("POST", f"/api/cm/tasks/{ids['v_pushed']}/push", {})[0] == 200
     code, body = M.call("POST", f"/api/cm/tasks/{ids['v_done']}/push", {})
@@ -168,6 +172,11 @@ def main():
     shots = Path(os.environ.get("UI_SHOTS", M.tmp / "shots"))
     shots.mkdir(parents=True, exist_ok=True)
     code = 0
+    if which in ("all", "functional"):
+        # (First: it restarts the server, which ends live sessions.)
+        ids["oldtf"] = M.planned_and_approved("[m][tfbuild] UI old terraform stop", "auto")
+        M.status_is(ids["oldtf"], "ready")
+        sy = M.stopped_for_terraform(sy, ids["oldtf"], extra_env={"FAKE_HANG_S": "1800"})
     if which in ("all", "visual"):
         visual_fixture(ids)
     if which in ("all", "functional"):

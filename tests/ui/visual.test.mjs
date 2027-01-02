@@ -79,6 +79,7 @@ const DESKTOP = {
   'card-question': { steps: [card(IDS.v_question), wait('#question')] },
   'card-secrets': { steps: [card(IDS.v_leak), wait('#question')] },
   'card-ready': { steps: [card(IDS.v_ready), wait('#ready'), wait('#diff')] },
+  'card-ready-terraform': { steps: [card(IDS.v_tf), wait('#ready #tf-note'), wait('#diff')] },
   'card-pushed': { steps: [card(IDS.v_pushed), wait('#ready')] },
   'card-done': { steps: [card(IDS.v_done), wait('#feed .ev')] },
   'card-manual': { steps: [card(IDS.v_manual), wait('#driving')] },

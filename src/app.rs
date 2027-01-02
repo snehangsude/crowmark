@@ -880,8 +880,7 @@ impl App {
         for a in self.agents_of(ws) {
             if held || !crate::slot::sbx::status_running(&a.status) {
                 // A stopped sandbox runs nothing: forget what it ran.
-                self.external.lock().unwrap().remove(&a.sandbox);
-                self.samples.lock().unwrap().remove(&a.sandbox);
+                self.forget_sample(&a.sandbox);
                 continue;
             }
             let fresh = self.samples.lock().unwrap().get(&a.sandbox).map(|(at, _, _)| at.elapsed() < usage::sample_every()).unwrap_or(false);
@@ -908,6 +907,12 @@ impl App {
                 }
             });
         }
+    }
+
+    /// Forget what a sandbox last ran and used (it was stopped).
+    pub(crate) fn forget_sample(&self, sandbox: &str) {
+        self.external.lock().unwrap().remove(sandbox);
+        self.samples.lock().unwrap().remove(sandbox);
     }
 
     /// Is a sample of any of these sandboxes being taken right now?
@@ -1020,8 +1025,7 @@ impl App {
                                 let _ = me.record(None, "sandbox.idle_stopped", "crowmark", json!({
                                     "workspace": ws_id, "sandbox": sb, "idle_since": since.1, "idle_seconds": since.0.elapsed().as_secs(),
                                 }));
-                                me.samples.lock().unwrap().remove(&sb);
-                                me.external.lock().unwrap().remove(&sb);
+                                me.forget_sample(&sb);
                                 me.refresh_agents(true).await;
                             }
                             Err(e) => eprintln!("crowmark: stopping idle sandbox {sb}: {e}"),
@@ -1039,8 +1043,11 @@ impl App {
     /// API contract in docs/api.md).
     pub fn agent_view(&self, ws: &Workspace, a: &Agent, st: &State) -> Value {
         let running = st.running_on(&a.sandbox);
-        let external = self.external_cached(&a.sandbox);
-        let sample = self.samples.lock().unwrap().get(&a.sandbox).cloned();
+        // One that isn't running uses and runs nothing, whatever the last
+        // sample said (it may have been stopped since, also outside Crowmark).
+        let up = crate::slot::sbx::status_running(&a.status);
+        let external = if up { self.external_cached(&a.sandbox) } else { 0 };
+        let sample = self.samples.lock().unwrap().get(&a.sandbox).filter(|_| up).cloned();
         let cap = usage::capacity(&ws.memory);
         let mut ours: Vec<&Task> = st.tasks.values().filter(|t| t.status.is_running() && t.sandbox.as_deref() == Some(a.sandbox.as_str())).collect();
         ours.sort_by(|x, y| x.running_since.cmp(&y.running_since));

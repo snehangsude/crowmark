@@ -40,7 +40,14 @@ def shell(name, cmd, stdin_ok, tty=False):
     if cmd.startswith(": crowmark-sample"):
         # Crowmark's usage sample (src/usage.rs): plausible numbers, and the
         # claude processes above. usage-<name> may hold "cpu_busy mem_used_kb".
+        # sample_delay makes one slow, and sampling-<name> shows it's going on.
         busy, used = 25, 1572864
+        delay, going = state / "sample_delay", state / f"sampling-{name}"
+        if delay.exists():
+            import time
+            going.touch()
+            time.sleep(float(delay.read_text()))
+            going.unlink(missing_ok=True)
         u = state / f"usage-{name}"
         if u.exists():
             busy, used = (int(x) for x in u.read_text().split())

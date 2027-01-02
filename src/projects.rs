@@ -520,6 +520,7 @@ impl App {
             }
             return Err(match e { ApiError::Internal(m) => conflict(m), e => e });
         }
+        names.iter().for_each(|n| self.forget_sample(n));
         self.refresh_agents(true).await;
         self.record(None, "sandbox.stopped", actor, json!({"workspace": ws_id, "sandboxes": names})).map_err(ApiError::Internal)?;
         Ok(json!({"stopped": names}))

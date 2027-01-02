@@ -1846,6 +1846,42 @@ def main():
         call("POST", f"/api/cm/tasks/{waiting}/cancel", {})
 
     @scenario
+    def stopped_sandbox_shows_no_usage():
+        # From the first answer that says "stopped": not its last CPU, memory
+        # and sessions, even if it's stopped while a sample is being taken
+        # (Stop waits for that one, which comes in after the others are
+        # forgotten). A slow poll, or the next pass hides it within 0.2 s.
+        nonlocal sy
+        conf = tmp / "crowmark.toml"
+        fast = conf.read_text()
+        assert fast.count("poll_ms = 200") == 1
+        agent = lambda: [a for w in call("GET", "/api/cm/state")[1]["workspaces"] if w["id"] == "builds" for a in w["agents"] if a["n"] == 1][0]
+        procs, slow, going = sbx_state / "claude_procs-crow-e2e-1-1", sbx_state / "sample_delay", sbx_state / "sampling-crow-e2e-1-1"
+        tid = card("[m] Wakes the sandbox")
+        status_is(tid, "awaiting_approval")
+        call("POST", f"/api/cm/tasks/{tid}/cancel", {})
+        stop(sy)
+        conf.write_text(fast.replace("poll_ms = 200", "poll_ms = 4000"))
+        procs.write_text(f"4242\t1\t{repo}/src\n")
+        try:
+            sy = start()
+            wait_for(lambda: agent()["sampled_at"] and agent()["external"] == 1, "a sample with your session", 25)
+            slow.write_text("1")
+            wait_for(going.exists, "a sample being taken", 15)
+            assert call("POST", "/api/cm/workspaces/builds/stop", timeout=90)[0] == 200
+            a = agent()
+            assert a["status"] == "stopped", a
+            assert [a[k] for k in ("cpu_pct", "mem_used_gb", "mem_total_gb", "sampled_at")] == [None] * 4, a
+            assert a["external"] == 0 and a["sessions"] == [], a
+            assert call("POST", "/api/cm/workspaces/builds/start")[1] == {"released": True}
+        finally:
+            procs.unlink()
+            slow.unlink(missing_ok=True)
+            stop(sy)
+            conf.write_text(fast)
+            sy = start()
+
+    @scenario
     def cli_commands():
         cfg = ["--config", str(tmp / "crowmark.toml")]
         run = lambda *a, **k: subprocess.run([str(BIN), *a, *cfg], env=env(), capture_output=True, text=True, timeout=60, **k)

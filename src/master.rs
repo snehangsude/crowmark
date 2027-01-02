@@ -159,7 +159,9 @@ impl App {
         Ok(data)
     }
 
-    /// Routine checks every `[master] watch_minutes` while something runs.
+    /// Routine checks every `[master] watch_minutes` while a run of
+    /// Crowmark's own is going. A session you drive isn't one: the master
+    /// can't stop it, and it can sit open overnight (each look costs money).
     pub async fn master_loop(self: Arc<Self>) {
         let every = Duration::from_secs_f64(self.cfg.master.watch_minutes * 60.0);
         if every.is_zero() {
@@ -171,7 +173,7 @@ impl App {
             if last.elapsed() < every {
                 continue;
             }
-            let busy = self.state.lock().unwrap().tasks.values().any(|t| t.status.is_running());
+            let busy = self.state.lock().unwrap().tasks.values().any(|t| t.status.is_running() && t.pane.is_none());
             if !busy {
                 continue;
             }

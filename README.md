@@ -231,7 +231,8 @@ limit one run still stops after 12 hours. Pick a model per step under **Models &
 explains each); the ± figure is a rough estimate against the defaults.
 
 **Master agent** (Fleet → Open): looks at running cards every
-`[master] watch_minutes`, or when you ask. It can only pause new cards or
+`[master] watch_minutes` while something runs in the background (not for a
+manual session), or when you ask. It can only pause new cards or
 stop a stuck run of Crowmark's own: it can't approve, answer, type into sessions or
 push.
 

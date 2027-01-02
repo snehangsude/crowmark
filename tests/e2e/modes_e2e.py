@@ -1515,6 +1515,15 @@ def main():
         time.sleep(4)
         said = [h for h in call("GET", "/api/cm/master")[1]["history"] if h["kind"] == "master.said" and h["data"].get("trigger") == "watch"]
         assert len(said) == before, "no routine checks while nothing runs"
+        # Nor for a session you drive, however long it's open.
+        tid = planned_and_approved("[m] Left open", "manual")
+        t = status_is(tid, "building")
+        started_in(t["tree"])
+        before = len(watch_said())  # (planning is a run: it may have been looked at)
+        time.sleep(7)
+        assert task(tid)["status"] == "building" and len(watch_said()) == before, "routine checks for a manual session"
+        assert call("POST", "/api/cm/master", {"question": "all well?"})[0] == 200, "asking still works"
+        call("POST", f"/api/cm/tasks/{tid}/cancel")
         stop(sy)
         write_config()
         sy = start()

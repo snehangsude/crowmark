@@ -709,6 +709,40 @@ await step('pause, cancel, log', async () => {
   check('Details lists the card\'s events', true);
 });
 
+await step('after a session of yours', async () => {
+  const bar = () => page.textContent('#yourcall');
+  await open(IDS.after);
+  await page.waitForSelector('#question');
+  check('failed checks after your session: Reopen session first, a background fix only if you ask', await page.locator('#yourcall .btn.pri').count() === 1 && /Reopen session/.test(await page.textContent('#yourcall .btn.pri')) &&
+    /Let Claude fix it/.test(await page.textContent('#answer-btn')) && await page.locator('#yourcall [data-act=takeover]').count() === 0, await bar());
+  check('and what failed is shown', (await page.textContent('#drawer')).includes('FAILED test_after'));
+  const built = (await sy(IDS.after)).build_sessions;
+  await page.click('#yourcall [data-act=reopen]');
+  await waitStatus(IDS.after, ['building']);
+  writeFileSync(STATE + '/after-ok', '1');
+  // Paused: they wait, and the card says so.
+  await api('POST', '/api/cm/dispatch/pause');
+  await page.waitForFunction(async id => (await (await fetch(`/api/cm/tasks/${id}/screen`)).json()).text?.includes('FAKE CLAUDE'), IDS.after, { timeout: 15000 });
+  await api('POST', `/api/cm/tasks/${IDS.after}/send`, { text: '/exit' });
+  await waitStatus(IDS.after, ['ended']);
+  await page.waitForFunction(() => /Checks next/.test(document.querySelector('#yourcall').textContent) && /paused/i.test(document.querySelector('#yourcall').textContent), null, { timeout: 10000 });
+  check('your session ended while paused: "Checks next", why it waits, and Reopen', await page.locator('#yourcall [data-act=reopen]').count() === 1 && await page.locator('#yourcall [data-act=finish]').count() === 0, await bar());
+  check('a card whose checks are next isn\'t waiting on you', !(await read(`#board [data-card="${IDS.after}"]`, c => c.classList.contains('you'))));
+  await api('POST', '/api/cm/dispatch/resume');
+  await page.waitForFunction(() => /Checks/.test(document.querySelector('#yourcall').textContent) && !/Checks next/.test(document.querySelector('#yourcall').textContent) && document.querySelector('#yourcall [data-act=cancel]'), null, { timeout: 10000 });
+  check('while the checks run: Reopen session, not Continue myself', await page.locator('#yourcall [data-act=reopen]').count() === 1 && await page.locator('#yourcall [data-act=takeover]').count() === 0, await bar());
+  await waitStatus(IDS.after, ['ready']);
+  await page.waitForSelector('#push-bar');
+  check('then Ready: Send is the step, Reopen session stays', await page.locator('#yourcall .btn.pri').count() === 1 && /Send to my repo/.test(await page.textContent('#yourcall .btn.pri')) && await page.locator('#yourcall [data-act=reopen]').count() === 1, await bar());
+  check('nothing built but you', (await sy(IDS.after)).build_sessions === built + 1 && (await sy(IDS.after)).driven === true);
+  await page.screenshot({ path: SHOTS + '/after-session.png' });
+  await page.click('#yourcall [data-act=reopen]');
+  await waitStatus(IDS.after, ['building']);
+  check('Reopen session works from Ready', !!(await sy(IDS.after)).pane);
+  await api('POST', `/api/cm/tasks/${IDS.after}/cancel`, {});
+  await waitStatus(IDS.after, ['cancelled']);
+});
+
 await step('edited after approval', async () => {
   await api('PUT', `/api/tasks/${IDS.ready}`, { title: '[m] UI ready one, renamed' });
   await open(IDS.ready);

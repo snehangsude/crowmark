@@ -38,6 +38,21 @@ def new_repo(name, f="a.txt"):
     return h
 
 
+def session_done(tid, files):
+    """Play the user: write `files` in the card's live session, commit, /exit."""
+    t = M.wait_for(lambda: (x := M.task(tid))["status"] == "building" and x["pane"] and x, f"{tid}: a live session")
+    M.wait_for(lambda: "FAKE CLAUDE" in M.call("GET", f"/api/cm/tasks/{tid}/screen")[1].get("text", ""), "the session is up")
+    wt = M.crow_dir / "trees" / t["tree"]
+    if not wt.exists():  # another project's folder
+        wt = next(M.tmp.rglob(f"trees/{t['tree']}"))
+    for name, text in files.items():
+        (wt / name).write_text(text)
+    M.git("add", "-A", cwd=wt)
+    M.git("-c", "user.email=e@x.invalid", "-c", "user.name=e", "commit", "-qm", "by hand", cwd=wt)
+    code, body = M.call("POST", f"/api/cm/tasks/{tid}/send", {"text": "/exit"})
+    assert code == 200, body
+
+
 def functional_fixture(ids):
     """Cards on the 'webapp' board (crowmark.toml workspace 'builds')."""
     ids["project"] = M.PROJECT
@@ -48,6 +63,10 @@ def functional_fixture(ids):
     ids["tf"] = M.planned_and_approved("[m][tfbuild] UI infra", "auto")
     ids["budget"] = M.planned_and_approved("[m][budget] UI budget", "assisted", budget={"turns": 12, "minutes": 25, "dollars": 2})
     ids["manual"] = M.planned_and_approved("[m] UI manual", "manual")
+    # A session you drove, whose checks fail until the test creates 'after-ok'.
+    ids["after"] = M.planned_and_approved("[m] UI after my session", "manual")
+    session_done(ids["after"], {"check.sh": f"sleep 2\ntest -e {M.sbx_state}/after-ok || {{ echo 'FAILED test_after'; exit 1; }}\n"})
+    M.status_is(ids["after"], "needs_you")
     ids["xss"] = M.planned_and_approved("[m][ask] <img src=x onerror=window.__xss=1>", "assisted")
     ids["inject"] = M.card("[m][inject] UI hostile plan")
     ids["cancel"] = M.card("[m] UI cancel me")
@@ -96,6 +115,10 @@ def visual_fixture(ids):
     ids["v_done"] = M.planned_and_approved("[m] Bump the logger to 0.9", "auto")
     ids["v_leak"] = M.planned_and_approved("[m][leak] Wire up the payments sandbox", "assisted")
     ids["v_manual"] = M.planned_and_approved("[m] Retire the standalone board page", "manual")
+    ids["v_after"] = M.planned_and_approved("[m] Sort the sessions by start time", "manual")
+    session_done(ids["v_after"], {"check.sh": "echo 'FAILED test_sort: 3 != 2'\nexit 1\n"})
+    ids["v_after_ready"] = M.planned_and_approved("[m] Keep the scroll position on redraw", "manual")
+    session_done(ids["v_after_ready"], {"check.sh": "echo 4 passed\n"})
     ids["v_build"] = M.planned_and_approved("[m][hangbuild] Cap the async handler queue", "assisted")
     ids["v_plan"] = M.card("[slow] Retry flaky webhook deliveries")
     ids["v_failed"] = M.card("[fail] Drop Python 3.9 support")
@@ -113,6 +136,8 @@ def visual_fixture(ids):
     M.status_is(ids["v_question"], "needs_you")
     M.status_is(ids["v_leak"], "needs_you")
     M.status_is(ids["v_manual"], "building")
+    M.status_is(ids["v_after"], "needs_you")
+    M.status_is(ids["v_after_ready"], "ready")
     M.status_is(ids["v_build"], "building")
     M.status_is(ids["v_plan"], "planning")
     M.status_is(ids["v_failed"], "failed", "blocked")

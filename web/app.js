@@ -85,7 +85,7 @@
     master: ['Master agent', 'Watches running cards. Can pause new cards or stop a stuck run; can\u2019t approve, answer or push.'],
     openterm: ['Open in terminal', 'Attaches your terminal app to this session. Ctrl+] detaches.'],
     stages: ['Stages', 'Plan \u2192 Approve \u2192 Build \u2192 Checks \u2192 Review \u2192 Ready \u2192 Send to your repo. Amber: your move.'],
-    modes: ['Modes', 'Manual: you type every step yourself, in a terminal.\nAssisted: it builds, and asks you every question.\nAuto: it answers technical questions itself; you still approve the result.'],
+    modes: ['Modes', 'Manual: you drive the build in a terminal; checks and review run when you leave it.\nAssisted: it builds, and asks you every question.\nAuto: it answers technical questions itself; you still approve the result.'],
     modecap: ['Mode cap', 'The most automatic mode cards in this project may use.'],
     maxsbx: ['Max sandboxes', 'More room for parallel work: added when cards wait, up to this many; idle extras are removed.'],
     budget: ['Budget', 'Empty = no limit. When one runs out, it stops and asks you.'],
@@ -230,6 +230,10 @@
   }
   const sessOfTask = id => allSessions().find(s => s.task === id && s.kind !== 'external');
   const liveTerm = t => t && t.status === 'building' && !t.phase;
+  // You drove a session of this card: Reopen session is the way back into it.
+  const drove = t => !!(t && t.build_sessions > 0);
+  // Your session ended and its checks start by themselves.
+  const checksNext = t => !!(t && t.status === 'ended' && t.check_next);
 
   // Where a card is on the seven-step track, and whose move it is.
   function stage(t, c) {
@@ -246,8 +250,10 @@
         if (t.phase === 'checks') return { i: 3, tone: 'run', label: 'Checks', ball: ['agent', 'Working'] };
         if (t.phase === 'review') return { i: 4, tone: 'run', label: 'Reviewing', ball: ['agent', 'Working'] };
         return { i: 2, tone: 'run', label: t.phase === 'auto_answer' ? 'Answering' : 'Building', ball: ['agent', 'Working'] };
-      case 'ended': return { i: 2, tone: 'you', label: 'Session ended', ball: ['you', 'You'] };
-      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: ASK[q.source] || 'Waiting on you', ball: ['you', 'You'] };
+      case 'ended':
+        if (t.check_next) return { i: 3, tone: 'idle', label: 'Checks next', ball: ['idle', 'Waiting'] };
+        return { i: 2, tone: 'you', label: 'Session ended', ball: ['you', 'You'] };
+      case 'needs_you': return { i: q.source === 'checks' ? 3 : q.source === 'review' ? 4 : 2, tone: 'you', label: (q.source === 'terraform' && drove(t) ? 'Reopen session' : ASK[q.source]) || 'Waiting on you', ball: ['you', 'You'] };
       case 'ready': return t.pushed ? { i: 6, tone: 'ok', label: 'Sent', ball: ['you', 'You'] } : { i: 5, tone: 'you', label: 'Ready to send', ball: ['you', 'You'] };
       case 'done': return { i: 7, tone: 'ok', label: 'Done', ball: ['done', 'Done'] };
       case 'failed': return { i: 2, tone: 'bad', label: 'Failed', ball: ['bad', 'Failed'] };
@@ -263,7 +269,7 @@
   const isBlock = t => !!(t && t.status === 'needs_you' && t.question && BLOCKS.has(t.question.source));
   // Whose move it is: these wait on you (amber on the board, counted in the top bar).
   const NEED = new Set(['awaiting_approval', 'needs_you', 'ready', 'ended', 'blocked']);
-  const waits = t => !!(t && NEED.has(t.status) && !(t.status === 'ready' && t.pushed));
+  const waits = t => !!(t && NEED.has(t.status) && !checksNext(t) && !(t.status === 'ready' && t.pushed));
   // A column's cards as shown: the ones waiting on you on top (longest waiting first), then the rest in board order.
   function laneCards(k) {
     const cs = S.cards.filter(c => c.column === k), w = cs.filter(c => waits(syTask(c.id)));
@@ -566,6 +572,7 @@
     const show = sess ? `<button class="btn" type="button" data-act="showsess" data-key="${A(sess.key)}">${ICON.term} Show live</button>` : '';
     const cancel = '<button class="btn bad" type="button" data-act="cancel">Cancel</button>';
     const lb = l => `<span class="lb">${E(l)}</span>`;
+    const failed = '<button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>';
     if (!t) {
       if (!c) return lb('Card') + '<span class="txt">Not on this board.</span>';
       if (c.column === 'backlog') return `${lb('Your call')}<span class="txt">Move to To do to get a plan.</span><button class="btn pri" type="button" data-act="move" data-col="todo" id="move-todo">Move to To do</button>`;
@@ -582,16 +589,21 @@
       case 'approved': return `${lb('Approved')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Starting\u2026')}</span>${cancel}`;
       case 'building':
         if (!t.phase) return `${lb('Your call')}<span class="txt">Type in the terminal under Running.</span>${show}${cancel}`;
-        return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">you continue after this run</span>' : `<button class="btn" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`}${cancel}`;
-      case 'ended': return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
+        return `${lb(cap1(stage(t).label))}<span class="sp"></span>${show}${t.take_over ? '<span class="chip you">you continue after this run</span>' : mineBtn(t)}${cancel}`;
+      case 'ended':
+        if (t.check_next) return `${lb('Checks next')}<span class="txt">${E(t.waiting ? `Waiting: ${t.waiting}` : 'Starting\u2026')}</span>${mineBtn(t)}`;
+        return `${lb('Your call')}<span class="txt">Mark it done, or reopen it.</span><button class="btn" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="reopen">Reopen session</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
       case 'needs_you': {
         if (isBlock(t)) return blockCall(t, lb);
-        const tf = t.question && t.question.source === 'terraform';
-        return `${lb('Your call')}<span class="txt">${tf ? 'Infrastructure changes are yours to make: continue it yourself.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn ${tf ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
+        const src = t.question && t.question.source, tf = src === 'terraform';
+        if (t.question && t.question.then) return `${lb('Your call')}<span class="txt">Add budget to run the ${E(t.question.then)}.</span>${failed}${mineBtn(t)}<button class="btn pri" type="button" data-act="answer" id="answer-btn">Add budget</button>`;
+        // After a session of yours: back into it first; a background build only if you ask for one.
+        if (drove(t) && (tf || fixable(t))) return `${lb('Your call')}<span class="txt">${tf ? 'Look over the terraform yourself.' : 'Reopen the session to fix it, or let Claude fix it.'}</span>${failed}${tf ? '' : '<button class="btn" type="button" data-act="answer" id="answer-btn">Let Claude fix it</button>'}${mineBtn(t, true)}`;
+        return `${lb('Your call')}<span class="txt">${tf ? 'Infrastructure changes are yours to make: continue it yourself.' : 'Answer to let it continue.'}</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>${mineBtn(t, tf)}${tf ? '' : '<button class="btn pri" type="button" data-act="answer" id="answer-btn">Send answer</button>'}`;
       }
       case 'ready':
-        if (t.pushed) return `${lb('Your call')}<span class="txt">Sent to your repo. Mark done to clean up.</span><button class="btn" type="button" data-act="push">Send again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
-        return `${lb('Your call')}<span class="txt">Look over the changes, then send them to your repo.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button><button class="btn" type="button" data-act="takeover">${ICON.term} Continue myself</button><button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Send to my repo</button>`;
+        if (t.pushed) return `${lb('Your call')}<span class="txt">Sent to your repo. Mark done to clean up.</span>${drove(t) ? mineBtn(t) : ''}<button class="btn" type="button" data-act="push">Send again</button><button class="btn pri" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button>`;
+        return `${lb('Your call')}<span class="txt">Look over the changes, then send them to your repo.</span><button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>${mineBtn(t)}<button class="btn" type="button" data-act="finish" data-outcome="done" id="done">Mark done</button><button class="btn pri" type="button" data-act="push" id="push-bar">Send to my repo</button>`;
       case 'done': return lb('Done');
       case 'failed': return `${lb('Failed')}<span class="sp"></span><button class="btn pri" type="button" data-act="retry">Plan again</button>`;
       case 'cancelled': return lb('Cancelled');
@@ -599,10 +611,14 @@
     }
   }
 
+  // Into a session of your own: back into the one you had, or taking the build over.
+  const mineBtn = (t, pri) => drove(t) ? `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="reopen" id="reopen">${ICON.term} Reopen session</button>`
+    : `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`;
+
   // A block stop's buttons: the one way on that fits it, and Continue myself.
   function blockCall(t, lb) {
     const q = t.question, failed = '<button class="btn bad" type="button" data-act="finish" data-outcome="failed">Mark failed</button>';
-    const mine = pri => `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="takeover" id="takeover">${ICON.term} Continue myself</button>`;
+    const mine = pri => mineBtn(t, pri);
     const retry = pri => `<button class="btn ${pri ? 'pri' : ''}" type="button" data-act="retry" id="retry-block">Retry</button>`;
     if (q.source === 'network') return `${lb('Your call')}<span class="txt">${q.managed ? 'Blocked by policy: ask IT, or continue yourself.' : 'Allow the host on your machine, then retry.'}</span>${failed}${mine(false)}${retry(true)}`;
     if (q.source === 'login') return `${lb('Your call')}<span class="txt">Sign in, then retry, or continue yourself.</span>${failed}${retry(false)}${mine(true)}`;
@@ -665,10 +681,12 @@
     if (k.startsWith('plan.') || k === 'task.rejected' || k === 'tree.ready') return 'plan';
     if (k.startsWith('review.') || (k === 'step.started' && d.phase === 'review') || (k === 'run.finished' && d.phase === 'review')) return 'review';
     if (k === 'run.started' && d.run_id) return AGENT_OF[runKind(d.run_id)] || 'all';
-    if (k.startsWith('question.') || k.startsWith('checks.') || k.startsWith('build.') || k === 'step.started' || k === 'run.finished' || k.startsWith('session.') || k === 'takeover.requested' || k === 'budget.extended' || k === 'tool.allowed' || k === 'block.retried') return 'build';
+    if (k.startsWith('question.') || k.startsWith('checks.') || k.startsWith('build.') || k.startsWith('step.') || k === 'run.finished' || k.startsWith('session.') || k === 'takeover.requested' || k === 'budget.extended' || k === 'tool.allowed' || k === 'block.retried') return 'build';
     return 'all';
   }
   const ev = (ic, html, at, cls = '', icCls = '') => `<div class="ev ${cls}"><span class="ic ${icCls}" aria-hidden="true">${ic}</span><div class="bd">${html}</div><span class="tm">${E(hhmm(at))}</span></div>`;
+  // Checks Crowmark leaves to you: it never runs terraform.
+  const notRun = c => (c.not_run || []).map(x => `<div class="krow"><span class="mu">\u2013</span><span class="grow mono">${E(x)}</span><span class="mu">terraform: yours to run</span></div>`).join('');
   function milestone(e) {
     const d = e.data || {}, at = e.at;
     switch (e.kind) {
@@ -682,20 +700,22 @@
       case 'step.started': return ev('\u25b8', `<div class="t2">${E({ build: d.resumed ? 'Builder resumed' : 'Builder started', checks: 'Checks started', review: 'Reviewer started', auto_answer: 'Auto-answerer started' }[d.phase] || 'Step started')}${d.mode ? ` \u00b7 ${E(d.mode)}` : ''}</div>`, at);
       case 'run.started': return '';
       case 'run.finished': return d.is_error || d.cancelled || (d.exit_code != null && d.exit_code !== 0) ? ev('\u2717', `<div>Run ${d.cancelled ? 'stopped' : 'failed'}${d.exit_code != null ? ` (exit ${E(d.exit_code)})` : ''}</div>`, at, '', 'badc') : '';
-      case 'checks.finished': return ev(d.passed ? '\u2713' : '\u2717', `<div>Checks ${d.passed ? '<span class="ok">passed</span>' : '<span class="bad">failed</span>'}</div>${(d.results || []).map(r => `<div class="krow"><span class="${r.passed ? 'ok' : 'bad'}">${r.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(r.cmd)}</span><span class="mu">${r.seconds != null ? E(r.seconds) + ' s' : ''}</span></div>${r.passed ? '' : String(r.output || '').trim() ? `<pre class="pre">${E(String(r.output).slice(-1500))}</pre>` : `<div class="mu">exited ${E(r.exit_code)}, no output</div>`}`).join('')}`, at, '', d.passed ? 'okc' : 'badc');
+      case 'checks.skipped': return ev('\u25a0', '<div class="t2">Nothing changed: no checks to run</div>', at);
+      case 'step.stopped': return ev('\u25a0', '<div class="t2">Stopped: you reopened the session</div>', at);
+      case 'checks.finished': return ev(d.passed ? '\u2713' : '\u2717', `<div>Checks ${d.passed && !(d.results || []).length ? 'not run' : d.passed ? '<span class="ok">passed</span>' : '<span class="bad">failed</span>'}</div>${(d.results || []).map(r => `<div class="krow"><span class="${r.passed ? 'ok' : 'bad'}">${r.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(r.cmd)}</span><span class="mu">${r.seconds != null ? E(r.seconds) + ' s' : ''}</span></div>${r.passed ? '' : String(r.output || '').trim() ? `<pre class="pre">${E(String(r.output).slice(-1500))}</pre>` : `<div class="mu">exited ${E(r.exit_code)}, no output</div>`}`).join('')}${notRun(d)}`, at, '', d.passed ? 'okc' : 'badc');
       case 'review.finished': return ev('R', `<div>Reviewer: <b class="${d.approved ? 'ok' : 'amt'}">${d.approved ? 'approve' : 'changes wanted'}</b></div>${d.notes ? `<div class="md">${MD(d.notes)}</div>` : ''}`, at, 'say');
       case 'question.asked': return BLOCKS.has(d.source) ? ev('!', `<div><b>Stopped:</b> ${E(d.text || '')}</div>`, at, 'qa', 'q') : ev('?', `<div><b>Asked you:</b> ${E(d.text || (d.question && d.question.text) || '')}</div>`, at, 'qa', 'q');
       case 'tool.allowed': return ev('+', `<div>${e.actor === 'you' || e.actor === 'admin' ? 'You allowed' : 'Allowed'} <code>${E(d.rule || '')}</code> for this card</div>`, at, '', 'okc');
       case 'block.retried': return ev('\u21bb', `<div>You retried${d.host ? ` after allowing <span class="mono">${E(d.host)}</span>` : d.source === 'login' ? ' after signing in' : ''}</div>`, at);
       case 'session.network_blocked': return ev('!', `<div>Network blocked in the session: <span class="mono">${E(d.host || '')}</span></div>`, at, '', 'badc');
-      case 'question.answered': return ev('\u21b3', `<div>You answered: <b>${E(d.text || '')}</b></div>`, at);
+      case 'question.answered': return !d.text ? '' : ev('\u21b3', `<div>You answered: <b>${E(d.text || '')}</b></div>`, at);
       case 'question.auto_answered': return ev('A', `<div>Auto answered: ${E((d.question && d.question.text) || d.question || '')} \u2192 <b>${E(d.answer || d.text || '')}</b></div>`, at);
       case 'secrets.found': return ev('!', `<div class="bad">Possible credentials found${d.count ? ` (${E(d.count)})` : ''}</div>`, at, '', 'badc');
       case 'build.started': return ev('$', '<div>Manual session started</div>', at);
       case 'build.ended': return ev('\u25a0', `<div class="t2">Session ended${d.exit_status != null ? ` (exit ${E(d.exit_status)})` : ''}</div>`, at);
       case 'build.input': case 'session.trusted': case 'session.attached': case 'session.detached': return '';
       case 'build.continue': return ev('\u25b8', '<div class="t2">Carried on</div>', at);
-      case 'step.resumed': return ev('\u21bb', `<div class="t2">Resumed after a restart${d.phase ? ` \u00b7 ${E(d.phase)}` : ''}</div>`, at);
+      case 'step.resumed': return ev('\u21bb', `<div class="t2">${/restart/.test(d.reason || '') ? 'Resumed after a restart' : 'Carried on'}${d.phase ? ` \u00b7 ${E(d.phase)}` : ''}</div>`, at);
       case 'session.killed': return ev('\u25a0', '<div class="t2">Session stopped</div>', at);
       case 'session.terminal_opened': return ev('$', '<div class="t2">Opened in your terminal</div>', at);
       case 'session.terminal': return ev('$', `<div class="t2">Session in your terminal (crowmark start)${d.session_missing ? ': fresh, the earlier conversation was gone' : d.forked ? ': forked' : ''}</div>`, at);
@@ -805,6 +825,8 @@
     return out.join('') || '<div class="mu">Nothing logged yet.</div>';
   }
 
+  // Stopped after a session of yours, on something Claude can be told to fix without a word from you.
+  const fixable = t => drove(t) && ['checks', 'review', 'secrets', 'error'].includes((t.question || {}).source);
   function questionBox(t) {
     const q = t.question || {};
     const extra = q.failing ? q.failing.map(f => `<pre class="pre">${E(f)}</pre>`).join('') : q.notes ? `<div class="md">${MD(q.notes)}</div>` : q.files ? `<pre class="pre">${E(q.files.join('\n'))}</pre>` : '';
@@ -812,7 +834,7 @@
     return `<div class="box you" id="question"><div class="row"><span class="chip you">${E(SRC[q.source] || 'Stopped')}</span>${q.kind ? `<span class="chip idle">${E(q.kind === 'product' ? 'Product call' : q.kind)}</span>` : ''}<span class="mu">\u00b7 waiting ${E(rel(t.updated_at))}</span></div>
       <div class="question">${E(q.text || '')}</div>${extra}${budgetLeft(t)}
       ${tf ? '' : `
-      <label class="f" for="answer">Your answer</label><textarea class="ta" id="answer" data-draft="answer" rows="3" placeholder="Answer or next step">${E(draft('answer'))}</textarea>
+      ${q.then ? '' : `<label class="f" for="answer">${fixable(t) ? 'Note for Claude (optional)' : 'Your answer'}</label><textarea class="ta" id="answer" data-draft="answer" rows="3" placeholder="${fixable(t) ? 'What to do differently' : 'Answer or next step'}">${E(draft('answer'))}</textarea>`}
       ${hasBudget(t) ? `<div class="budget"><span class="mu">Add budget:</span><label>turns <input class="in num" id="add-turns" data-draft="add-turns" type="number" min="0" value="${A(dv('add-turns', 0))}"></label><label>min <input class="in num" id="add-min" data-draft="add-min" type="number" min="0" value="${A(dv('add-min', 0))}"></label><label>$ <input class="in num" id="add-usd" data-draft="add-usd" type="number" min="0" step="0.5" value="${A(dv('add-usd', 0))}"></label></div>` : ''}`}</div>`;
   }
   function endedBox(t) {
@@ -887,7 +909,7 @@
     if (t.status === 'ready') {
       const r = t.review || {}, c = t.checks;
       top = `<div class="box okb" id="ready"><h3>Checks &amp; review</h3>
-        ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks</div>'}
+        ${c ? (c.results || []).map(x => `<div class="krow"><span class="${x.passed ? 'ok' : 'bad'}">${x.passed ? '\u2713' : '\u2717'}</span><span class="grow mono">${E(x.cmd)}</span><span class="mu">${x.seconds != null ? E(x.seconds) + ' s' : ''}</span></div>`).join('') + notRun(c) || `<div class="mu">Checks: ${c.passed ? 'all passed' : 'failed'}</div>` : '<div class="mu">No checks</div>'}
         <div class="krow"><span class="${r.approved === false ? 'bad' : 'ok'}">${r.approved === false ? '\u2717' : '\u2713'}</span><span class="grow"><b>Review</b></span></div><div class="md">${MD(r.notes || '(no notes)')}</div></div>`;
     }
     const push = pushBox(t);
@@ -1156,7 +1178,7 @@
       <div class="phead"><div class="r1">${you ? '<span class="youdot" aria-hidden="true"></span>' : '<span class="live" aria-hidden="true"></span>'}
         <span class="who ${you ? (t ? 'you' : 'ext') : 'agent'}">${whoH}</span>
         ${term ? `<button class="btn sm" type="button" data-act="open-term" data-id="${A(t.id)}" aria-label="Open in terminal">${ICON.term} Open<span class="wide"> in terminal</span></button>` : ''}
-        ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">you continue next</span>' : `<button class="btn sm" type="button" data-act="takeover" data-id="${A(t.id)}" aria-label="Continue myself">${ICON.term} Continue<span class="wide"> myself</span></button>`) : ''}
+        ${headless && (kind === 'build' || kind === 'auto_answer') && t.status === 'building' ? (t.take_over ? '<span class="chip you">you continue next</span>' : drove(t) ? `<button class="btn sm" type="button" data-act="reopen" data-id="${A(t.id)}" aria-label="Reopen session">${ICON.term} Reopen<span class="wide"> session</span></button>` : `<button class="btn sm" type="button" data-act="takeover" data-id="${A(t.id)}" aria-label="Continue myself">${ICON.term} Continue<span class="wide"> myself</span></button>`) : ''}
         <button class="ib lay" type="button" data-act="solo" data-key="${A(s.key)}" aria-label="${solo ? 'Back to split' : 'Expand this pane'}">${solo ? ICON.shrink : ICON.expand}</button>
         <button class="ib" type="button" data-act="closepane" data-key="${A(s.key)}" aria-label="Close this pane">${ICON.close}</button></div>
         ${t ? `<button type="button" class="pt" data-act="select" data-id="${A(t.id)}"><span class="mono mu">${E(sid(t.id))}</span> ${E(t.title)}</button>` : `<span class="pt">${E(s.task && s.title ? `In ${sid(s.task)} ${s.title}` : 'Not a card')}</span>`}
@@ -1360,13 +1382,15 @@
     cancel: el => { if (confirm(el.dataset.discard ? 'Discard this plan? The card goes back to Backlog.' : 'Cancel this card? It goes back to Backlog.')) act('cancel', () => call('POST', `/api/cm/tasks/${tid(el)}/cancel`, {}), 'Cancelled').catch(() => {}); },
     answer: () => {
       const add = { turns: num('#add-turns'), minutes: num('#add-min'), dollars: num('#add-usd') };
-      const text = ($('#answer') || {}).value ?? draft('answer');
+      const typed = ($('#answer') || {}).value ?? draft('answer');
+      const t = S.task && S.task.id === S.sel ? S.task : syTask(S.sel), q = (t && t.question) || {};
+      const text = typed.trim() || !fixable(t) ? typed : q.source === 'secrets' ? 'Remove them, and use environment variables.' : 'Fix it.';
       const body = { text, ...(add.turns || add.minutes || add.dollars ? { add_budget: add } : {}) };
       act('answer', () => call('POST', `/api/cm/tasks/${tid()}/answer`, body), 'Answered').then(clearDrafts('answer', 'add-turns', 'add-min', 'add-usd')).catch(() => {});
     },
     takeover: el => { const card = (el.dataset.id) || S.sel; act('takeover', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/takeover`), r => r.pending ? 'You continue after this run' : 'Your session is open').then(r => { if (r && !r.pending) { showSess('t:' + card); render(); } }).catch(() => {}); },
     finish: el => act('finish', () => call('POST', `/api/cm/tasks/${tid()}/finish`, { outcome: el.dataset.outcome }), el.dataset.outcome === 'done' ? 'Done' : 'Marked failed').catch(() => {}),
-    reopen: () => { const card = S.sel; act('reopen', () => call('POST', `/api/cm/tasks/${tid()}/reopen`), 'Session reopened').then(() => { showSess('t:' + card); render(); }).catch(() => {}); },
+    reopen: el => { const card = el.dataset.id || S.sel; act('reopen', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/reopen`), 'Session reopened').then(() => { showSess('t:' + card); render(); }).catch(() => {}); },
     'open-term': el => {
       const card = (el.dataset.id) || S.sel;
       act('term', () => call('POST', `/api/cm/tasks/${encodeURIComponent(card)}/terminal`), r => r.opened ? `Opening ${r.terminal}` : 'Paste the command in a terminal')
@@ -1521,7 +1545,7 @@
     // its state, so the card and the Running column never disagree (a session
     // shown as ended in the card while its terminal is still up beside it).
     const lt = syTask(t.id);
-    if (lt && !(Date.parse(lt.updated_at) > Date.parse(t.updated_at))) Object.assign(lt, { status: t.status, phase: t.phase, take_over: t.take_over, question: t.question, pushed: t.pushed, updated_at: t.updated_at });
+    if (lt && !(Date.parse(lt.updated_at) > Date.parse(t.updated_at))) Object.assign(lt, { status: t.status, phase: t.phase, take_over: t.take_over, question: t.question, pushed: t.pushed, build_sessions: t.build_sessions, check_next: t.check_next, updated_at: t.updated_at });
     // The card moved on (planned, built, pushed): show its own tab, unless you picked one.
     if (t.status !== S.subStatus) { if (!S.subPicked) S.sub = ownTab(t); S.subStatus = t.status; S.subPicked = false; }
     await loadFeed().catch(() => {});

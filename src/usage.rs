@@ -16,7 +16,8 @@ pub const SAMPLE_MARK: &str = ": crowmark-sample";
 /// What runs inside a sandbox to sample it. First it clears pidfiles whose
 /// process is gone (a run removes its own; versions before 0.1.7 and a killed
 /// sandbox left them, and a reused pid would pass for Crowmark's). Only ones
-/// over 10 minutes old: a new one may not hold its pid yet. Sections: the `cpu` line of
+/// over 10 minutes old: a new one may not hold its pid yet. (No process per
+/// file: there can be thousands.) Sections: the `cpu` line of
 /// /proc/stat twice, a quarter second apart; MemTotal/MemAvailable; the
 /// pids in Crowmark's run pidfiles (its own sessions: the pid is claude's,
 /// or for headless runs `timeout`'s, claude's parent); then every claude
@@ -25,7 +26,7 @@ pub const SAMPLE_SCRIPT: &str = concat!(
     ": crowmark-sample\n",
     "echo @stat; head -n1 /proc/stat; sleep 0.25; head -n1 /proc/stat\n",
     "echo @mem; grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo\n",
-    "find /tmp -maxdepth 1 -name 'crowmark-run-*.pid' -type f -mmin +10 2>/dev/null | while read -r f; do p=$(cat \"$f\" 2>/dev/null); [ -d \"/proc/${p:-none}\" ] || rm -f \"$f\"; done\n",
+    "find /tmp -maxdepth 1 -name 'crowmark-run-*.pid' -type f -mmin +10 2>/dev/null | while read -r f; do p=; read -r p < \"$f\"; [ -d \"/proc/${p:-none}\" ] || printf '%s\\0' \"$f\"; done 2>/dev/null | xargs -0 -r rm -f\n",
     "echo @ours; cat /tmp/crowmark-run-*.pid 2>/dev/null\n",
     "echo @procs; for p in $(pgrep -x claude 2>/dev/null); do ",
     "printf '%s\\t%s\\t%s\\n' \"$p\" \"$(cut -d' ' -f4 /proc/$p/stat 2>/dev/null)\" \"$(readlink /proc/$p/cwd 2>/dev/null)\"; done\n",
